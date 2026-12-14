@@ -2,7 +2,7 @@ import AppKit
 import Carbon.HIToolbox
 
 enum VoiceKey: Equatable {
-    case dictate, lock, send, cancel, paste, useRaw, pasteRaw
+    case dictate, send, cancel, paste, useRaw, pasteRaw
 
     static func match(_ key: Int, _ flags: CGEventFlags) -> Self? {
         let mods = Keyboard.modifiers(flags).subtracting(.maskSecondaryFn)
@@ -19,9 +19,8 @@ enum VoiceKey: Equatable {
 
     static func mouse(_ button: Int) -> Self? {
         switch button {
-        case 2: .send
         case 3: .dictate
-        case 4: .lock
+        case 4: .send
         default: nil
         }
     }

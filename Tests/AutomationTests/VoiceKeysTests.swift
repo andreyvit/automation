@@ -21,8 +21,9 @@ final class VoiceKeysTests: XCTestCase {
     func testVoiceControls() {
         let cards = ShortcutCatalog.sections.filter { $0.topic == .voice }
         XCTAssertEqual(cards.map(\.title), ["Voice"])
-        XCTAssertEqual(cards.first?.rows.count, 9)
-        XCTAssertEqual(cards.first?.rows.first { $0.name == "Hands-free" }?.keys, "Mouse 5")
+        XCTAssertEqual(cards.first?.rows.count, 8)
+        XCTAssertEqual(cards.first?.rows.first { $0.keys == "F5" }?.detail, "Mic · Mouse 4")
+        XCTAssertEqual(cards.first?.rows.first { $0.name == "Send" }?.detail, "Mouse 5 · ⌘F5")
     }
 
     func testBoardToggle() {
@@ -99,7 +100,9 @@ final class VoiceKeysTests: XCTestCase {
         XCTAssertNil(VoiceKey.match(9, .maskCommand))
         XCTAssertNil(VoiceKey.match(96, .maskAlternate))
         XCTAssertNil(VoiceKey.match(53, .maskCommand))
-        XCTAssertEqual([2,3,4].compactMap(VoiceKey.mouse), [.send, .dictate, .lock])
+        XCTAssertNil(VoiceKey.mouse(2), "Wheel clicks belong to the foreground app")
+        XCTAssertEqual(VoiceKey.mouse(3), .dictate)
+        XCTAssertEqual(VoiceKey.mouse(4), .send)
         XCTAssertNil(VoiceKey.mouse(5))
     }
 }

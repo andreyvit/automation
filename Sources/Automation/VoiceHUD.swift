@@ -21,12 +21,12 @@ final class VoiceHUD {
         panel.contentView = view
     }
 
-    func begin(polish: Bool, locked: Bool) {
+    func begin(polish: Bool) {
         animation?.cancel()
         dismissal?.cancel()
         view.polish = polish
         view.state = .recording
-        view.symbol(locked ? "lock.fill" : "mic.fill", color: view.accent)
+        view.symbol("mic.fill", color: view.accent)
         view.started = CACurrentMediaTime()
         view.peak = 0
         view.bars = Array(repeating: 0, count: view.barCount)

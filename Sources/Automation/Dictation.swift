@@ -103,14 +103,11 @@ final class Dictation {
                     else { self.hud.message("No dictation yet", error: true) }
                 }
             }
-        case .dictate, .lock:
+        case .dictate:
             // A cancelled recording can finish archiving while the next one starts.
             if let current, !current.cancelled {
-                if key == .lock && !current.locked && current.finished == nil {
-                    current.locked = true
-                    hud.lock()
-                } else { stop(eventTime: eventTime) }
-            } else { begin(locked: key == .lock) }
+                stop(eventTime: eventTime)
+            } else { begin() }
         }
     }
 
@@ -125,7 +122,7 @@ final class Dictation {
     func beginCommand() {
         guard !active, !IsSecureEventInputEnabled(),
               AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
-        begin(locked: false, commandHeld: true)
+        begin(commandHeld: true)
     }
 
     func endCommand(discard: Bool, eventTime: UInt64? = nil) {
@@ -141,7 +138,7 @@ final class Dictation {
         audio.async { self.capture.stop() }
     }
 
-    private func begin(locked: Bool, commandHeld: Bool = false) {
+    private func begin(commandHeld: Bool = false) {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized: break
         case .notDetermined:
@@ -160,7 +157,6 @@ final class Dictation {
         s.protected = Set(terms.compactMap { $0.split(separator: " ").first?.lowercased() })
         s.commandHeld = commandHeld
         current = s
-        s.locked = locked
         s.polish = polish
         for provider in plan.rawProviders {
             // Each stream retains its session until its own final callback, even after insertion.
@@ -234,13 +230,13 @@ final class Dictation {
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(CommandHold.previewMS)) { [weak s] in
                 guard let s, self.current === s, s.finished == nil else { return }
                 s.preview = true
-                self.hud.begin(polish: polish, locked: false)
+                self.hud.begin(polish: polish)
                 if s.warning != nil { return }
                 s.streams.forEach { $0.start() }
             }
         } else {
             s.preview = true
-            hud.begin(polish: polish, locked: locked)
+            hud.begin(polish: polish)
         }
         // Keep Accessibility queries out of the modifier event callback.
         let captureTarget = {
