@@ -4,30 +4,25 @@ import AppKit
 final class VoiceHUD {
     private let view = VoiceMeter(frame: NSRect(x: 0, y: 0, width: 202, height: 36))
     private let panel = VoicePanel()
-    private let split = VoicePanel()
+    private let split = TranscriptPanel()
     private var mode = TranscriptMode.hidden
     private var animation: Task<Void, Never>?
     private var dismissal: Task<Void, Never>?
 
     func caption(_ text: String) {
-        switch mode {
-        case .hidden: break
-        case .joined: panel.update(text)
-        case .split: split.update(text)
-        }
+        if mode == .split { split.update(text) }
     }
 
     func consumeScroll(_ event: CGEvent) -> Bool {
-        panel.consumeScroll(event) || split.consumeScroll(event)
+        split.consumeScroll(event)
     }
 
     func begin(polish: Bool, mode: TranscriptMode) {
         guard let frame = NSScreen.main?.visibleFrame else { return }
         self.mode = mode
         split.clearText()
-        panel.clearText()
-        panel.prepare(screen: frame, side: mode == .joined, meter: view)
-        if mode == .split { split.prepare(screen: frame, side: true, meter: nil) }
+        panel.showMeter(view, screen: frame)
+        split.screenFrame = frame
         animation?.cancel()
         dismissal?.cancel()
         view.polish = polish
@@ -110,7 +105,7 @@ final class VoiceHUD {
         panel.alphaValue = 1
         view.needsDisplay = true
         guard !panel.isVisible, let frame = NSScreen.main?.visibleFrame else { return }
-        if mode == .hidden { panel.prepare(screen: frame, side: false, meter: view) }
+        if mode == .hidden { panel.showMeter(view, screen: frame) }
         panel.orderFrontRegardless()
     }
 }

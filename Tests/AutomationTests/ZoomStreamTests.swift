@@ -129,13 +129,13 @@ final class ZoomStreamTests: XCTestCase {
 
     func testTranscriptGrowsUpWithoutMovingMeter() {
         let screen = CGRect(x: -1800, y: 40, width: 1800, height: 1000)
-        let center = CaptionPlacement.frame(screen: screen, side: false, textHeight: 0, footer: 36)
+        let center = CaptionPlacement.meter(screen: screen)
         XCTAssertEqual(center, CGRect(x: -1001, y: 48, width: 202, height: 36))
-        for h: CGFloat in [0, 22, 800, 10000] {
-            let frame = CaptionPlacement.frame(screen: screen, side: true, textHeight: h, footer: 36)
+        for h: CGFloat in [22, 44, 800, 10000] {
+            let frame = CaptionPlacement.transcript(screen: screen, textHeight: h)
             XCTAssertEqual(frame.maxX, screen.maxX - 16)
             XCTAssertEqual(frame.minY, center.minY)
-            XCTAssertEqual(frame.height, min(976, h == 0 ? 36 : 52 + h))
+            XCTAssertEqual(frame.height, min(976, h + 14))
         }
     }
 
@@ -143,9 +143,12 @@ final class ZoomStreamTests: XCTestCase {
         let id = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: id))
         defer { defaults.removePersistentDomain(forName: id) }
-        XCTAssertEqual(TranscriptMode.selected(defaults), .joined)
+        XCTAssertEqual(TranscriptMode.allCases, [.split, .hidden])
+        XCTAssertEqual(TranscriptMode.selected(defaults), .split)
         defaults.set(false, forKey: "ZoomCaptions")
         XCTAssertEqual(TranscriptMode.selected(defaults), .hidden)
+        defaults.set("Show Transcript", forKey: "TranscriptMode")
+        XCTAssertEqual(TranscriptMode.selected(defaults), .split)
         for mode in TranscriptMode.allCases {
             defaults.set(mode.rawValue, forKey: "TranscriptMode")
             XCTAssertEqual(TranscriptMode.selected(defaults), mode)
