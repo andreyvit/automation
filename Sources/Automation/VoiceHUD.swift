@@ -29,7 +29,7 @@ final class VoiceHUD {
         view.symbol(locked ? "lock.fill" : "mic.fill", color: view.accent)
         view.started = CACurrentMediaTime()
         view.peak = 0
-        view.bars = Array(repeating: 0, count: 22)
+        view.bars = Array(repeating: 0, count: view.barCount)
         show()
         animation = Task { [weak view] in
             while !Task.isCancelled, view != nil {
@@ -64,7 +64,7 @@ final class VoiceHUD {
         let quiet = text == "No speech detected"
         let icon = quiet ? "mic.slash.fill" : error ? "exclamationmark.circle.fill" :
             text.contains("⌘V") ? "doc.on.clipboard" : "checkmark.circle.fill"
-        view.symbol(icon, color: error && !quiet ? view.amber : view.silver)
+        view.symbol(icon, color: error && !quiet ? view.amber : view.accent)
         show()
         let duration = quiet ? 850 : text.contains("⌘V") ? 1600 : error ? 1350 : 1000
         fade(after: duration)
@@ -112,16 +112,17 @@ private final class VoiceMeter: NSView {
 
     var state = State.hidden
     var polish = false
-    var accent: NSColor { polish ? lavender : silver }
     var started: CFTimeInterval = 0
     var peak: CGFloat = 0
     var bars: [CGFloat] = []
-
-    let silver = NSColor(srgbRed: 0.76, green: 0.83, blue: 0.94, alpha: 1)
+    let accent = NSColor(srgbRed: 0.54, green: 0.79, blue: 0.96, alpha: 1)
     let amber = NSColor(srgbRed: 0.96, green: 0.77, blue: 0.60, alpha: 1)
-    private let mint = NSColor(srgbRed: 0.42, green: 1, blue: 0.79, alpha: 1)
-    private let lavender = NSColor(srgbRed: 0.83, green: 0.79, blue: 0.94, alpha: 1)
-    private let blue = NSColor(srgbRed: 0.35, green: 0.67, blue: 1, alpha: 1)
+    private let cyan = NSColor(srgbRed: 0.49, green: 0.85, blue: 0.95, alpha: 1)
+    private let blue = NSColor(srgbRed: 0.47, green: 0.65, blue: 1, alpha: 1)
+    private let top = NSColor(srgbRed: 0.137, green: 0.224, blue: 0.325, alpha: 1)
+    private let bottom = NSColor(srgbRed: 0.071, green: 0.125, blue: 0.208, alpha: 1)
+    private var waveWidth: CGFloat { polish ? 84 : 106 }
+    var barCount: Int { Int(waveWidth / 3) }
     static let messageFont = NSFont.systemFont(ofSize: 12, weight: .medium)
     private let glyph = NSImageView(frame: NSRect(x: 10, y: 9, width: 18, height: 18))
 
@@ -148,9 +149,9 @@ private final class VoiceMeter: NSView {
         let line = 1 / (window?.backingScaleFactor ?? 2)
         let capsule = NSBezierPath(roundedRect: bounds.insetBy(dx: line / 2, dy: line / 2),
                                    xRadius: bounds.midY, yRadius: bounds.midY)
-        NSGradient(starting: NSColor(srgbRed: 0.19, green: 0.20, blue: 0.23, alpha: 0.99),
-                   ending: NSColor(srgbRed: 0.10, green: 0.105, blue: 0.13, alpha: 0.99))?.draw(in: capsule, angle: -90)
-        NSColor.white.withAlphaComponent(0.16).setStroke()
+        NSGradient(starting: top,
+                   ending: bottom)?.draw(in: capsule, angle: -90)
+        accent.withAlphaComponent(0.33).setStroke()
         capsule.lineWidth = line
         capsule.stroke()
 
@@ -166,10 +167,10 @@ private final class VoiceMeter: NSView {
             let wave = NSBezierPath()
             for (index, sample) in bars.enumerated() {
                 let half = 1 + 9 * sqrt(sample)
-                let rect = NSRect(x: 34 + CGFloat(index) * 3, y: bounds.midY - half, width: 2, height: half * 2)
+                let rect = NSRect(x: 34 + CGFloat(index) * (waveWidth - 2) / CGFloat(bars.count - 1), y: bounds.midY - half, width: 2, height: half * 2)
                 wave.appendRoundedRect(rect, xRadius: 1.25, yRadius: 1.25)
             }
-            NSGradient(starting: mint, ending: blue)?.draw(in: wave, angle: 0)
+            NSGradient(starting: cyan, ending: blue)?.draw(in: wave, angle: 0)
             timer(now)
         case let .processing(end):
             timer(end)
@@ -183,16 +184,19 @@ private final class VoiceMeter: NSView {
                 let phase = reduce ? 0.5 : (elapsed / 1.2).truncatingRemainder(dividingBy: 1) * 1.6 - 0.3
                 let pulse = exp(-pow((x - phase) / 0.14, 2))
                 let half = 1 + 9 * sqrt(sample) * (1 - settle) + 4 * pulse * settle
-                let rect = NSRect(x: 34 + CGFloat(index) * 3, y: bounds.midY - half, width: 2, height: 2 * half)
+                let rect = NSRect(x: 34 + CGFloat(index) * (waveWidth - 2) / CGFloat(bars.count - 1), y: bounds.midY - half, width: 2, height: 2 * half)
                 accent.withAlphaComponent(1 - settle * 0.72 * (1 - pulse)).setFill()
                 NSBezierPath(roundedRect: rect, xRadius: 1, yRadius: 1).fill()
             }
         }
-        let badge = NSRect(x: 148, y: 9, width: 46, height: 18)
-        accent.withAlphaComponent(0.13).setFill()
-        NSBezierPath(roundedRect: badge, xRadius: 9, yRadius: 9).fill()
-        label(polish ? "POLISH" : "RAW", at: badge.midX, font: .systemFont(ofSize: 10, weight: .bold),
-              color: accent)
+        if polish, let sparkle = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "Cleanup") {
+            let rect = NSRect(x: 169, y: 9.5, width: 17, height: 17)
+            NSGraphicsContext.current?.cgContext.beginTransparencyLayer(auxiliaryInfo: nil)
+            sparkle.draw(in: rect)
+            accent.setFill()
+            rect.fill(using: .sourceIn)
+            NSGraphicsContext.current?.cgContext.endTransparencyLayer()
+        }
     }
 
     func symbol(_ name: String?, color: NSColor) {
@@ -203,7 +207,7 @@ private final class VoiceMeter: NSView {
     private func timer(_ end: CFTimeInterval) {
         let seconds = Int(end - started)
         let text = String(format: "%02d:%02d", seconds / 60, seconds % 60)
-        label(text, at: 123, font: .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
+        label(text, at: polish ? 143 : 169, font: .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
               color: .white)
     }
 
