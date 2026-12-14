@@ -88,7 +88,7 @@ final class VoiceKeys {
                                     canStart: available && !voice.active)
         switch gesture {
         case .begin: voice.beginCommand()
-        case .finish: voice.endCommand(discard: false)
+        case .finish: voice.endCommand(discard: false, eventTime: event.timestamp)
         case .discard: voice.endCommand(discard: true)
         case nil: break
         }
@@ -96,7 +96,7 @@ final class VoiceKeys {
         let id = mouse ? 1000 + number : number
         if type == .keyUp || type == .otherMouseUp {
             guard let press = held.removeValue(forKey: id) else { return false }
-            if press.action == .dictate { voice.release(tap: Self.isTap(down: press.down, up: event.timestamp)) }
+            if press.action == .dictate { voice.release(tap: Self.isTap(down: press.down, up: event.timestamp), eventTime: event.timestamp) }
             return true
         }
         guard available || voice.active else { return false }
@@ -106,7 +106,7 @@ final class VoiceKeys {
               action != .cancel || voice.active,
               mouse || event.getIntegerValueField(.keyboardEventAutorepeat) == 0 else { return false }
         held[id] = (action, event.timestamp)
-        voice.perform(action)
+        voice.perform(action, eventTime: event.timestamp)
         return true
     }
 }

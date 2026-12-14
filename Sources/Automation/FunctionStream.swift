@@ -20,6 +20,8 @@ final class FunctionStream: @unchecked Sendable {
     private let request: URLRequest
     private let terms: [String]
     private let makeSocket: (URLRequest) -> FunctionSocket
+    private let timing: VoiceTiming?
+    private let mode: String
     private let timeout: TimeInterval
     private var completion: ((Result<String, Error>) -> Void)?
 
@@ -33,13 +35,13 @@ final class FunctionStream: @unchecked Sendable {
     private var finishDeadline: DispatchTime?
     private var watchdog: DispatchSourceTimer?
 
-    convenience init(apiKey: String, model: String, terms: [String],
+    convenience init(apiKey: String, model: String, terms: [String], timing: VoiceTiming? = nil,
                      completion: @escaping (Result<String, Error>) -> Void) {
-        self.init(apiKey: apiKey, model: model, terms: terms, timeout: 30,
+        self.init(apiKey: apiKey, model: model, terms: terms, timeout: 30, timing: timing,
                   makeSocket: { Self.session.webSocketTask(with: $0) }, completion: completion)
     }
 
-    init(apiKey: String, model: String, terms: [String], timeout: TimeInterval,
+    init(apiKey: String, model: String, terms: [String], timeout: TimeInterval, timing: VoiceTiming? = nil,
          queue: DispatchQueue = DispatchQueue(label: "Automation.FunctionStream", qos: .userInitiated),
          makeSocket: @escaping (URLRequest) -> FunctionSocket,
          completion: @escaping (Result<String, Error>) -> Void) {
@@ -49,6 +51,8 @@ final class FunctionStream: @unchecked Sendable {
                           URLQueryItem(name: "sample_rate", value: "16000")]
         var request = URLRequest(url: url.url!)
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        self.timing = timing
+        self.mode = model.contains("transcribe") ? "raw" : "polish"
         self.request = request
         self.terms = terms
         self.queue = queue
@@ -79,6 +83,7 @@ final class FunctionStream: @unchecked Sendable {
             guard completion != nil, finishDeadline == nil else { return }
             guard !audio.isEmpty else { return complete(.success("")) }
             guard audio.count.isMultiple(of: 2) else { return fail(.invalidAudio) }
+            timing?.mark(mode + " finish queued ms=" + String((audio.count - offset) / 32))
             let deadline = DispatchTime.now() + timeout
             finishDeadline = deadline
             if socket == nil { connect() }
@@ -107,6 +112,7 @@ final class FunctionStream: @unchecked Sendable {
         watchdog = timer
         timer.schedule(deadline: min(.now() + 10, finishDeadline ?? .distantFuture))
         timer.activate()
+        timing?.mark(mode + (retried ? " reconnect" : " connect"))
         task.resume()
         receive(task)
     }
@@ -144,6 +150,7 @@ final class FunctionStream: @unchecked Sendable {
         case "session.created" where phase == .opening:
             // Keep user vocabulary out of the URL. Skip this round trip without hints.
             if terms.isEmpty {
+                timing?.mark(mode + " ready")
                 phase = .streaming
                 pump()
             } else {
@@ -155,13 +162,17 @@ final class FunctionStream: @unchecked Sendable {
                 send(.string(String(decoding: data, as: UTF8.self)))
             }
         case "session.updated" where phase == .updating:
+            timing?.mark(mode + " ready")
             phase = .streaming
             pump()
+        case "input_audio_buffer.committed":
+            timing?.mark(mode + " acknowledged")
         case "transcript.text.done":
+            timing?.mark(mode + " response")
             guard phase == .committing, let text = event.text else { return fail(.invalidResponse) }
             complete(.success(text))
         case "error": fail(.rejected)
-        default: break // Includes input_audio_buffer.committed. Only the transcript ends the stream.
+        default: break
         }
     }
 
@@ -176,6 +187,7 @@ final class FunctionStream: @unchecked Sendable {
             send(.data(frame))
         } else if finishDeadline != nil {
             // From here on, even a failed send could mean Function received the commit.
+            timing?.mark(mode + " commit")
             phase = .committing
             audio = Data()
             send(.string(#"{"type":"input_audio_buffer.commit"}"#))

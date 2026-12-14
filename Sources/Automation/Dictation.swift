@@ -16,6 +16,7 @@ final class Dictation {
     var active: Bool { current?.cancelled == false }
 
     private final class Session {
+        let timing = VoiceTiming()
         let date = Date()
         let start = ProcessInfo.processInfo.systemUptime
         var target: VoiceTarget?
@@ -36,18 +37,18 @@ final class Dictation {
         var limit: DispatchWorkItem?
     }
 
-    func perform(_ key: VoiceKey) {
+    func perform(_ key: VoiceKey, eventTime: UInt64? = nil) {
         switch key {
         case .cancel:
             guard let current else { return }
             current.cancelled = true
             current.send = false
             hud.hide()
-            stop()
+            stop(eventTime: eventTime)
         case .send:
             if let current {
                 current.send = true
-                stop()
+                stop(eventTime: eventTime)
             } else {
                 DispatchQueue.main.async { VoiceTarget()?.enter() }
             }
@@ -101,17 +102,17 @@ final class Dictation {
                 if key == .lock && !current.locked && current.finished == nil {
                     current.locked = true
                     hud.lock()
-                } else { stop() }
+                } else { stop(eventTime: eventTime) }
             } else { begin(locked: key == .lock) }
         }
     }
 
-    func release(tap: Bool) {
+    func release(tap: Bool, eventTime: UInt64) {
         guard let current, !current.locked, current.finished == nil else { return }
         if tap {
             current.locked = true
             hud.lock()
-        } else { stop() }
+        } else { stop(eventTime: eventTime) }
     }
 
     func beginCommand() {
@@ -120,9 +121,9 @@ final class Dictation {
         begin(locked: false, commandHeld: true)
     }
 
-    func endCommand(discard: Bool) {
+    func endCommand(discard: Bool, eventTime: UInt64? = nil) {
         guard let s = current, s.commandHeld, s.finished == nil else { return }
-        guard discard else { stop(); return }
+        guard discard else { stop(eventTime: eventTime); return }
         s.discarded = true
         current = nil
         s.limit?.cancel()
@@ -155,7 +156,7 @@ final class Dictation {
         current = s
         s.locked = locked
         for model in polish ? ["transcribe", "dictate"] : ["transcribe"] {
-            let stream = FunctionStream(apiKey: key, model: "function/\(model)-1.2", terms: terms) { result in
+            let stream = FunctionStream(apiKey: key, model: "function/\(model)-1.2", terms: terms, timing: s.timing) { result in
                 // Keep the archive callback alive even if polished text arrived first.
                 DispatchQueue.main.async {
                     self.result(result, raw: model == "transcribe", session: s)
@@ -211,13 +212,17 @@ final class Dictation {
         DispatchQueue.main.asyncAfter(deadline: .now() + 595, execute: limit)
     }
 
-    private func stop() {
+    private func stop(eventTime: UInt64? = nil) {
         guard let s = current, s.finished == nil else { return }
+        if let eventTime { s.timing.mark("input", timestamp: eventTime) }
+        s.timing.mark(s.streams.count == 1 ? "stop RAW" : "stop POLISH")
         s.finished = ProcessInfo.processInfo.systemUptime
         s.limit?.cancel()
         if !s.cancelled { hud.finishing() }
         audio.async {
+            s.timing.mark("stopping mic")
             self.capture.stop()
+            s.timing.mark("mic drained")
             for stream in s.streams { stream.finish() }
         }
         // A stream can fail before the right Command key comes up.
@@ -265,6 +270,7 @@ final class Dictation {
         if s.finished == nil { stop() }
         current = nil
         let ms = Int((ProcessInfo.processInfo.systemUptime - (s.finished ?? s.start)) * 1000)
+        s.timing.mark("main result")
         log.notice("Transcript ready in \(ms) ms")
         let original = (try? s.raw?.get()) ?? ""
         guard !original.isEmpty || !clean.isEmpty else {
@@ -291,7 +297,7 @@ final class Dictation {
     }
 
     private func paste(_ text: String, into target: VoiceTarget, send: Bool, session: Session? = nil) {
-        target.paste(text, send: send) { ok in
+        target.paste(text, send: send, timing: session?.timing) { ok in
             if ok && !send { session?.inserted = target }
             if !ok && !self.active { self.hud.message("Kept · ⌃⌘V to paste", error: false) }
         }
