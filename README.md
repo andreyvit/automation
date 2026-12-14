@@ -86,7 +86,11 @@ unified log records elapsed times for input, audio, network and insertion.
 It excludes field contents, clipboard values and transcripts. Caret movement
 is an insertion estimate, not a measurement of screen rendering.
 
-Escape immediately hides the panel. Function still finishes the request and Automation appends
+Open **Voice** (Command-6) to search the latest 100 dictations on this Mac,
+copy a transcript, or open the archive folder. Paired transcripts highlight
+changed words. All shows the voice shortcuts without private history.
+
+Escape immediately hides the panel. The providers finish and Automation appends
 the raw text to `~/Personal/Dictation/YYYY/<hostname>-YYYYMMDD.txt`.
 These are private plain text files with no automatic deletion. After a
 restart, Paste Last recovers raw text from the log. If the app loses focus

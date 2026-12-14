@@ -20,14 +20,35 @@ struct VoicePair {
         return Self.first + eleven + Self.second + function
     }
 
-    static func recover(_ text: String) -> String {
-        guard text.hasPrefix(first), let boundary = text.range(of: second) else { return text }
+    static func transcripts(_ text: String) -> [VoiceHistoryTranscript] {
+        guard text.hasPrefix(first), let boundary = text.range(of: second) else {
+            return [.init(label: "Raw", text: text)]
+        }
         let primary = text[..<boundary.lowerBound].dropFirst(first.count)
-        return primary.isEmpty ? String(text[boundary.upperBound...]) : String(primary)
+        return [
+            VoiceHistoryTranscript(label: "ElevenLabs", text: String(primary)),
+            VoiceHistoryTranscript(label: "Function", text: String(text[boundary.upperBound...]))
+        ].filter { !$0.text.isEmpty }
     }
 }
 
-struct VoiceArchive {
+extension Notification.Name {
+    static let voiceArchiveChanged = Notification.Name("Automation.VoiceArchiveChanged")
+}
+
+struct VoiceHistoryTranscript: Sendable {
+    let label: String
+    let text: String
+}
+
+struct VoiceHistoryEntry: Identifiable, Sendable {
+    let id: String
+    let timestamp: String
+    let transcripts: [VoiceHistoryTranscript]
+}
+
+struct VoiceArchive: Sendable {
+    var folder: URL { root }
     private let root: URL
     private let host: String
 
@@ -62,11 +83,20 @@ struct VoiceArchive {
         let entry = "---\n[\(formatter.string(from: date))]\n\(raw)\n\n"
         try handle.write(contentsOf: Data(entry.utf8))
         try handle.close()
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .voiceArchiveChanged, object: nil)
+        }
     }
 
     func last() -> String? {
+        recent(limit: 1).first?.transcripts.first?.text
+    }
+
+    func recent(limit: Int) -> [VoiceHistoryEntry] {
+        guard limit > 0 else { return [] }
+        var entries = [VoiceHistoryEntry]()
         let fm = FileManager.default
-        guard let years = try? fm.contentsOfDirectory(atPath: root.path) else { return nil }
+        guard let years = try? fm.contentsOfDirectory(atPath: root.path) else { return [] }
         for year in years.sorted(by: >) where year.count == 4 && year.allSatisfy(\.isNumber) {
             let directory = root.appending(path: year)
             guard let files = try? fm.contentsOfDirectory(atPath: directory.path) else { continue }
@@ -74,13 +104,22 @@ struct VoiceArchive {
             for file in files.sorted(by: >) where file.hasPrefix(prefix) && file.hasSuffix(".txt") {
                 let day = file.dropFirst(prefix.count).dropLast(4)
                 guard day.count == 4, day.allSatisfy(\.isNumber),
-                      let log = try? String(contentsOf: directory.appending(path: file), encoding: .utf8),
-                      let header = log.matches(of: #/(?:^|\n\n)---\n\[\d{4}-\d{2}-\d{2} \d{2}:\d{2} [A-Za-z]{3}\]\n/#).last?.range,
-                      log[header.upperBound...].hasSuffix("\n\n") else { continue }
-                return VoicePair.recover(String(log[header.upperBound...].dropLast(2)))
+                      let log = try? String(contentsOf: directory.appending(path: file), encoding: .utf8) else { continue }
+                let headers = log.matches(of: #/(?:^|\n\n)---\n\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2} [A-Za-z]{3})\]\n/#)
+                var end = log.endIndex
+                for (index, header) in headers.enumerated().reversed() {
+                    let body = log[header.range.upperBound..<end]
+                    defer { end = header.range.lowerBound }
+                    let final = index == headers.count - 1
+                    if final && !body.hasSuffix("\n\n") { continue }
+                    let text = String(body.dropLast(final ? 2 : 0))
+                    entries.append(.init(id: "\(file):\(index)", timestamp: String(header.output.1),
+                                         transcripts: VoicePair.transcripts(text)))
+                    if entries.count == limit { return entries }
+                }
             }
         }
-        return nil
+        return entries
     }
 }
 

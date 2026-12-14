@@ -70,6 +70,21 @@ final class VoiceArchiveTests: XCTestCase {
         XCTAssertEqual(archive.last(), "Recovered")
     }
 
+    func testRecentHistory() throws {
+        try archive.append("old", at: date(2025))
+        try archive.append("Multiline\n\n---\nnotes", at: date(2026))
+        let pair = VoicePair(eleven: "Speech", function: "Speech.")
+        try archive.append(XCTUnwrap(pair.entry), at: date(2026))
+        try archive.append("last", at: date(2026))
+        let entries = archive.recent(limit: 100)
+        XCTAssertEqual(entries.map { $0.transcripts.map(\.text) }, [["last"], ["Speech", "Speech."], ["Multiline\n\n---\nnotes"], ["old"]])
+        XCTAssertEqual(entries[1].transcripts.map(\.label), ["ElevenLabs", "Function"])
+        XCTAssertEqual(entries.first?.timestamp, "2026-12-14 11:28 Mon")
+        XCTAssertEqual(Set(entries.map(\.id)).count, 4)
+        XCTAssertEqual(archive.recent(limit: 2).map(\.id), entries.prefix(2).map(\.id))
+        XCTAssertTrue(archive.recent(limit: 0).isEmpty)
+    }
+
     func testVoiceRules() {
         for id in ["com.tinyspeck.slackmacgap", "com.apple.MobileSMS", "com.tdesktop.Telegram",
                    "com.apple.mail", "com.apple.Safari", "com.google.Chrome", "com.apple.Safari.WebApp.X"] {

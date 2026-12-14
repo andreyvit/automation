@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum AtlasTopic: String, CaseIterable {
-    case all = "All", apps = "Apps", ai = "AI", controls = "Controls", snippets = "Snippets"
+    case all = "All", apps = "Apps", ai = "AI", controls = "Controls", snippets = "Snippets", voice = "Voice"
 
     var shortcut: KeyEquivalent {
         switch self {
@@ -10,6 +10,7 @@ enum AtlasTopic: String, CaseIterable {
         case .ai: "3"
         case .controls: "4"
         case .snippets: "5"
+        case .voice: "6"
         }
     }
 }
@@ -18,6 +19,7 @@ extension ShortcutSection {
     var topic: AtlasTopic {
         switch title {
         case "App switching": .apps
+        case "Voice": .voice
         case "AI model", "AI effort", "AI speed": .ai
         case "Date & time", "Form fills", "AI coding", "Commit messages", "Symbols": .snippets
         default: .controls
@@ -72,7 +74,16 @@ struct ShortcutView: View {
             .frame(height: 56)
             Divider()
             GeometryReader { geometry in
-                if visible.isEmpty {
+                if topic == .voice {
+                    HStack(alignment: .top, spacing: 12) {
+                        if let shortcuts = visible.first {
+                            AtlasCard(section: shortcuts, lanes: 1)
+                                .frame(width: 340)
+                        }
+                        VoiceHistoryView(search: search)
+                    }
+                    .padding(14)
+                } else if visible.isEmpty {
                     ContentUnavailableView {
                         Label("No matching shortcuts", systemImage: "magnifyingglass")
                     } actions: {
@@ -121,7 +132,10 @@ struct ShortcutView: View {
                 .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.white.opacity(0.28)))
                 .shadow(color: Atlas.blue.opacity(0.2), radius: 8, y: 2)
                 .accessibilityHidden(true)
-            Text("Automation").font(.system(size: 17, weight: .bold)).fixedSize()
+            ViewThatFits(in: .horizontal) {
+                Text("Automation").font(.system(size: 17, weight: .bold)).fixedSize()
+                Color.clear.frame(width: 0, height: 1)
+            }
         }
     }
 
@@ -162,11 +176,11 @@ struct ShortcutView: View {
                 searching = true
                 NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)
             } label: {
-                Label("Find shortcuts", systemImage: "magnifyingglass").labelStyle(.iconOnly)
+                Label(topic == .voice ? "Find dictations or shortcuts" : "Find shortcuts", systemImage: "magnifyingglass").labelStyle(.iconOnly)
             }
             .keyboardShortcut("f")
             .buttonStyle(.plain)
-            TextField("Search shortcuts", text: $search)
+            TextField(topic == .voice ? "Search voice" : "Search shortcuts", text: $search)
                 .textFieldStyle(.plain)
                 .focused($searching)
                 .foregroundStyle(Atlas.ink)
