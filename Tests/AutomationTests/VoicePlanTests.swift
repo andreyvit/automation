@@ -66,7 +66,7 @@ final class VoicePlanTests: XCTestCase {
             XCTAssertTrue(p.polish)
             XCTAssertEqual(p.rawProviders, [.function])
             var results = VoiceResults(plan: p)
-            results.polished = "Wednesday"
+            results.clean[.function] = "Wednesday"
             XCTAssertFalse(results.complete)
             results.raw[.function] = "Tuesday, sorry, Wednesday"
             XCTAssertTrue(results.complete)

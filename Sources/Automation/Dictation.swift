@@ -160,11 +160,11 @@ final class Dictation {
         s.polish = polish
         for provider in plan.rawProviders {
             // Each stream retains its session until its own final callback, even after insertion.
-            func result(_ value: Result<String, Error>, polished: Bool = false) {
+            func result(_ value: Result<String, Error>, polished: PolishProvider? = nil) {
                 DispatchQueue.main.async {
-                    if case .failure = value { s.results.failed.insert(provider) }
+                    if polished == nil, case .failure = value { s.results.failed.insert(provider) }
                     let text = (try? value.get()) ?? ""
-                    if polished { s.results.polished = text }
+                    if let polished { s.results.clean[polished] = text }
                     else { s.results.raw[provider] = text }
                     self.collect(s)
                 }
@@ -183,9 +183,17 @@ final class Dictation {
                 s.streams.append(ZoomStream(terms: terms, timing: s.timing, onCaption: preview) { result($0) })
                 continue
             }
+            if plan.polishProviders.contains(.aqua) {
+                let file = VoiceProvider.secrets.appending(path: "Aqua.key")
+                if let key = try? String(contentsOf: file, encoding: .utf8)
+                    .trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
+                    s.streams.append(AquaDictation(key: key, autoLanguage: plan.russianMessenger,
+                                                   timing: s.timing) { result($0, polished: .aqua) })
+                } else { s.results.clean[.aqua] = "" }
+            }
             guard let key = provider.readKey() else {
                 s.results.raw[provider] = ""
-                if polish { s.results.polished = "" }
+                if plan.polishProviders.contains(.function) { s.results.clean[.function] = "" }
                 s.results.failed.insert(provider)
                 continue
             }
@@ -194,9 +202,9 @@ final class Dictation {
             } else {
                 s.streams.append(FunctionStream(apiKey: key, model: "function/transcribe-1.2",
                                                 terms: terms, timing: s.timing, autoLanguage: plan.russianMessenger) { result($0) })
-                if polish {
+                if plan.polishProviders.contains(.function) {
                     s.streams.append(FunctionStream(apiKey: key, model: "function/dictate-1.2",
-                                                    terms: terms, timing: s.timing, autoLanguage: plan.russianMessenger) { result($0, polished: true) })
+                                                    terms: terms, timing: s.timing, autoLanguage: plan.russianMessenger) { result($0, polished: .function) })
                 }
             }
         }
@@ -299,7 +307,9 @@ final class Dictation {
             s.raw = .success(value)
         } else if results.complete { s.raw = .success("") }
         if let polished = results.polished { s.polished = .success(polished) }
-        if let raw, raw != results.plan.primary {
+        if let fallback = results.polishChoice, fallback != results.plan.polishPrimary {
+            s.warning = "Using " + fallback.rawValue
+        } else if let raw, raw != results.plan.primary {
             s.warning = "Using " + raw.rawValue
         } else if results.complete && raw == nil && !results.failed.isEmpty {
             s.warning = "Raw transcript failed"

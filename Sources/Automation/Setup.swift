@@ -91,6 +91,8 @@ private struct SetupView: View {
     @ObservedObject var state: Setup
     @AppStorage("RawProvider") private var rawProvider = "Function"
     @AppStorage("TranscriptMode") private var transcriptMode = TranscriptMode.selected()
+    @AppStorage("PolishProvider") private var polishProvider = PolishProvider.function
+    @AppStorage("ComparePolish") private var comparePolish = false
     @AppStorage("CompareRaw") private var compareRaw = false
 
     var body: some View {
@@ -153,10 +155,19 @@ private struct SetupView: View {
             }
             .menuStyle(.borderlessButton).fixedSize()
             .help("Live transcript when Zoom is the primary provider")
-            ViewThatFits(in: .horizontal) {
-                Label("Polished · Function", systemImage: "sparkles").fixedSize()
-                Color.clear.frame(width: 0, height: 1)
+            Menu {
+                Picker("Insert polished text from", selection: $polishProvider) {
+                    ForEach(PolishProvider.allCases, id: \.self) { provider in
+                        Text(provider.rawValue).tag(provider)
+                    }
+                }.pickerStyle(.inline)
+                Divider()
+                Toggle("Run all for comparison", isOn: $comparePolish)
+            } label: {
+                Label("Polished · " + polishProvider.rawValue + (comparePolish ? " + all" : ""), systemImage: "sparkles")
             }
+            .menuStyle(.borderlessButton).fixedSize()
+            .help("Insert " + polishProvider.rawValue + (comparePolish ? " and compare both in Voice history" : "") + ". Function keeps the raw transcript.")
             Spacer(minLength: 4)
             Button(action: state.toggleBoard) {
                 Label("⌃⌥⌘/", systemImage: "rectangle.on.rectangle")

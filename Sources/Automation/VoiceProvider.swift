@@ -36,7 +36,14 @@ enum VoiceProvider: String, CaseIterable, Sendable {
     }
 }
 
+enum PolishProvider: String, CaseIterable {
+    case function = "Function"
+    case aqua = "Aqua Voice"
+}
+
 struct VoicePlan {
+    let polishPrimary: PolishProvider
+    let polishProviders: [PolishProvider]
     let primary: VoiceProvider
     let polish: Bool
     let russianMessenger: Bool
@@ -54,6 +61,9 @@ struct VoicePlan {
     init(bundleID: String, name: String, defaults: UserDefaults = .standard) {
         russianMessenger = VoiceRules.russianMessenger(bundleID: bundleID, name: name)
         polish = VoiceRules.polish(bundleID: bundleID, name: name)
+        let choice = PolishProvider(rawValue: defaults.string(forKey: "PolishProvider") ?? "") ?? .function
+        polishPrimary = choice
+        polishProviders = !polish ? [] : defaults.bool(forKey: "ComparePolish") ? PolishProvider.allCases : [choice]
         let raw = defaults.string(forKey: "RawProvider")
         let selected = VoiceProvider(rawValue: raw ?? "") ?? (raw == "Both" ? .elevenLabs : .function)
         primary = polish ? .function : selected
@@ -64,10 +74,20 @@ struct VoicePlan {
 struct VoiceResults {
     let plan: VoicePlan
     var raw = [VoiceProvider: String]()
-    var polished: String?
+    var clean = [PolishProvider: String]()
+    var polishChoice: PolishProvider? {
+        guard let value = clean[plan.polishPrimary] else { return nil }
+        if !value.isEmpty { return plan.polishPrimary }
+        return plan.polishProviders.first { clean[$0]?.isEmpty == false }
+    }
+
+    var polished: String? {
+        if let choice = polishChoice { return clean[choice] }
+        return plan.polish && clean.count == plan.polishProviders.count ? "" : nil
+    }
     var failed = Set<VoiceProvider>()
     var complete: Bool {
-        raw.count == plan.rawProviders.count && (!plan.polish || polished != nil)
+        raw.count == plan.rawProviders.count && clean.count == plan.polishProviders.count
     }
 
     var rawChoice: VoiceProvider? {
@@ -77,9 +97,8 @@ struct VoiceResults {
     }
 
     var record: VoiceRecord {
-        let clean = polished.flatMap { $0.isEmpty ? nil : $0 }
         return VoiceRecord(raw: Dictionary(uniqueKeysWithValues: raw.map { ($0.key.rawValue, $0.value) }),
-                           polished: clean.map { ["Function": $0] } ?? [:],
-                           primary: (rawChoice ?? plan.primary).rawValue, polishPrimary: clean == nil ? nil : "Function")
+                           polished: Dictionary(uniqueKeysWithValues: clean.map { ($0.key.rawValue, $0.value) }),
+                           primary: (rawChoice ?? plan.primary).rawValue, polishPrimary: polishChoice?.rawValue)
     }
 }

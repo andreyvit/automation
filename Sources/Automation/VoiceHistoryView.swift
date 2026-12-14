@@ -94,7 +94,7 @@ struct VoiceHistoryView: View {
 private extension VoiceHistoryTranscript {
     var tint: Color {
         switch label {
-        case "Zoom": Atlas.blue
+        case "Zoom", "Aqua Voice": Atlas.blue
         case "Function": Atlas.violet
         case "ElevenLabs": Atlas.apricot
         default: Atlas.secondary
@@ -112,7 +112,7 @@ private struct HistoryEntryRow: View {
         let all = entry.transcripts
         let hasPolish = all.contains { $0.polished != nil }
         let compact = width < CGFloat(all.count) * 202 && all.count > 1
-        let selected = selection ?? all.first(where: { $0.polishPrimary || $0.primary })?.label ?? all.first?.label
+        let selected = selection ?? all.first(where: { $0.polishPrimary })?.label ?? all.first(where: { $0.primary })?.label ?? all.first?.label
         VStack(alignment: .leading, spacing: 8) {
             Text(verbatim: entry.timestamp)
                 .font(.system(size: 11, weight: .semibold).monospacedDigit())
@@ -141,9 +141,10 @@ private struct HistoryEntryRow: View {
 
     @ViewBuilder
     private func rows(_ columns: [VoiceHistoryTranscript], hasPolish: Bool) -> some View {
-        row(columns, polished: false, showMode: hasPolish)
+        let raw = columns.filter { !$0.text.isEmpty }
+        if !raw.isEmpty { row(raw, polished: false, showMode: hasPolish) }
         if hasPolish {
-            row(columns, polished: true, showMode: true)
+            row(columns.filter { $0.polished != nil }, polished: true, showMode: true)
         }
     }
 
@@ -157,6 +158,12 @@ private struct HistoryEntryRow: View {
     }
 
     private func baseline(for item: VoiceHistoryTranscript, polished: Bool) -> String? {
+        if polished, let peer = entry.transcripts.first(where: { $0.label != item.label && $0.polished != nil }) {
+            return peer.polished
+        }
+        if polished, item.text.isEmpty {
+            return entry.transcripts.first(where: { $0.primary })?.text
+        }
         if item.polished != nil {
             guard let clean = item.polished, !clean.isEmpty, !item.text.isEmpty else { return nil }
             return polished ? item.text : clean
@@ -192,7 +199,7 @@ private struct TranscriptCell: View {
                         .help(mode)
                         .accessibilityLabel(mode)
                 }
-                Text(verbatim: polished ? "Polished" : item.label)
+                Text(verbatim: showMode ? item.label + (polished ? " · Polished" : " · Raw") : item.label)
                     .lineLimit(1)
                 if primary && !text.isEmpty && showPrimary {
                     Text("· Primary")

@@ -42,7 +42,7 @@ Put a Function API key with both Transcription and Dictation permissions in
 (mode 0600). Automation reads these files directly without a password manager.
 The optional `~/Library/Application Support/Automation/Dictionary.json`
 contains a JSON array of spelling hints. Telegram, Messages, WhatsApp and Signal also load
-RussianMessengerDictionary.json from the same folder and let Function detect
+RussianMessengerDictionary.json from the same folder and enable automatic detection of
 the language for both raw and polished text. Slack and other apps keep
 English and the base dictionary only. Allow microphone access from the shortcut board, then quit Aqua
 Voice. Opening Aqua Voice again hands voice shortcuts back to it.
@@ -75,7 +75,17 @@ It never selects a Bluetooth headset or changes the system input. The silent
 waveform shows the mode. Each recording stops automatically at 9 min 55 s.
 
 Raw dictation streams English audio to the selected provider. Browsers, mail
-and chat apps use Function Transcribe and Dictate in parallel. Function bills both streams in those apps.
+and chat apps use the **Polished** menu. Pick Function or Aqua Voice for insertion.
+Function Transcribe still runs for the raw archive and Undo Cleanup. Each service
+bills its own audio. Enable **Run all for comparison** in the Polished menu to
+run both polishers. The selected result can paste immediately. The other goes
+to Voice history and can serve as a fallback if the first fails.
+
+For Aqua Voice, put a dictation key in `~/.secrets/Aqua.key` (mode 0600).
+Automation uploads a WAV after recording stops. Aqua applies the account’s
+dictionary, instructions and retention settings. Local dictionary hints go
+to Function. The Aqua request contains only the audio and language setting.
+
 Change the app lists and default in `VoiceRules`. The app sends no screen
 contents. It keeps audio in memory only.
 
@@ -123,7 +133,7 @@ clipboard and archive.
 and dictionary hints to all three services, which can each bill for usage.
 Automation pastes the selected result as soon as it arrives. If it returns
 no text, another successful result can be used. The archive groups results
-under one timestamp. Polished apps always use Function alone.
+under one timestamp. Raw and polished comparison settings are independent.
 
 ## Music and Workflowy
 

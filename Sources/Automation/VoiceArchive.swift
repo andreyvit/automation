@@ -24,7 +24,7 @@ struct VoiceRecord: Sendable {
     let primary: String
     let polishPrimary: String?
 
-    private static let providers = ["Zoom", "ElevenLabs", "Function"]
+    private static let providers = ["Zoom", "ElevenLabs", "Function", "Aqua Voice"]
 
     // Keep ordinary prose unchanged. Escape lines that could be mistaken for
     // a timestamp, provider heading, or an existing escape.
@@ -47,7 +47,7 @@ struct VoiceRecord: Sendable {
     }
 
     static func transcripts(_ text: String) -> [VoiceHistoryTranscript] {
-        let headers = text.matches(of: #/(?:^|\n\n)\[(Zoom|ElevenLabs|Function) (raw|polished)( primary)?\]\n/#)
+        let headers = text.matches(of: #/(?:^|\n\n)\[(Zoom|ElevenLabs|Function|Aqua Voice) (raw|polished)( primary)?\]\n/#)
         guard headers.first?.range.lowerBound == text.startIndex else {
             var legacy = LegacyVoicePair.transcripts(text)
             if !legacy.isEmpty { legacy[0].primary = true }
