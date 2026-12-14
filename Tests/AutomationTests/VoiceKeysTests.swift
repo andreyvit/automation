@@ -34,7 +34,8 @@ final class VoiceKeysTests: XCTestCase {
 
     func testVoiceBindings() {
         XCTAssertEqual(VoiceKey.match(96, .maskSecondaryFn), .dictate)
-        XCTAssertEqual(VoiceKey.match(96, [.maskSecondaryFn, .maskShift]), .lock)
+        XCTAssertEqual(VoiceKey.match(96, [.maskSecondaryFn, .maskShift]), .dictate)
+        XCTAssertEqual(VoiceKey.match(96, .maskShift), .dictate)
         XCTAssertEqual(VoiceKey.match(96, .maskCommand), .send)
         XCTAssertEqual(VoiceKey.match(106, []), .send)
         XCTAssertEqual(VoiceKey.match(53, []), .cancel)

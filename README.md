@@ -46,8 +46,8 @@ Voice. Opening Aqua Voice again hands voice shortcuts back to it.
 
 | Action | Keyboard | Mouse |
 | --- | --- | --- |
-| Tap to start or stop, hold for push-to-talk | F5 | Button 4 |
-| Hands-free | Shift-F5 or right Option + right Command | Button 5 |
+| Tap to start or stop, hold for push-to-talk | F5 or Shift-F5 | Button 4 |
+| Hands-free | Right Option + right Command | Button 5 |
 | Finish and send, or Return when idle | F16 or Command-F5 | Middle |
 | Cancel insertion and keep the transcript | Escape | |
 | Paste last dictation | Control-Command-V | |

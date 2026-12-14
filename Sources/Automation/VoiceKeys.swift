@@ -6,8 +6,7 @@ enum VoiceKey: Equatable {
     static func match(_ key: Int, _ flags: CGEventFlags) -> Self? {
         let mods = Keyboard.modifiers(flags).subtracting(.maskSecondaryFn)
         switch (key, mods) {
-        case (96, []): return .dictate
-        case (96, .maskShift): return .lock
+        case (96, []), (96, .maskShift): return .dictate
         case (96, .maskCommand), (106, []): return .send
         case (9, [.maskControl, .maskCommand]): return .paste
         case (9, [.maskControl, .maskCommand, .maskShift]): return .useRaw
