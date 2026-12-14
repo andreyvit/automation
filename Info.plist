@@ -10,5 +10,6 @@
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSAppleEventsUsageDescription</key><string>Show the current song and artist when you request Now Playing.</string>
     <key>NSAccessibilityUsageDescription</key><string>Automation uses Accessibility for T3 Code shortcuts and system media keys.</string>
 </dict></plist>

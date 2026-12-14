@@ -16,8 +16,8 @@ final class SwitcherTests: XCTestCase {
 
     func testCatalog() {
         let sections = ShortcutCatalog.sections
-        XCTAssertEqual(sections.map { $0.rows.count }, [26, 7, 6, 4, 2, 12])
-        let keys = sections.dropLast().flatMap { $0.rows.map(\.keys) }
+        XCTAssertEqual(sections.prefix(8).map { $0.rows.count }, [26, 7, 6, 4, 2, 12, 4, 5])
+        let keys = sections.prefix(5).flatMap { $0.rows.map(\.keys) }
         XCTAssertEqual(Set(keys).count, 45)
         XCTAssertFalse(keys.contains { $0.contains("?") })
         XCTAssertEqual(sections[0].rows.first { $0.name == "T3 Code" }?.keys, "⌥J")

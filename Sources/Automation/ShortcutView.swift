@@ -1,17 +1,55 @@
 import SwiftUI
 
+enum AtlasTopic: String, CaseIterable {
+    case all = "All", apps = "Apps", ai = "AI", controls = "Controls", snippets = "Snippets"
+
+    var shortcut: KeyEquivalent {
+        switch self {
+        case .all: "1"
+        case .apps: "2"
+        case .ai: "3"
+        case .controls: "4"
+        case .snippets: "5"
+        }
+    }
+}
+
+extension ShortcutSection {
+    var topic: AtlasTopic {
+        switch title {
+        case "App switching": .apps
+        case "AI model", "AI effort", "AI speed": .ai
+        case "Date & time", "Form fills", "AI coding", "Commit messages", "Symbols": .snippets
+        default: .controls
+        }
+    }
+}
+
 struct ShortcutView: View {
-    private let sections = ShortcutCatalog.sections
+    @State private var sections = ShortcutCatalog.sections
     @State private var search = ""
-    @State private var topic: String?
+    @State private var topic = AtlasTopic.all
+    @FocusState private var searching: Bool
 
     private var matches: [ShortcutSection] {
-        let words = search.split(whereSeparator: { $0.isWhitespace })
+        let aliases = ["cmd": "⌘", "command": "⌘", "alt": "⌥", "option": "⌥",
+                       "opt": "⌥", "ctrl": "⌃", "control": "⌃", "shift": "⇧"]
+        let words = search.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        if words.isEmpty { return sections }
         return sections.compactMap { section in
-            guard topic == nil || topic == section.title else { return nil }
             let rows = section.rows.filter { row in
-                let text = [section.title, row.name, row.keys, row.detail].joined(separator: " ")
-                return words.allSatisfy { text.localizedStandardContains(String($0)) }
+                let detail = section.title == "Form fills" ? "" : row.detail
+                let text = [section.title, row.name, row.keys, detail].joined(separator: " ")
+                return words.allSatisfy { word in
+                    if section.topic == .snippets && word.hasPrefix(";") {
+                        return row.keys.hasPrefix(word)
+                    }
+                    if let modifier = aliases[word.lowercased()], row.keys.contains(modifier) { return true }
+                    if word.count == 1 && word.first?.isLetter == true {
+                        return row.keys.localizedCaseInsensitiveContains(word)
+                    }
+                    return text.localizedStandardContains(word)
+                }
             }
             guard !rows.isEmpty else { return nil }
             return ShortcutSection(title: section.title, icon: section.icon, rows: rows)
@@ -19,83 +57,196 @@ struct ShortcutView: View {
     }
 
     var body: some View {
+        let results = matches
+        let visible = results.filter { topic == .all || $0.topic == topic }
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Text("Shortcuts").font(.title2.bold())
-                Picker("Topic", selection: $topic) {
-                    Text("All topics").tag(String?.none)
-                    ForEach(sections, id: \.title) { section in
-                        Text(section.title).tag(Optional(section.title))
-                    }
-                }
-                .labelsHidden()
-                .fixedSize()
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField("Search shortcuts", text: $search).textFieldStyle(.plain)
-                    if !search.isEmpty {
-                        Button("Clear search", systemImage: "xmark.circle.fill") { search = "" }
-                            .labelStyle(.iconOnly).buttonStyle(.plain).foregroundStyle(.secondary)
-                    }
-                }
-                .padding(.horizontal, 8).padding(.vertical, 5)
-                .background(.quaternary, in: RoundedRectangle(cornerRadius: 7))
+            HStack(spacing: 14) {
+                brand
+                Spacer(minLength: 0)
+                filters(results)
+                Spacer(minLength: 0)
+                searchField
             }
-            .padding(16)
+            .padding(.leading, 84)
+            .padding(.trailing, 16)
+            .frame(height: 56)
             Divider()
-            let results = matches
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    ForEach(results, id: \.title) { section in
-                        VStack(alignment: .leading, spacing: 6) {
-                            Label(section.title, systemImage: section.icon)
-                                .font(.headline).foregroundStyle(.tint)
-                                .accessibilityAddTraits(.isHeader)
-                            VStack(spacing: 0) {
-                                ForEach(section.rows.indices, id: \.self) { index in
-                                    if index > 0 { Divider().padding(.leading, 12) }
-                                    shortcut(section.rows[index])
-                                }
-                            }
-                            .background(.background, in: RoundedRectangle(cornerRadius: 9))
-                            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(.quaternary))
-                        }
-                    }
-                }
-                .padding(16)
-            }
-            .id([topic ?? "", search])
-            .overlay {
-                if results.isEmpty {
+            GeometryReader { geometry in
+                if visible.isEmpty {
                     ContentUnavailableView {
                         Label("No matching shortcuts", systemImage: "magnifyingglass")
                     } actions: {
                         Button("Show all shortcuts") {
-                            topic = nil
+                            topic = .all
                             search = ""
                         }
                     }
+                } else {
+                    ScrollView {
+                        AtlasBoard(sections: visible, topic: topic, filtering: !search.isEmpty,
+                                   count: geometry.size.width >= 1130 ? 4 : 3)
+                            .padding(14)
+                    }
+                    .id([topic.rawValue, search])
                 }
             }
+            .background {
+                RadialGradient(colors: [Atlas.blue.opacity(0.065), .clear],
+                               center: .topLeading, startRadius: 0, endRadius: 680)
+                    .background(Color.black.opacity(0.17))
+            }
+        }
+        .task {
+            while !Task.isCancelled {
+                let remaining = 60 - Date().timeIntervalSince1970.truncatingRemainder(dividingBy: 60)
+                do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
+                sections = ShortcutCatalog.sections
+            }
+        }
+        .onExitCommand {
+            if !search.isEmpty { search = "" }
+            else if topic != .all { topic = .all }
+            else { NSApp.keyWindow?.performClose(nil) }
         }
     }
 
-    private func shortcut(_ row: ShortcutRow) -> some View {
-        HStack(spacing: 10) {
-            Text(row.name)
-            Spacer(minLength: 0)
-            if !row.detail.isEmpty {
-                Text(row.detail).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
-            }
-            if !row.keys.isEmpty {
-                Text(row.keys)
-                    .font(.system(.body, design: .rounded, weight: .semibold))
-                    .padding(.horizontal, 7).padding(.vertical, 2)
-                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
-                    .layoutPriority(1)
+    private var brand: some View {
+        HStack(spacing: 9) {
+            Image(systemName: "bolt.fill")
+                .font(.system(size: 17, weight: .heavy))
+                .foregroundStyle(Color(red: 0.05, green: 0.13, blue: 0.23))
+                .frame(width: 29, height: 29)
+                .background(LinearGradient(colors: [.mint, Atlas.blue], startPoint: .topLeading,
+                                           endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.white.opacity(0.28)))
+                .shadow(color: Atlas.blue.opacity(0.2), radius: 8, y: 2)
+                .accessibilityHidden(true)
+            Text("Automation").font(.system(size: 17, weight: .bold)).fixedSize()
+        }
+    }
+
+    private func filters(_ results: [ShortcutSection]) -> some View {
+        HStack(spacing: 2) {
+            ForEach(AtlasTopic.allCases, id: \.self) { item in
+                let count = results.filter { item == .all || item == $0.topic }
+                    .reduce(0) { $0 + $1.rows.count }
+                Button {
+                    topic = item
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(item.rawValue).font(.system(size: 12.5, weight: .semibold))
+                        Text("\(count)").monospacedDigit().font(.system(size: 11, weight: .medium))
+                            .opacity(topic == item ? 0.9 : 0.72)
+                    }
+                    .foregroundStyle(topic == item ? Atlas.blue : Atlas.secondary)
+                    .padding(.horizontal, 10)
+                    .frame(height: 27)
+                    .background(topic == item ? Atlas.blue.opacity(0.16) : .clear, in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(item.shortcut)
+                .accessibilityAddTraits(topic == item ? .isSelected : [])
+                .help("\(item.rawValue)  ⌘\(String(item.shortcut.character))")
             }
         }
-        .padding(.horizontal, 12).padding(.vertical, 5)
-        .accessibilityElement(children: .combine)
+        .fixedSize()
+        .padding(3)
+        .background(.black.opacity(0.24), in: Capsule())
+        .overlay(Capsule().strokeBorder(.white.opacity(0.065)))
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 7) {
+            Button {
+                searching = true
+                NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)
+            } label: {
+                Label("Find shortcuts", systemImage: "magnifyingglass").labelStyle(.iconOnly)
+            }
+            .keyboardShortcut("f")
+            .buttonStyle(.plain)
+            TextField("Search shortcuts", text: $search)
+                .textFieldStyle(.plain)
+                .focused($searching)
+                .foregroundStyle(Atlas.ink)
+                .font(.system(size: 13))
+            if !search.isEmpty {
+                Button("Clear search", systemImage: "xmark.circle.fill") {
+                    search = ""
+                    searching = true
+                }
+                .labelStyle(.iconOnly).buttonStyle(.plain)
+            } else {
+                Text("⌘F").font(.system(size: 11, weight: .medium)).accessibilityHidden(true)
+            }
+        }
+        .foregroundStyle(Atlas.secondary)
+        .padding(.horizontal, 10)
+        .frame(minWidth: 142, idealWidth: 218, maxWidth: 238, minHeight: 31)
+        .background(.black.opacity(0.22), in: RoundedRectangle(cornerRadius: 9))
+        .overlay(RoundedRectangle(cornerRadius: 9)
+            .strokeBorder(searching ? Atlas.blue.opacity(0.76) : .white.opacity(0.12)))
+    }
+}
+
+private struct AtlasBoard: View {
+    let sections: [ShortcutSection]
+    let topic: AtlasTopic
+    let filtering: Bool
+    let count: Int
+
+    var body: some View {
+        if topic == .all && !filtering {
+            // Keep related controls together and align the break before the longer snippet tables.
+            let primary = [
+                ["App switching"],
+                ["AI model", "AI effort", "AI speed", "Workflowy"],
+                ["AJAZZ", "Foot pedals", "Apple Music", "Form fills"],
+                ["Date & time", "AI coding"],
+            ]
+            let titles = primary.prefix(count).flatMap { $0 }
+            VStack(spacing: 16) {
+                columns(primary.prefix(count).map { names in
+                    names.compactMap { title in sections.first { $0.title == title } }
+                })
+                let rest = sections.filter { !titles.contains($0.title) }
+                if rest.count > count {
+                    columns([Array(rest.dropLast(2))] + rest.suffix(2).map { [$0] })
+                } else if !rest.isEmpty {
+                    columns(rest.map { [$0] }, wide: rest.count == 2)
+                }
+            }
+        } else if topic == .apps, let apps = sections.first {
+            AtlasCard(section: apps, lanes: min(count, max(1, (apps.rows.count + 6) / 7)))
+                .frame(maxWidth: apps.rows.count < 8 ? 440 : .infinity)
+        } else {
+            columns(distributed)
+        }
+    }
+
+    private var distributed: [[ShortcutSection]] {
+        var groups = Array(repeating: [ShortcutSection](), count: min(count, sections.count))
+        var heights = Array(repeating: 0, count: groups.count)
+        for section in sections.sorted(by: { $0.rows.count > $1.rows.count }) {
+            guard let index = heights.indices.min(by: { heights[$0] < heights[$1] }) else { break }
+            groups[index].append(section)
+            heights[index] += section.rows.count + 2
+        }
+        return groups
+    }
+
+    private func columns(_ groups: [[ShortcutSection]], wide: Bool = false) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            ForEach(groups.indices, id: \.self) { index in
+                VStack(spacing: 12) {
+                    ForEach(groups[index], id: \.title) { section in
+                        AtlasCard(section: section, lanes: wide ? 2 : 1)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .frame(maxWidth: groups.count == 1 ? 440 : groups.count == 2 && !wide ? 860 : .infinity)
     }
 }

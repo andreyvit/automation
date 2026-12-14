@@ -18,6 +18,8 @@ final class Keyboard {
         return mods == .maskControl ? commands[key] : nil
     }
 
+    private let expansion = Expansion()
+    private let appCommands = AppCommands()
     private let switcher = AppSwitcher()
     private var tap: CFMachPort?
     private var held = Set<Int>()
@@ -29,25 +31,32 @@ final class Keyboard {
             if !CGEvent.tapIsEnabled(tap: tap) { CGEvent.tapEnable(tap: tap, enable: true) }
             return CGEvent.tapIsEnabled(tap: tap)
         }
-        let events = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue)
+        let events = [CGEventType.keyDown, .keyUp, .leftMouseDown, .rightMouseDown, .otherMouseDown].reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
         guard let port = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
-            options: .defaultTap, eventsOfInterest: CGEventMask(events), callback: { _, type, event, ptr in
+            options: .defaultTap, eventsOfInterest: CGEventMask(events), callback: { proxy, type, event, ptr in
                 let keyboard = Unmanaged<Keyboard>.fromOpaque(ptr!).takeUnretainedValue()
-                return keyboard.consume(type, event) ? nil : Unmanaged.passUnretained(event)
+                return keyboard.consume(type, event, proxy) ? nil : Unmanaged.passUnretained(event)
             }, userInfo: Unmanaged.passUnretained(self).toOpaque()) else { return false }
         tap = port
         CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, port, 0), .commonModes)
         return true
     }
 
-    private func consume(_ type: CGEventType, _ event: CGEvent) -> Bool {
+    private func consume(_ type: CGEventType, _ event: CGEvent, _ proxy: CGEventTapProxy) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            expansion.reset()
             held.removeAll()
             _ = start()
             return false
         }
         let key = Int(event.getIntegerValueField(.keyboardEventKeycode))
         if type == .keyUp { return held.remove(key) != nil }
+        guard type == .keyDown else { expansion.reset(); return false }
+        if expansion.handle(event, proxy: proxy) ||
+            appCommands.handle(key: key, flags: event.flags, repeating: event.getIntegerValueField(.keyboardEventAutorepeat) != 0) {
+            held.insert(key)
+            return true
+        }
         if let shortcut = AppShortcut.match(key, event.flags) {
             held.insert(key)
             if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {

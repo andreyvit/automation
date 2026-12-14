@@ -27,10 +27,66 @@ Stop any other dock driver and disable overlapping keyboard macros first.
 The app opens the vendor HID interface (0300:3002, usage page FFA0). It
 leaves the keyboard interface alone.
 
+## Shortcut reference
+
+Reopen Automation. Cmd-1 through Cmd-5 select All, Apps, AI, Controls
+and Snippets. Cmd-F focuses search. Try an app name, a trigger like
+`;ccF`, or a modifier like `ctrl`. Escape clears a search, returns to All,
+then closes the window. The search box never expands snippets.
+
+## Music and Workflowy
+
+Control-Option-Command with L, D or N runs the corresponding Apple
+Shortcut (Apple Music Favorite, Apple Music Dislike or Apple Music Neutral).
+Keep those shortcuts installed. P shows a small Now Playing panel. macOS
+may request permission to read Music's track metadata the first time.
+
+Only the Workflowy desktop app receives Control-D (done), S (task),
+X (delete), E (expand) and C (collapse). The browser keeps its usual keys.
+
+## Editing snippets
+
+Edit the grouped arrays in `Sources/Automation/Snippets.swift` and run
+`./build.sh install`. For example, add one line to the symbols array.
+
+```swift
+.init(";wave", "Wave", "👋"),
+```
+
+Triggers are case-sensitive. A Swift entry normally requires a word
+boundary. Add `boundary: false` to match inside words. Date templates
+use ICU patterns, for example `%ICUDateTime%yyyy-MM-dd%`.
+
+Private text lives in two optional UTF-8 files under
+`~/Library/Application Support/Automation/`. Edit them and relaunch the
+app. Keep both files outside the repository, with directory mode 700
+and file mode 600.
+
+- `Coding.json` contains an array of records. Example below. Set
+  `"wordOnly": true` to require a word boundary.
+- `Forms.json` maps triggers to plain text. Use the keys from `formLabels`
+  in Swift. The reference window receives only labels and triggers.
+  Anyone with access to the file can read the values.
+
+```json
+[
+  {"trigger": "aademo", "name": "Explain", "text": "Explain the change."}
+]
+```
+
+```json
+{"eemm": "me@example.com", "eedm": "me+%ICUDateTime%yyMMdd%@example.com"}
+```
+
+A single escaped tab (`\t`) separates two fields. A form's second value
+is typed only if the same app has focused a secure password field.
+The matcher keeps only possible trigger prefixes, resets on clicks or
+app changes, and skips secure input. It leaves the clipboard alone.
+
 ## App switching
 
 Global shortcuts use Option, sometimes with Shift or Control. Reopen
-Automation and select App switching to see the list. Search for “Switch back”
+Automation and select Apps to see the list. Search for “Switch back”
 to see which apps return to the previous visible app on a second press.
 Other bindings hide the active app. The app uses macOS activation history,
 including switches made with the mouse and Cmd-Tab.

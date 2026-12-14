@@ -70,6 +70,6 @@ enum ShortcutCatalog {
                 .init(name: "Mute", keys: "Center button", detail: ""),
                 .init(name: "Next track", keys: "Right button", detail: "")
             ])
-        ]
+        ] + AppCommands.sections + Snippets.sections(formKeys: Set(Snippets.forms.map(\.trigger)))
     }
 }

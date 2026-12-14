@@ -11,10 +11,21 @@ final class Setup: ObservableObject {
 
     func show() {
         if window?.isVisible != true {
-            let panel = NSWindow(contentViewController: NSHostingController(rootView: SetupView(state: self)))
+            let host = NSHostingController(rootView: SetupView(state: self))
+            host.sizingOptions = []
+            host.safeAreaRegions = []
+            let panel = AtlasWindow(contentViewController: host)
             panel.title = "Automation"
-            panel.styleMask = [.titled, .closable, .resizable]
-            panel.setContentSize(NSSize(width: 620, height: 640))
+            panel.styleMask = [.titled, .closable, .resizable, .fullSizeContentView]
+            panel.appearance = NSAppearance(named: .darkAqua)
+            panel.titleVisibility = .hidden
+            panel.titlebarAppearsTransparent = true
+            panel.titlebarSeparatorStyle = .none
+            panel.isMovableByWindowBackground = true
+            panel.backgroundColor = NSColor(Atlas.canvas)
+            panel.contentMinSize = NSSize(width: 870, height: 480)
+            let screen = panel.screen?.visibleFrame.size ?? NSSize(width: 1220, height: 810)
+            panel.setContentSize(NSSize(width: min(1220, screen.width), height: min(810, screen.height)))
             panel.isReleasedWhenClosed = false
             panel.center()
             window = panel
@@ -33,19 +44,40 @@ final class Setup: ObservableObject {
     }
 }
 
+// An accessory app has no main menu to dispatch standard editing shortcuts.
+private final class AtlasWindow: NSWindow {
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command {
+            if event.charactersIgnoringModifiers == "w" {
+                performClose(nil)
+                return true
+            }
+            if let editor = firstResponder as? NSTextView {
+                switch event.charactersIgnoringModifiers {
+                case "a": editor.selectAll(nil)
+                case "c": editor.copy(nil)
+                case "v": editor.paste(nil)
+                case "x": editor.cut(nil)
+                case "z": editor.undoManager?.undo()
+                default: return super.performKeyEquivalent(with: event)
+                }
+                return true
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
 private struct SetupView: View {
     @ObservedObject var state: Setup
 
     var body: some View {
         VStack(spacing: 0) {
+            ShortcutView()
             if !state.trusted {
-                HStack(spacing: 12) {
-                    Image(systemName: "lock.fill").font(.title2).foregroundStyle(.orange)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Accessibility required").font(.headline)
-                        Text("Turn on Automation in System Settings to enable shortcuts and media keys.")
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                HStack(spacing: 10) {
+                    Image(systemName: "lock.fill").foregroundStyle(.orange)
+                    Text("Allow Automation in Accessibility to enable shortcuts and media keys.")
                     Spacer()
                     Button("Open Accessibility Settings…") {
                         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
@@ -54,41 +86,67 @@ private struct SetupView: View {
                     }
                     .buttonStyle(.borderedProminent)
                 }
-                .padding(16)
-                .background(.orange.opacity(0.08))
-                Divider()
+                .padding(12)
+                .background(.orange.opacity(0.10))
             }
-
-            ShortcutView()
-
+            if let error = state.error {
+                Text(error).foregroundStyle(.red).padding(8).textSelection(.enabled)
+            }
             Divider()
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Toggle("Open at Login", isOn: Binding(get: {
-                        state.login == .enabled || state.login == .requiresApproval
-                    }, set: state.setLogin))
-                    if state.login == .requiresApproval {
-                        Button("Approve in Login Items…") { SMAppService.openSystemSettingsLoginItems() }
-                    }
-                    Spacer()
-                    if state.trusted {
-                        if state.listening {
-                            Label("Accessibility allowed", systemImage: "checkmark.circle.fill")
-                                .foregroundStyle(.green)
-                        } else {
-                            Text("Waiting for keyboard access…").foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                if let error = state.error { Text(error).foregroundStyle(.red) }
-                HStack {
-                    Button("Quit Automation") { NSApp.terminate(nil) }
-                    Spacer()
-                    Button("Done") { NSApp.keyWindow?.close() }.keyboardShortcut(.defaultAction)
-                }
-            }
-            .padding(16)
+            footer
         }
-        .frame(minWidth: 540, minHeight: 440)
+        .foregroundStyle(Atlas.ink)
+        .background(Atlas.canvas)
+        .tint(Atlas.blue)
+        .preferredColorScheme(.dark)
+    }
+
+    private var footer: some View {
+        HStack(spacing: 14) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 14) {
+                    legend("⌃", "Control")
+                    legend("⌥", "Option")
+                    legend("⇧", "Shift")
+                    legend("⌘", "Command")
+                    Label("Switch back", systemImage: "arrow.uturn.backward")
+                }
+                .fixedSize()
+                Label("Switch back", systemImage: "arrow.uturn.backward")
+            }
+            Spacer(minLength: 4)
+            if state.trusted {
+                HStack(spacing: 6) {
+                    Circle().fill(state.listening ? Color.mint : .orange)
+                        .frame(width: 6, height: 6)
+                    Text(state.listening ? "Listening" : "Waiting for keyboard access…")
+                }
+                .help("Accessibility allowed")
+            }
+            Divider().frame(height: 14)
+            Toggle("Open at Login", isOn: Binding(get: {
+                state.login == .enabled || state.login == .requiresApproval
+            }, set: state.setLogin))
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+            if state.login == .requiresApproval {
+                Button("Approve in Login Items…") { SMAppService.openSystemSettingsLoginItems() }
+            }
+            Divider().frame(height: 14)
+            Button("Quit Automation") { NSApp.terminate(nil) }
+                .keyboardShortcut("q")
+                .buttonStyle(.plain)
+        }
+        .font(.system(size: 11.5, weight: .medium))
+        .foregroundStyle(Atlas.secondary)
+        .padding(.horizontal, 18)
+        .frame(height: 39)
+    }
+
+    private func legend(_ symbol: String, _ label: String) -> some View {
+        HStack(spacing: 4) {
+            Text(symbol).font(.system(size: 13, weight: .semibold)).foregroundStyle(Atlas.ink)
+            Text(label)
+        }
     }
 }
