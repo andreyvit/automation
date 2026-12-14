@@ -18,6 +18,11 @@ final class Keyboard {
         return mods == .maskControl ? commands[key] : nil
     }
 
+    static func togglesBoard(_ key: Int, _ flags: CGEventFlags) -> Bool {
+        key == 44 && modifiers(flags) == [.maskControl, .maskAlternate, .maskCommand]
+    }
+
+    var toggleBoard: () -> Void = {}
     let voiceKeys = VoiceKeys()
     private let expansion = Expansion()
     private let appCommands = AppCommands()
@@ -56,6 +61,13 @@ final class Keyboard {
         let key = Int(event.getIntegerValueField(.keyboardEventKeycode))
         if type == .keyUp { return held.remove(key) != nil }
         guard type == .keyDown else { expansion.reset(); return false }
+        if Self.togglesBoard(key, event.flags) {
+            expansion.reset()
+            if held.insert(key).inserted && event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+                DispatchQueue.main.async { [toggleBoard] in toggleBoard() }
+            }
+            return true
+        }
         if expansion.handle(event, proxy: proxy) ||
             appCommands.handle(key: key, flags: event.flags, repeating: event.getIntegerValueField(.keyboardEventAutorepeat) != 0) {
             held.insert(key)

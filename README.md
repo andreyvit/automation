@@ -29,8 +29,9 @@ leaves the keyboard interface alone.
 
 ## Shortcut reference
 
-Reopen Automation. Cmd-1 through Cmd-5 select All, Apps, AI, Controls
-and Snippets. Cmd-F focuses search. Try an app name, a trigger like
+Control-Option-Command-/ shows or hides Automation from any app.
+Cmd-1 through Cmd-5 select All, Apps, AI, Controls and Snippets. Find Voice
+under Controls. Cmd-F focuses search. Try an app name, a trigger like
 `;ccF`, or a modifier like `ctrl`. Escape clears a search, returns to All,
 then closes the window. The search box never expands snippets.
 
@@ -64,7 +65,7 @@ parallel to polish the text. Function bills both streams in those apps.
 Change the app lists and default in `VoiceRules`. The app sends no screen
 contents. It keeps audio in memory only.
 
-Even after Escape, Function finishes the request and Automation appends
+Escape immediately hides the panel. Function still finishes the request and Automation appends
 the raw text to `~/Personal/Dictation/YYYY/<hostname>-YYYYMMDD.txt`.
 These are private plain text files with no automatic deletion. After a
 restart, Paste Last recovers raw text from the log. If the app loses focus

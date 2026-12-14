@@ -12,12 +12,28 @@ final class Setup: ObservableObject {
     @Published var error: String?
     private var window: NSWindow?
 
+    private var previousApp: NSRunningApplication?
+
+    func toggleBoard() {
+        if let window, window.isKeyWindow {
+            window.orderOut(nil)
+            if let previousApp, !previousApp.isTerminated { previousApp.activate() }
+            self.previousApp = nil
+        } else {
+            show()
+        }
+    }
+
     func show() {
+        if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != getpid() {
+            previousApp = front
+        }
         if window?.isVisible != true {
             let host = NSHostingController(rootView: SetupView(state: self))
             host.sizingOptions = []
             host.safeAreaRegions = []
             let panel = AtlasWindow(contentViewController: host)
+            panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
             panel.title = "Automation"
             panel.styleMask = [.titled, .closable, .resizable, .fullSizeContentView]
             panel.appearance = NSAppearance(named: .darkAqua)
@@ -118,6 +134,12 @@ private struct SetupView: View {
                 Label("Switch back", systemImage: "arrow.uturn.backward")
             }
             Spacer(minLength: 4)
+            Button(action: state.toggleBoard) {
+                Label("⌃⌥⌘/", systemImage: "rectangle.on.rectangle")
+            }
+            .buttonStyle(.plain)
+            .help("Show or hide Automation from any app")
+            Divider().frame(height: 14)
             if state.microphone != .authorized {
                 Button("Allow microphone", systemImage: "mic") {
                     if state.microphone == .notDetermined {

@@ -18,6 +18,20 @@ final class VoiceKeysTests: XCTestCase {
         XCTAssertFalse(VoiceKeys.isTap(down: start, up: start - 1))
     }
 
+    func testVoiceControls() {
+        let cards = ShortcutCatalog.sections.filter { $0.topic == .controls && $0.title == "Voice" }
+        XCTAssertEqual(cards.map(\.title), ["Voice"])
+        XCTAssertEqual(cards.first?.rows.count, 8)
+    }
+
+    func testBoardToggle() {
+        let chord: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl]
+        XCTAssertTrue(Keyboard.togglesBoard(44, chord))
+        XCTAssertFalse(Keyboard.togglesBoard(44, chord.union(.maskShift)))
+        XCTAssertFalse(Keyboard.togglesBoard(44, [.maskCommand, .maskAlternate]))
+        XCTAssertFalse(Keyboard.togglesBoard(43, chord))
+    }
+
     func testVoiceBindings() {
         XCTAssertEqual(VoiceKey.match(96, .maskSecondaryFn), .dictate)
         XCTAssertEqual(VoiceKey.match(96, [.maskSecondaryFn, .maskShift]), .lock)

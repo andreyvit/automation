@@ -30,6 +30,7 @@ struct AtlasCard: View {
         case "AI effort": Color(red: 0.88, green: 0.62, blue: 1)
         case "AI speed": .yellow
         case "AJAZZ": Atlas.apricot
+        case "Voice": Color(red: 0.42, green: 1, blue: 0.79)
         case "Apple Music": Atlas.rose
         case "Workflowy": Color(red: 0.58, green: 0.76, blue: 1)
         case "Foot pedals": Color(red: 0.72, green: 0.85, blue: 0.52)

@@ -39,7 +39,7 @@ struct ShortcutView: View {
         return sections.compactMap { section in
             let rows = section.rows.filter { row in
                 let detail = section.title == "Form fills" ? "" : row.detail
-                let text = [section.title, row.name, row.keys, detail].joined(separator: " ")
+                let text = [section.title, section.title == "Voice" ? "dictation speech push-to-talk PTT" : "", row.name, row.keys, detail].joined(separator: " ")
                 return words.allSatisfy { word in
                     if section.topic == .snippets && word.hasPrefix(";") {
                         return row.keys.hasPrefix(word)
@@ -202,7 +202,7 @@ private struct AtlasBoard: View {
             let primary = [
                 ["App switching"],
                 ["AI model", "AI effort", "AI speed", "Workflowy"],
-                ["AJAZZ", "Foot pedals", "Apple Music", "Form fills"],
+                ["Voice", "AJAZZ", "Foot pedals"],
                 ["Date & time", "AI coding"],
             ]
             let titles = primary.prefix(count).flatMap { $0 }

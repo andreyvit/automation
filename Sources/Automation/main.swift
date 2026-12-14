@@ -45,6 +45,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         _ = VoiceRules.handlers
+        keyboard.toggleBoard = { [weak self] in self?.setup.toggleBoard() }
         keyboard.send = { [weak self] in self?.send($0) }
         refresh()
         if !setup.trusted || !UserDefaults.standard.bool(forKey: "onboarded") {

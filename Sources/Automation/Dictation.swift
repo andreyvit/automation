@@ -12,7 +12,7 @@ final class Dictation {
     private let log = Logger(subsystem: "com.andreyvit.Automation", category: "Voice")
     private var current: Session?
     private var last: Session?
-    var active: Bool { current != nil }
+    var active: Bool { current?.cancelled == false }
 
     private final class Session {
         let date = Date()
@@ -35,7 +35,10 @@ final class Dictation {
     func perform(_ key: VoiceKey) {
         switch key {
         case .cancel:
-            current?.cancelled = true
+            guard let current else { return }
+            current.cancelled = true
+            current.send = false
+            hud.hide()
             stop()
         case .send:
             if let current {
@@ -89,7 +92,8 @@ final class Dictation {
                 }
             }
         case .dictate, .lock:
-            if let current {
+            // A cancelled recording can finish archiving while the next one starts.
+            if let current, !current.cancelled {
                 if key == .lock && !current.locked && current.finished == nil {
                     current.locked = true
                     hud.lock()
@@ -170,7 +174,7 @@ final class Dictation {
         guard let s = current, s.finished == nil else { return }
         s.finished = ProcessInfo.processInfo.systemUptime
         s.limit?.cancel()
-        hud.finishing()
+        if !s.cancelled { hud.finishing() }
         audio.async {
             self.capture.stop()
             for stream in s.streams { stream.finish() }
@@ -185,7 +189,7 @@ final class Dictation {
                     do { try VoiceArchive().append(text, at: s.date) }
                     catch { DispatchQueue.main.async {
                         self.log.error("Could not save dictation log")
-                        if !self.active { self.hud.message("Could not save log", error: true) }
+                        if !self.active && !s.cancelled { self.hud.message("Could not save log", error: true) }
                     } }
                 }
             } else if case .failure = result {
@@ -194,9 +198,14 @@ final class Dictation {
             }
         } else { s.polished = result }
         guard current === s else {
+            if s.cancelled && (last?.start ?? -1) < s.start {
+                let clean = (try? s.polished?.get()) ?? ""
+                s.text = clean.isEmpty ? ((try? s.raw?.get()) ?? "") : clean
+                if !s.text.isEmpty { last = s }
+            }
             if last === s && !active {
                 if s.undoRequested { s.undoRequested = false; perform(.useRaw) }
-                else if let warning = s.warning { hud.message(warning, error: true) }
+                else if !s.cancelled, let warning = s.warning { hud.message(warning, error: true) }
             }
             return
         }
@@ -209,12 +218,14 @@ final class Dictation {
         log.notice("Transcript ready in \(ms) ms")
         let original = (try? s.raw?.get()) ?? ""
         guard !original.isEmpty || !clean.isEmpty else {
-            return hud.message(s.warning ?? "No speech detected", error: true)
+            if !s.cancelled { hud.message(s.warning ?? "No speech detected", error: true) }
+            return
         }
         let text = clean.isEmpty ? original : clean
         s.text = text
         last = s
-        if s.cancelled || s.target == nil {
+        guard !s.cancelled else { return }
+        if s.target == nil {
             hud.message(s.warning ?? "Kept · ⌃⌘V to paste", error: s.warning != nil)
         } else {
             if s.warning == nil && s.polished != nil && clean.isEmpty { s.warning = "Cleanup failed · raw" }
