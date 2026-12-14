@@ -58,6 +58,10 @@ enum ShortcutCatalog {
                 ai("standard", "Standard"), ai("fast", "Fast"), ai("ultrafast", "Ultrafast", "Where available"),
                 ai("toggle", "Toggle speed", "Standard ↔ fastest available")
             ]),
+            .init(title: "Foot pedals", icon: "shoeprints.fill", rows: [
+                .init(name: "Left pedal", keys: "F16", detail: "Page Up"),
+                .init(name: "Right pedal", keys: "F5", detail: "Page Down · Aqua Voice")
+            ]),
             .init(title: "AJAZZ", icon: "square.grid.3x2", rows: deck + [
                 .init(name: "Effort", keys: "Left knob", detail: "Press for Medium"),
                 .init(name: "System volume", keys: "Large knob", detail: "Press to play or pause"),

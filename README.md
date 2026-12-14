@@ -69,6 +69,22 @@ Media controls work across apps. T3 controls require a focused composer.
 The app uses T3's accessible picker, so a brief popup is normal. It never
 types a command into the draft or presses Return or Escape.
 
+## Bluetooth foot pedals
+
+Set the Bluetooth Music Pedal to Page Up / Page Down mode. Automation maps
+the left pedal to F16 and the right to F5 (Aqua Voice). It targets only the
+Bluetooth keyboard service with the matching product name and IDs 04e8:7021.
+It leaves Page Up and Page Down on other keyboards alone.
+
+IOKit reports existing services on startup and new ones on reconnect.
+Automation also reapplies the mapping on wake. Each write goes to that
+service alone and is checked by reading back UserKeyMapping. The app
+does not change the pedal firmware. Disable any older login or Shortcuts
+automation that sets the same mapping.
+
+With the app running and the pedal connected, run
+`CHECK_PEDALS=1 swift test --filter PedalTests` to verify the live mapping.
+
 ## Displays
 
 The app reads the local TalkingDuck MCP tool `get_usage_limits` on

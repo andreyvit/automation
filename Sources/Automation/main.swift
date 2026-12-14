@@ -29,6 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let setup = Setup()
     private let keyboard = Keyboard()
     private let panels = Panels()
+    private let pedals = Pedals()
     private let t3 = T3Controller()
     private let queue = DispatchQueue(label: "Automation.T3", qos: .userInitiated)
     private let log = Logger(subsystem: "com.andreyvit.Automation", category: "Commands")
@@ -51,6 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.refresh() }
         panels.start { [weak self] image, index in self?.deck.setImage(image, at: index) }
         deck.start()
+        pedals.start()
         log.notice("Started. Accessibility \(self.setup.trusted), keyboard \(self.setup.listening)")
     }
 
