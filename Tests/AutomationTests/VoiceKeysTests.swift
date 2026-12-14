@@ -21,7 +21,7 @@ final class VoiceKeysTests: XCTestCase {
     func testVoiceControls() {
         let cards = ShortcutCatalog.sections.filter { $0.topic == .controls && $0.title == "Voice" }
         XCTAssertEqual(cards.map(\.title), ["Voice"])
-        XCTAssertEqual(cards.first?.rows.count, 8)
+        XCTAssertEqual(cards.first?.rows.count, 9)
         XCTAssertEqual(cards.first?.rows.first { $0.name == "Hands-free" }?.keys, "Mouse 5")
     }
 
@@ -31,6 +31,30 @@ final class VoiceKeysTests: XCTestCase {
         XCTAssertFalse(Keyboard.togglesBoard(44, chord.union(.maskShift)))
         XCTAssertFalse(Keyboard.togglesBoard(44, [.maskCommand, .maskAlternate]))
         XCTAssertFalse(Keyboard.togglesBoard(43, chord))
+    }
+
+    func testRightCommandThresholds() {
+        let right = CGEventFlags.maskCommand.union(CGEventFlags(rawValue: 0x10))
+        XCTAssertEqual(CommandHold.previewMS, 300)
+        for ms in [1, 299, 300, 499, 500, 1600] {
+            var hold = CommandHold()
+            XCTAssertEqual(hold.update(.flagsChanged, key: 54, flags: right, time: 10, canStart: true), .begin)
+            XCTAssertEqual(hold.update(.flagsChanged, key: 54, flags: [], time: 10 + UInt64(ms) * 1_000_000,
+                                       canStart: false), ms < 500 ? .discard : .finish)
+        }
+    }
+
+    func testCommandShortcutsNeverFinishDictation() {
+        let right = CGEventFlags.maskCommand.union(CGEventFlags(rawValue: 0x10))
+        var hold = CommandHold()
+        XCTAssertNil(hold.update(.flagsChanged, key: 55, flags: .maskCommand, time: 0, canStart: true))
+        XCTAssertNil(hold.update(.flagsChanged, key: 54, flags: right.union(.maskAlternate), time: 0, canStart: true))
+        XCTAssertNil(hold.update(.flagsChanged, key: 54, flags: right, time: 0, canStart: false))
+        for (type, code) in [(CGEventType.keyDown, 8), (.keyDown, 48), (.flagsChanged, 61), (.leftMouseDown, 0)] {
+            XCTAssertEqual(hold.update(.flagsChanged, key: 54, flags: right, time: 0, canStart: true), .begin)
+            XCTAssertEqual(hold.update(type, key: code, flags: right, time: 600_000_000, canStart: false), .discard)
+            XCTAssertNil(hold.update(.flagsChanged, key: 54, flags: [], time: 700_000_000, canStart: true))
+        }
     }
 
     func testVoiceBindings() {

@@ -1,3 +1,4 @@
+import Carbon.HIToolbox
 import AppKit
 import AVFoundation
 import OSLog
@@ -21,6 +22,9 @@ final class Dictation {
         var inserted: VoiceTarget?
         var text = ""
         var undoRequested = false
+        var commandHeld = false
+        var discarded = false
+        var preview = false
         var locked = false
         var send = false
         var cancelled = false
@@ -110,7 +114,25 @@ final class Dictation {
         } else { stop() }
     }
 
-    private func begin(locked: Bool) {
+    func beginCommand() {
+        guard !active, !IsSecureEventInputEnabled(),
+              AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
+        begin(locked: false, commandHeld: true)
+    }
+
+    func endCommand(discard: Bool) {
+        guard let s = current, s.commandHeld, s.finished == nil else { return }
+        guard discard else { stop(); return }
+        s.discarded = true
+        current = nil
+        s.limit?.cancel()
+        if s.preview { hud.hide() }
+        // Never commit, log, or replace Paste Last for a tap or a shortcut.
+        s.streams.forEach { $0.cancel() }
+        audio.async { self.capture.stop() }
+    }
+
+    private func begin(locked: Bool, commandHeld: Bool = false) {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized: break
         case .notDetermined:
@@ -129,6 +151,7 @@ final class Dictation {
         let app = NSWorkspace.shared.frontmostApplication
         let polish = VoiceRules.polish(bundleID: app?.bundleIdentifier ?? "", name: app?.localizedName ?? "")
         let s = Session()
+        s.commandHeld = commandHeld
         current = s
         s.locked = locked
         for model in polish ? ["transcribe", "dictate"] : ["transcribe"] {
@@ -139,28 +162,46 @@ final class Dictation {
                 }
             }
             s.streams.append(stream)
-            stream.start()
+            if !commandHeld { stream.start() }
         }
         audio.async { [streams = s.streams] in
             let fail: (String) -> Void = { _ in
                 DispatchQueue.main.async {
                     guard self.current === s else { return }
                     s.warning = "Mic unavailable"
-                    self.stop()
+                    if !s.commandHeld { self.stop() }
                 }
             }
             do {
                 let mic = try self.capture.start(onAudio: { bytes, level in
                     for stream in streams { stream.append(bytes) }
-                    DispatchQueue.main.async { if self.current === s { self.hud.level(level) } }
+                    DispatchQueue.main.async { if self.current === s && s.preview { self.hud.level(level) } }
                 }, onError: fail)
                 let ms = Int((ProcessInfo.processInfo.systemUptime - s.start) * 1000)
                 self.log.notice("Mic ready in \(ms) ms, \(mic, privacy: .public)")
             } catch { fail(error.localizedDescription) }
         }
-        hud.begin(polish: polish, locked: locked)
-        s.target = VoiceTarget()
-        if s.target?.bundleID != app?.bundleIdentifier { s.target = nil }
+        if commandHeld {
+            // Capture immediately. FunctionStream buffers early frames until start().
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(CommandHold.previewMS)) { [weak s] in
+                guard let s, self.current === s, s.finished == nil else { return }
+                s.preview = true
+                self.hud.begin(polish: polish, locked: false)
+                if s.warning != nil { return }
+                s.streams.forEach { $0.start() }
+            }
+        } else {
+            s.preview = true
+            hud.begin(polish: polish, locked: locked)
+        }
+        // Keep Accessibility queries out of the modifier event callback.
+        let captureTarget = {
+            guard self.current === s, NSWorkspace.shared.frontmostApplication == app else { return }
+            s.target = VoiceTarget()
+            if s.target?.bundleID != app?.bundleIdentifier { s.target = nil }
+        }
+        if commandHeld { DispatchQueue.main.async(execute: captureTarget) }
+        else { captureTarget() }
         let limit = DispatchWorkItem { [weak s] in
             guard let s, self.current === s else { return }
             s.warning = "Recording limit reached"
@@ -179,9 +220,12 @@ final class Dictation {
             self.capture.stop()
             for stream in s.streams { stream.finish() }
         }
+        // A stream can fail before the right Command key comes up.
+        if s.commandHeld { deliverIfReady(s) }
     }
 
     private func result(_ result: Result<String, Error>, raw: Bool, session s: Session) {
+        guard !s.discarded else { return }
         if raw {
             s.raw = result
             if case .success(let text) = result, !text.isEmpty {
@@ -194,9 +238,15 @@ final class Dictation {
                 }
             } else if case .failure = result {
                 s.warning = "Raw transcript failed"
-                if current === s && s.streams.count == 1 { stop() }
+                if current === s && !s.commandHeld && s.streams.count == 1 { stop() }
             }
         } else { s.polished = result }
+        deliverIfReady(s)
+    }
+
+    private func deliverIfReady(_ s: Session) {
+        // An early failure must not turn a shortcut into a dictation.
+        if s.commandHeld && s.finished == nil { return }
         guard current === s else {
             if s.cancelled && (last?.start ?? -1) < s.start {
                 let clean = (try? s.polished?.get()) ?? ""

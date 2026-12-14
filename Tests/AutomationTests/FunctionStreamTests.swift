@@ -72,6 +72,26 @@ final class FunctionStreamTests: XCTestCase {
         })
     }
 
+    func testTentativeAudioStaysLocalUntilStart() {
+        let socket = Socket()
+        let tap = stream([])
+        let audio = Data(repeating: 1, count: 3200)
+        tap.append(audio)
+        tap.cancel()
+        queue.sync { XCTAssertTrue(requests.isEmpty) }
+        let hold = stream([socket])
+        hold.append(audio)
+        queue.sync { XCTAssertTrue(requests.isEmpty) }
+        hold.start()
+        queue.sync { socket.created() }
+        queue.sync { XCTAssertEqual(socket.frames, [audio]) }
+        hold.cancel()
+        queue.sync {
+            XCTAssertTrue(socket.cancelled)
+            XCTAssertTrue(socket.commands.isEmpty)
+        }
+    }
+
     func testFastStopWaitsForSettingsThenSendsTailAndCommitInOrder() throws {
         let socket = Socket()
         let stream = stream([socket], terms: ["A & B", "Тбилиси"])

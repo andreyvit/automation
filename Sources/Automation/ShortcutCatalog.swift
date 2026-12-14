@@ -74,6 +74,7 @@ enum ShortcutCatalog {
             .init(title: "Voice", icon: "waveform", rows: [
                 .init(name: "Tap to toggle · hold to talk", keys: "F5", detail: "Mic · Mouse 4"),
                 .init(name: "Tap to toggle · hold to talk", keys: "⇧F5", detail: ""),
+                .init(name: "Hold to talk", keys: "Right ⌘", detail: "500 ms"),
                 .init(name: "Hands-free", keys: "Mouse 5", detail: ""),
                 .init(name: "Send", keys: "F16", detail: "Middle click · ⌘F5"),
                 .init(name: "Cancel and keep", keys: "Esc", detail: ""),

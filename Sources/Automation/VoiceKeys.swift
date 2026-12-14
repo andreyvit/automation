@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 
 enum VoiceKey: Equatable {
     case dictate, lock, send, cancel, paste, useRaw, pasteRaw
@@ -26,7 +27,38 @@ enum VoiceKey: Equatable {
     }
 }
 
+struct CommandHold {
+    static let previewMS = 300
+    static let minimumMS = 500
+    enum Action { case begin, discard, finish }
+    private var down: CGEventTimestamp?
+
+    mutating func update(_ type: CGEventType, key: Int, flags: CGEventFlags,
+                         time: CGEventTimestamp, canStart: Bool) -> Action? {
+        if type == .flagsChanged && key == kVK_RightCommand {
+            // Device-specific flags distinguish right Command from the left key.
+            if flags.rawValue & 0x10 != 0 {
+                guard down == nil, canStart, flags.rawValue & 0x08 == 0,
+                      Keyboard.modifiers(flags) == .maskCommand else { return nil }
+                down = time
+                return .begin
+            }
+            guard let start = down else { return nil }
+            down = nil
+            return time >= start && time - start >= UInt64(Self.minimumMS) * 1_000_000 ? .finish : .discard
+        }
+        guard down != nil else { return nil }
+        switch type {
+        case .keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            down = nil
+            return .discard
+        default: return nil
+        }
+    }
+}
+
 final class VoiceKeys {
+    private var command = CommandHold()
     private let voice = Dictation()
     private var held = [Int: (action: VoiceKey, down: CGEventTimestamp)]()
 
@@ -44,12 +76,23 @@ final class VoiceKeys {
 
     func reset() {
         held.removeAll()
+        command = CommandHold()
+        voice.endCommand(discard: true)
         if voice.active { voice.perform(.cancel) }
     }
 
     func consume(_ type: CGEventType, _ event: CGEvent) -> Bool {
         let mouse = type == .otherMouseDown || type == .otherMouseUp
         let number = Int(event.getIntegerValueField(mouse ? .mouseEventButtonNumber : .keyboardEventKeycode))
+        let gesture = command.update(type, key: number, flags: event.flags, time: event.timestamp,
+                                    canStart: available && !voice.active)
+        switch gesture {
+        case .begin: voice.beginCommand()
+        case .finish: voice.endCommand(discard: false)
+        case .discard: voice.endCommand(discard: true)
+        case nil: break
+        }
+        if type == .flagsChanged { return false }
         let id = mouse ? 1000 + number : number
         if type == .keyUp || type == .otherMouseUp {
             guard let press = held.removeValue(forKey: id) else { return false }
