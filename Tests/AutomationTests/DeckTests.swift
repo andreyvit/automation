@@ -71,6 +71,22 @@ final class DeckTests: XCTestCase {
         }
     }
 
+    func testClearDisplayUsesFullScreenSelectorOnlyOnInitialization() throws {
+        var clear = Data(count: 1024)
+        clear.replaceSubrange(0..<8, with: "CRT\0\0CLE".utf8)
+        clear[11] = 0xff
+        var display = DeckDisplay()
+        var packets: [Data] = []
+        display.initialize { packets.append($0) }
+        XCTAssertEqual(packets, [DeckReport.initialize, DeckReport.brightness, clear])
+
+        display.set(try image(), at: 0)
+        packets.removeAll()
+        display.update { packets.append($0) }
+        XCTAssertFalse(packets.contains(clear))
+        XCTAssertEqual(packets.last, DeckReport.flush)
+    }
+
     func testDataReportsAtAndAcrossBoundaries() {
         for count in [1, 1023, 1024, 1025, 2048, 3081] {
             let payload = Data((0..<count).map { UInt8(truncatingIfNeeded: $0 + 1) })
@@ -121,7 +137,9 @@ final class DeckTests: XCTestCase {
         display.set(try image(), at: 0)
         display.set(try image(0.5), at: 4)
         display.initialize { packets.append($0) }
-        XCTAssertEqual(Array(packets.prefix(2)), [DeckReport.initialize, DeckReport.brightness])
+        XCTAssertEqual(Array(packets.prefix(3)), [DeckReport.initialize, DeckReport.brightness, DeckReport.clearDisplay])
+        XCTAssertEqual(packets.filter { $0 == DeckReport.clearDisplay }.count, 1)
+        XCTAssertTrue(packets[3].starts(with: announce))
         XCTAssertEqual(packets.filter { $0.starts(with: announce) }.map { $0[12] }, [1, 5])
         XCTAssertEqual(packets.filter { $0 == DeckReport.flush }.count, 1)
         XCTAssertEqual(packets.last, DeckReport.flush)
@@ -134,6 +152,7 @@ final class DeckTests: XCTestCase {
         packets.removeAll()
         display.set(try image(0.25), at: 4)
         display.update { packets.append($0) }
+        XCTAssertFalse(packets.contains(DeckReport.clearDisplay))
         XCTAssertEqual(packets.filter { $0.starts(with: announce) }.map { $0[12] }, [5])
         XCTAssertEqual(packets.last, DeckReport.flush)
     }

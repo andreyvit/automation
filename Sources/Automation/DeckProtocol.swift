@@ -47,6 +47,9 @@ enum DeckReport {
     static let size = 1024
     static let initialize = command("DIS")
     static let brightness = command("LIG", [70])
+    // AKP03E PXL: CLE reads the selector at offset 11. 0xff clears the
+    // full display buffer to black without replacing the stored logo.
+    static let clearDisplay = command("CLE", [0, 0xff])
     static let keepAlive = command("CONNECT")
     static let sleep = command("HAN")
     static let flush = command("STP")
@@ -91,6 +94,7 @@ struct DeckDisplay {
         sent = [Data?](repeating: nil, count: Self.keyCount)
         try write(DeckReport.initialize)
         try write(DeckReport.brightness)
+        try write(DeckReport.clearDisplay)
         try update(write: write)
     }
 
