@@ -38,10 +38,10 @@ then closes the window. The search box never expands snippets.
 ## Voice
 
 Put a Function API key with both Transcription and Dictation permissions in
-`~/Library/Application Support/Automation/Function.key`. An optional
-`Dictionary.json` next to it contains a JSON array of spelling hints. Keep
-these files private (mode 0600). Automation reads them at the start of each
-recording. Telegram, Messages, WhatsApp and Signal also load
+`~/.secrets/Function.key`. Store each key as plain text in its own file
+(mode 0600). Automation reads these files directly without a password manager.
+The optional `~/Library/Application Support/Automation/Dictionary.json`
+contains a JSON array of spelling hints. Telegram, Messages, WhatsApp and Signal also load
 RussianMessengerDictionary.json from the same folder and let Function detect
 the language for both raw and polished text. Slack and other apps keep
 English and the base dictionary only. Allow microphone access from the shortcut board, then quit Aqua
@@ -108,9 +108,9 @@ cannot verify the text, use Paste Last Raw instead.
 Choose **Zoom**, **ElevenLabs** or **Function** in the Raw menu. Changes
 apply to the next recording. Keep the Function key installed for polished
 apps. ElevenLabs Scribe v3 Live uses `no_verbatim=true` and reads
-`~/Library/Application Support/Automation/ElevenLabs.key` (mode 0600).
-Zoom Scribe English Pro reads its key from 1Password through the service
-account in `ZoomCredential.swift` and caches it in memory for the app session.
+`~/.secrets/ElevenLabs.key`. Zoom Scribe English Pro reads `~/.secrets/Zoom.key`
+when opening its connection. Keep any backup in your password manager up to date
+when rotating keys.
 
 The transcript menu applies to the next recording with Zoom as the primary provider.
 **Split Transcript** keeps the compact waveform centered and shows just the

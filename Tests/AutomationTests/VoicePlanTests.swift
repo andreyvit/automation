@@ -13,6 +13,22 @@ final class VoicePlanTests: XCTestCase {
         VoicePlan(bundleID: "", name: name, defaults: prefs)
     }
 
+    func testProviderKeysReadFromDiskAndPickUpRotation() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for provider in VoiceProvider.allCases {
+            let file = dir.appending(path: provider.rawValue + ".key")
+            XCTAssertNil(provider.readKey(in: dir))
+            try "  \n".write(to: file, atomically: true, encoding: .utf8)
+            XCTAssertNil(provider.readKey(in: dir))
+            try (provider.rawValue + "\n").write(to: file, atomically: true, encoding: .utf8)
+            XCTAssertEqual(provider.readKey(in: dir), provider.rawValue)
+            try "updated".write(to: file, atomically: true, encoding: .utf8)
+            XCTAssertEqual(provider.readKey(in: dir), "updated")
+        }
+    }
+
     func testPersonalMessengerDictionaryIsScopedAndAdditive() throws {
         let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

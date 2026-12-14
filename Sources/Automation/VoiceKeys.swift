@@ -87,7 +87,7 @@ final class VoiceKeys {
     func refresh() {
         aqua = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.electron.aqua-voice").isEmpty
         available = !aqua
-            && FileManager.default.isReadableFile(atPath: Dictation.directory.appending(path: "Function.key").path)
+            && FileManager.default.isReadableFile(atPath: VoiceProvider.function.keyURL().path)
     }
 
     func reset() {

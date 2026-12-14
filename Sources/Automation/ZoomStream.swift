@@ -100,7 +100,7 @@ final class ZoomStream: VoiceStream, @unchecked Sendable {
         offset = 0
         var authorized = request
         if authorized.value(forHTTPHeaderField: "Authorization") == nil {
-            guard let key = ZoomCredential.shared.get() else { return fail(.keyUnavailable) }
+            guard let key = VoiceProvider.zoom.readKey() else { return fail(.keyUnavailable) }
             authorized.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         }
         let task = makeSocket(authorized)

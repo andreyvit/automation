@@ -15,6 +15,18 @@ enum VoiceProvider: String, CaseIterable, Sendable {
     case elevenLabs = "ElevenLabs"
     case function = "Function"
 
+    static let secrets = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".secrets")
+
+    func keyURL(in directory: URL = VoiceProvider.secrets) -> URL {
+        directory.appending(path: rawValue + ".key")
+    }
+
+    func readKey(in directory: URL = VoiceProvider.secrets) -> String? {
+        guard let value = try? String(contentsOf: keyURL(in: directory), encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+        return value
+    }
+
     var modelName: String {
         switch self {
         case .zoom: "Zoom Scribe Pro"

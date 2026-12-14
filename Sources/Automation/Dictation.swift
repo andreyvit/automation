@@ -183,9 +183,7 @@ final class Dictation {
                 s.streams.append(ZoomStream(terms: terms, timing: s.timing, onCaption: preview) { result($0) })
                 continue
             }
-            let file = Self.directory.appending(path: provider.rawValue + ".key")
-            guard let key = try? String(contentsOf: file, encoding: .utf8)
-                .trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else {
+            guard let key = provider.readKey() else {
                 s.results.raw[provider] = ""
                 if polish { s.results.polished = "" }
                 s.results.failed.insert(provider)
