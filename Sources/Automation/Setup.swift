@@ -89,6 +89,7 @@ private final class AtlasWindow: NSWindow {
 
 private struct SetupView: View {
     @ObservedObject var state: Setup
+    @AppStorage(VoiceProvider.preferenceKey) private var rawProvider = VoiceProvider.function.rawValue
 
     var body: some View {
         VStack(spacing: 0) {
@@ -122,16 +123,21 @@ private struct SetupView: View {
 
     private var footer: some View {
         HStack(spacing: 14) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 14) {
-                    legend("⌃", "Control")
-                    legend("⌥", "Option")
-                    legend("⇧", "Shift")
-                    legend("⌘", "Command")
-                    Label("Switch back", systemImage: "arrow.uturn.backward")
+            HStack(spacing: 6) {
+                Image(systemName: "waveform").foregroundStyle(Atlas.blue)
+                Text("Raw dictation").foregroundStyle(Atlas.ink)
+                Picker("Raw dictation", selection: $rawProvider) {
+                    ForEach(VoiceProvider.allCases, id: \.rawValue) { provider in
+                        Text(provider.rawValue).tag(provider.rawValue)
+                    }
                 }
-                .fixedSize()
-                Label("Switch back", systemImage: "arrow.uturn.backward")
+                .labelsHidden().pickerStyle(.menu).controlSize(.small)
+            }
+            .fixedSize()
+            .help("Applies to the next raw recording. Cleanup always uses Function.")
+            ViewThatFits(in: .horizontal) {
+                Label("Cleanup · Function", systemImage: "sparkles").fixedSize()
+                Color.clear.frame(width: 0, height: 1)
             }
             Spacer(minLength: 4)
             Button(action: state.toggleBoard) {
@@ -179,12 +185,5 @@ private struct SetupView: View {
         .foregroundStyle(Atlas.secondary)
         .padding(.horizontal, 18)
         .frame(height: 39)
-    }
-
-    private func legend(_ symbol: String, _ label: String) -> some View {
-        HStack(spacing: 4) {
-            Text(symbol).font(.system(size: 13, weight: .semibold)).foregroundStyle(Atlas.ink)
-            Text(label)
-        }
     }
 }

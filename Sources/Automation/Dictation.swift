@@ -33,7 +33,7 @@ final class Dictation {
         var finished: TimeInterval?
         var raw: Result<String, Error>?
         var polished: Result<String, Error>?
-        var streams = [FunctionStream]()
+        var streams = [any VoiceStream]()
         var warning: String?
         var limit: DispatchWorkItem?
     }
@@ -144,24 +144,26 @@ final class Dictation {
             return
         default: return hud.message("Allow mic in Settings", error: true)
         }
-        guard let key = try? String(contentsOf: Self.directory.appending(path: "Function.key"), encoding: .utf8)
+        let app = NSWorkspace.shared.frontmostApplication
+        let polish = VoiceRules.polish(bundleID: app?.bundleIdentifier ?? "", name: app?.localizedName ?? "")
+        let provider = VoiceProvider.select(polish: polish, preference: UserDefaults.standard.string(forKey: VoiceProvider.preferenceKey))
+        let keyFile = Self.directory.appending(path: provider.rawValue + ".key")
+        guard let key = try? String(contentsOf: keyFile, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else {
-            return hud.message("Missing Function key", error: true)
+            return hud.message("Missing " + provider.rawValue + " key", error: true)
         }
         let file = Self.directory.appending(path: "Dictionary.json")
         let terms = (try? JSONDecoder().decode([String].self, from: Data(contentsOf: file))) ?? []
-        let app = NSWorkspace.shared.frontmostApplication
-        let polish = VoiceRules.polish(bundleID: app?.bundleIdentifier ?? "", name: app?.localizedName ?? "")
         let s = Session()
         s.protected = Set(terms.compactMap { $0.split(separator: " ").first?.lowercased() })
         s.commandHeld = commandHeld
         current = s
         s.locked = locked
-        for model in polish ? ["transcribe", "dictate"] : ["transcribe"] {
-            let stream = FunctionStream(apiKey: key, model: "function/\(model)-1.2", terms: terms, timing: s.timing) { result in
+        for cleanup in polish ? [false, true] : [false] {
+            let stream = provider.stream(key: key, terms: terms, timing: s.timing, cleanup: cleanup) { result in
                 // Keep the archive callback alive even if polished text arrived first.
                 DispatchQueue.main.async {
-                    self.result(result, raw: model == "transcribe", session: s)
+                    self.result(result, raw: !cleanup, session: s)
                 }
             }
             s.streams.append(stream)
@@ -185,7 +187,7 @@ final class Dictation {
             } catch { fail(error.localizedDescription) }
         }
         if commandHeld {
-            // Capture immediately. FunctionStream buffers early frames until start().
+            // Capture immediately. The stream buffers early frames until start().
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(CommandHold.previewMS)) { [weak s] in
                 guard let s, self.current === s, s.finished == nil else { return }
                 s.preview = true

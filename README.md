@@ -92,6 +92,20 @@ or cannot verify the field, paste manually. Undo cleanup requires the
 original text and a field that supports Accessibility selection. If it
 cannot verify the text, use Paste Last Raw instead.
 
+### Optional ElevenLabs trial
+
+Function remains the default. For raw apps only, you can try Scribe v3 Live.
+Store a speech-to-text key in `~/Library/Application Support/Automation/ElevenLabs.key`
+with mode 0600. Keep the Function key installed. Choose **ElevenLabs** or **Function**
+in the **Raw dictation** menu at the bottom left of the Automation window.
+The choice takes effect on the next recording.
+
+Scribe receives raw-mode audio and dictionary hints when enabled. It uses
+manual commits and returns the final text on release. Polished apps keep
+both streams on Function. A failed session never retries with a different
+provider. As with Function, audio starts streaming 300 ms into a right
+Command hold. The panel shows a sparkle only when cleanup is enabled.
+
 ## Music and Workflowy
 
 Hold Control-Option-Command and press L to favorite the current track,

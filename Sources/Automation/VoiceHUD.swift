@@ -117,8 +117,8 @@ private final class VoiceMeter: NSView {
     var bars: [CGFloat] = []
     let accent = NSColor(srgbRed: 0.54, green: 0.79, blue: 0.96, alpha: 1)
     let amber = NSColor(srgbRed: 0.96, green: 0.77, blue: 0.60, alpha: 1)
-    private let cyan = NSColor(srgbRed: 0.49, green: 0.85, blue: 0.95, alpha: 1)
-    private let blue = NSColor(srgbRed: 0.47, green: 0.65, blue: 1, alpha: 1)
+    private let mint = NSColor(srgbRed: 0.42, green: 1, blue: 0.79, alpha: 1)
+    private let blue = NSColor(srgbRed: 0.35, green: 0.67, blue: 1, alpha: 1)
     private let top = NSColor(srgbRed: 0.137, green: 0.224, blue: 0.325, alpha: 1)
     private let bottom = NSColor(srgbRed: 0.071, green: 0.125, blue: 0.208, alpha: 1)
     private var waveWidth: CGFloat { polish ? 84 : 106 }
@@ -170,7 +170,7 @@ private final class VoiceMeter: NSView {
                 let rect = NSRect(x: 34 + CGFloat(index) * (waveWidth - 2) / CGFloat(bars.count - 1), y: bounds.midY - half, width: 2, height: half * 2)
                 wave.appendRoundedRect(rect, xRadius: 1.25, yRadius: 1.25)
             }
-            NSGradient(starting: cyan, ending: blue)?.draw(in: wave, angle: 0)
+            NSGradient(starting: mint, ending: blue)?.draw(in: wave, angle: 0)
             timer(now)
         case let .processing(end):
             timer(end)

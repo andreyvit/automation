@@ -57,6 +57,13 @@ final class VoiceKeysTests: XCTestCase {
         }
     }
 
+    func testProviderChoice() {
+        XCTAssertEqual(VoiceProvider.select(polish: false, preference: nil), .function)
+        XCTAssertEqual(VoiceProvider.select(polish: false, preference: "ElevenLabs"), .elevenLabs)
+        XCTAssertEqual(VoiceProvider.select(polish: true, preference: "ElevenLabs"), .function)
+        XCTAssertEqual(VoiceProvider.select(polish: true, preference: nil), .function)
+    }
+
     func testVoiceBindings() {
         XCTAssertEqual(VoiceKey.match(96, .maskSecondaryFn), .dictate)
         XCTAssertEqual(VoiceKey.match(96, [.maskSecondaryFn, .maskShift]), .dictate)
