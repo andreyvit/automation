@@ -2,8 +2,7 @@ import AppKit
 
 final class AppCommands {
     enum Action: Equatable {
-        case shortcut(String)
-        case nowPlaying
+        case music(MusicCommand)
         case keystroke(CGKeyCode, CGEventFlags)
     }
 
@@ -20,10 +19,10 @@ final class AppCommands {
     }
 
     private static let music: [Binding] = [
-        .init(37, "⌃⌥⌘L", "Favorite", .shortcut("Apple Music Favorite")),
-        .init(2, "⌃⌥⌘D", "Dislike", .shortcut("Apple Music Dislike")),
-        .init(45, "⌃⌥⌘N", "Neutral", .shortcut("Apple Music Neutral")),
-        .init(35, "⌃⌥⌘P", "What’s playing", .nowPlaying)
+        .init(37, "⌃⌥⌘L", "Favorite", .music(.favorite)),
+        .init(2, "⌃⌥⌘D", "Dislike", .music(.dislike)),
+        .init(45, "⌃⌥⌘N", "Neutral", .music(.neutral)),
+        .init(35, "⌃⌥⌘P", "What’s playing", .music(.nowPlaying))
     ]
 
     // Arrow keys carry the numeric pad and function bits on macOS.
@@ -66,44 +65,67 @@ final class AppCommands {
                 event.flags = modifiers
                 event.postToPid(pid)
             }
-        case .shortcut(let name):
-            DispatchQueue.global(qos: .userInitiated).async {
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: "/usr/bin/shortcuts")
-                process.arguments = ["run", name]
-                process.standardInput = FileHandle.nullDevice
-                process.standardOutput = FileHandle.nullDevice
-                do {
-                    try process.run()
-                    process.waitUntilExit()
-                    if process.terminationStatus == 0 { return }
-                } catch {
-                    NSLog("Could not run %@: %@", name, error.localizedDescription)
-                }
-                DispatchQueue.main.async { self.show("Shortcut failed", name) }
-            }
-        case .nowPlaying:
-            DispatchQueue.main.async { self.nowPlaying() }
+        case .music(let command):
+            DispatchQueue.main.async { self.runMusic(command) }
         }
         return true
     }
 
-    static let metadataScript = """
-        if application id "com.apple.Music" is running then
+    enum MusicCommand: CaseIterable {
+        case favorite, dislike, neutral, nowPlaying
+
+        var script: String {
+            """
+            if application id "com.apple.Music" is not running then return {}
             with timeout of 2 seconds
                 tell application id "com.apple.Music"
-                    set activeTrack to current track
-                    return {name of activeTrack, artist of activeTrack}
+                    try
+                        set activeTrack to current track
+                        if activeTrack is missing value then return {}
+                        set trackName to name of activeTrack
+                    on error number -1728
+                        return {}
+                    end try
+                    \(trackAction)
                 end tell
             end timeout
-        end if
-        """
+            """
+        }
 
-    private func nowPlaying() {
+        var trackAction: String {
+            let changed: String
+            let unchanged: String
+            switch self {
+            case .nowPlaying:
+                return "return {trackName, artist of activeTrack}"
+            case .favorite:
+                (changed, unchanged) = ("Added to favorites", "Already in favorites")
+            case .dislike:
+                (changed, unchanged) = ("Disliked", "Already disliked")
+            case .neutral:
+                (changed, unchanged) = ("Marked neutral", "Already neutral")
+            }
+            // Use Music's pLov code so the script also compiles with the older “loved” spelling.
+            let favorite = self == .favorite
+            let dislike = self == .dislike
+            return """
+            if («class pLov» of activeTrack is \(favorite)) and (disliked of activeTrack is \(dislike)) then
+                return {"\(unchanged)", trackName}
+            end if
+            set «class pLov» of activeTrack to \(favorite)
+            set disliked of activeTrack to \(dislike)
+            return {"\(changed)", trackName}
+            """
+        }
+    }
+
+    private func runMusic(_ command: MusicCommand) {
         var error: NSDictionary?
-        let result = NSAppleScript(source: Self.metadataScript)?.executeAndReturnError(&error)
+        let result = NSAppleScript(source: command.script)?.executeAndReturnError(&error)
         if error?[NSAppleScript.errorNumber] as? Int == -1743 {
             show("Music access denied", "Check Privacy & Security → Automation")
+        } else if error != nil || result == nil {
+            show("Music command failed", error?[NSAppleScript.errorMessage] as? String ?? "Apple Music")
         } else if let title = result?.atIndex(1)?.stringValue, !title.isEmpty {
             show(title, result?.atIndex(2)?.stringValue ?? "")
         } else {

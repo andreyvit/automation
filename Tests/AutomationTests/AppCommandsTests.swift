@@ -7,8 +7,8 @@ final class AppCommandsTests: XCTestCase {
 
     func testGlobalMusicBindings() {
         let expected: [Int: AppCommands.Action] = [
-            37: .shortcut("Apple Music Favorite"), 2: .shortcut("Apple Music Dislike"),
-            45: .shortcut("Apple Music Neutral"), 35: .nowPlaying
+            37: .music(.favorite), 2: .music(.dislike),
+            45: .music(.neutral), 35: .music(.nowPlaying)
         ]
         for key in 0..<128 {
             XCTAssertEqual(AppCommands.action(key: key, flags: music, bundle: nil), expected[key])
@@ -41,11 +41,47 @@ final class AppCommandsTests: XCTestCase {
         }
     }
 
-    func testMetadataScriptCompilesWithoutRunning() throws {
-        let script = try XCTUnwrap(NSAppleScript(source: AppCommands.metadataScript))
-        var error: NSDictionary?
-        let compiled = script.compileAndReturnError(&error)
-        XCTAssertTrue(compiled, String(describing: error))
+    func testMusicScriptsCompileWithoutRunning() throws {
+        for command in AppCommands.MusicCommand.allCases {
+            let script = try XCTUnwrap(NSAppleScript(source: command.script))
+            var error: NSDictionary?
+            let compiled = script.compileAndReturnError(&error)
+            XCTAssertTrue(compiled, "\(command): \(String(describing: error))")
+        }
+    }
+
+    func testMusicActionsOnLocalTracks() throws {
+        // Borrow Music's vocabulary, but run only the track action on a local record.
+        let cases: [(AppCommands.MusicCommand, Bool, Bool, String, String)] = [
+            (.favorite, true, false, "Added to favorites", "Already in favorites"),
+            (.dislike, false, true, "Disliked", "Already disliked"),
+            (.neutral, false, false, "Marked neutral", "Already neutral")
+        ]
+        for (command, favorite, dislike, changed, unchanged) in cases {
+            for wasFavorite in [false, true] {
+                for wasDisliked in [false, true] {
+                    let script = try XCTUnwrap(NSAppleScript(source: """
+                        using terms from application id "com.apple.Music"
+                            on applyAction(activeTrack)
+                                set trackName to name of activeTrack
+                                \(command.trackAction)
+                            end applyAction
+                            set testTrack to {name:"Test", «class pLov»:\(wasFavorite), disliked:\(wasDisliked)}
+                            set feedback to applyAction(testTrack)
+                            return feedback & {«class pLov» of testTrack, disliked of testTrack}
+                        end using terms from
+                        """))
+                    var error: NSDictionary?
+                    let result = script.executeAndReturnError(&error)
+                    XCTAssertNil(error)
+                    let alreadySet = wasFavorite == favorite && wasDisliked == dislike
+                    XCTAssertEqual(result.atIndex(1)?.stringValue, alreadySet ? unchanged : changed)
+                    XCTAssertEqual(result.atIndex(2)?.stringValue, "Test")
+                    XCTAssertEqual(result.atIndex(3)?.booleanValue, favorite)
+                    XCTAssertEqual(result.atIndex(4)?.booleanValue, dislike)
+                }
+            }
+        }
     }
 
     func testCatalog() {

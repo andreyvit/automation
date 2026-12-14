@@ -36,10 +36,10 @@ then closes the window. The search box never expands snippets.
 
 ## Music and Workflowy
 
-Control-Option-Command with L, D or N runs the corresponding Apple
-Shortcut (Apple Music Favorite, Apple Music Dislike or Apple Music Neutral).
-Keep those shortcuts installed. P shows a small Now Playing panel. macOS
-may request permission to read Music's track metadata the first time.
+Hold Control-Option-Command and press L to favorite the current track,
+D to dislike it, N to clear both flags, or P to show the song and artist.
+Automation talks to Music directly and shows the result in a small panel.
+macOS may ask for permission to control Music on first use.
 
 Only the Workflowy desktop app receives Control-D (done), S (task),
 X (delete), E (expand) and C (collapse). The browser keeps its usual keys.
