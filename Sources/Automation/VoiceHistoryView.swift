@@ -13,6 +13,7 @@ struct VoiceHistoryView: View {
             words.allSatisfy { word in
                 entry.timestamp.localizedStandardContains(word) || entry.transcripts.contains {
                     $0.label.localizedStandardContains(word) || $0.text.localizedStandardContains(word)
+                        || $0.polished?.localizedStandardContains(word) == true
                 }
             }
         }
@@ -60,7 +61,8 @@ struct VoiceHistoryView: View {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 0) {
                             ForEach(results) { entry in
-                                HistoryEntryRow(entry: entry, wide: geometry.size.width >= 610)
+                                HistoryEntryRow(entry: entry, width: geometry.size.width - 28,
+                                                searching: !search.isEmpty)
                                 Divider()
                             }
                         }
@@ -89,83 +91,155 @@ struct VoiceHistoryView: View {
     }
 }
 
+private extension VoiceHistoryTranscript {
+    var tint: Color {
+        switch label {
+        case "Zoom": Atlas.blue
+        case "Function": Atlas.violet
+        case "ElevenLabs": Atlas.apricot
+        default: Atlas.secondary
+        }
+    }
+}
+
 private struct HistoryEntryRow: View {
     let entry: VoiceHistoryEntry
-    let wide: Bool
+    let width: CGFloat
+    let searching: Bool
+    @State private var selection: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let all = entry.transcripts
+        let hasPolish = all.contains { $0.polished != nil }
+        let compact = width < CGFloat(all.count) * 202 && all.count > 1
+        let selected = selection ?? all.first(where: { $0.polishPrimary || $0.primary })?.label ?? all.first?.label
+        VStack(alignment: .leading, spacing: 8) {
             Text(verbatim: entry.timestamp)
                 .font(.system(size: 11, weight: .semibold).monospacedDigit())
                 .foregroundStyle(Atlas.secondary)
                 .accessibilityAddTraits(.isHeader)
-            if entry.transcripts.count == 2 {
-                let first = entry.transcripts[0]
-                let second = entry.transcripts[1]
-                if first.text == second.text {
-                    HistoryTranscriptRow(transcript: .init(label: "\(first.label) = \(second.label)", text: first.text))
-                } else if wide {
-                    HStack(alignment: .top, spacing: 14) {
-                        HistoryTranscriptRow(transcript: first, otherText: second.text)
-                        Divider()
-                        HistoryTranscriptRow(transcript: second, otherText: first.text)
-                    }
-                } else {
-                    HistoryTranscriptRow(transcript: first, otherText: second.text)
-                    Divider().opacity(0.5).padding(.vertical, 3)
-                    HistoryTranscriptRow(transcript: second, otherText: first.text)
+            if !hasPolish, all.count > 1, Set(all.map(\.text)).count == 1, let first = all.first {
+                row([.init(label: all.map(\.label).joined(separator: " = "), text: first.text)],
+                    polished: false, showMode: false)
+            } else if compact && searching {
+                // Keep a matching secondary transcript visible while searching.
+                ForEach(all, id: \.label) { item in
+                    rows([item], hasPolish: item.polished != nil)
                 }
-            } else if let single = entry.transcripts.first {
-                HistoryTranscriptRow(transcript: single)
+            } else {
+                if compact {
+                    Picker("Provider", selection: Binding(get: { selected }, set: { selection = $0 })) {
+                        ForEach(all, id: \.label) { Text($0.label).tag(Optional($0.label)) }
+                    }
+                    .labelsHidden().pickerStyle(.segmented).controlSize(.small)
+                }
+                rows(compact ? all.filter { $0.label == selected } : all, hasPolish: hasPolish)
             }
         }
         .padding(.vertical, 12)
     }
+
+    @ViewBuilder
+    private func rows(_ columns: [VoiceHistoryTranscript], hasPolish: Bool) -> some View {
+        row(columns, polished: false, showMode: hasPolish)
+        if hasPolish {
+            row(columns, polished: true, showMode: true)
+        }
+    }
+
+    private func row(_ columns: [VoiceHistoryTranscript], polished: Bool, showMode: Bool) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            ForEach(columns, id: \.label) { item in
+                TranscriptCell(item: item, polished: polished, showMode: showMode,
+                               baseline: baseline(for: item, polished: polished))
+            }
+        }
+    }
+
+    private func baseline(for item: VoiceHistoryTranscript, polished: Bool) -> String? {
+        if item.polished != nil {
+            guard let clean = item.polished, !clean.isEmpty, !item.text.isEmpty else { return nil }
+            return polished ? item.text : clean
+        }
+        let candidates = entry.transcripts.filter { cell in
+            cell.label != item.label && (polished ? cell.polished?.isEmpty == false : !cell.text.isEmpty)
+        }
+        // A two-way diff is symmetric. With three providers the selected
+        // transcript is the reference, so don't compare it to an arbitrary peer.
+        if candidates.count > 1 && (polished ? item.polishPrimary : item.primary) { return nil }
+        let other = candidates.first { polished ? $0.polishPrimary : $0.primary } ?? candidates.first
+        return polished ? other?.polished : other?.text
+    }
 }
 
-private struct HistoryTranscriptRow: View {
-    let transcript: VoiceHistoryTranscript
-    var otherText: String? = nil
+private struct TranscriptCell: View {
+    let item: VoiceHistoryTranscript
+    let polished: Bool
+    let showMode: Bool
+    let baseline: String?
     @State private var copied = false
 
     var body: some View {
-        let accent = transcript.label == "Function" ? Atlas.violet : Atlas.blue
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 6) {
-                Circle().fill(accent).frame(width: 6, height: 6)
-                Text(verbatim: transcript.label)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(accent)
-                Spacer()
-                Button {
-                    let board = NSPasteboard.general
-                    board.clearContents()
-                    copied = board.setString(transcript.text, forType: .string)
-                } label: {
-                    Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .padding(.horizontal, 8)
-                        .frame(height: 22)
-                        .background(accent.opacity(0.10), in: Capsule())
+        let text = polished ? item.polished ?? "" : item.text
+        let accent = item.tint
+        let primary = polished ? item.polishPrimary : item.primary
+        let mode = polished ? "Polished" : "Raw"
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 5) {
+                if showMode {
+                    Image(systemName: polished ? "sparkles" : "waveform")
+                        .help(mode)
+                        .accessibilityLabel(mode)
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(accent)
-                .disabled(transcript.text.isEmpty)
-                .accessibilityLabel("Copy \(transcript.label) transcript")
-                .task(id: copied) {
-                    guard copied else { return }
-                    do { try await Task.sleep(for: .seconds(1.4)) } catch { return }
-                    copied = false
+                Text(verbatim: polished ? "Polished" : item.label)
+                    .lineLimit(1)
+                if primary && !text.isEmpty && !showMode && item.label != "Raw" {
+                    Text("Primary")
+                        .font(.system(size: 10, weight: .semibold))
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(accent.opacity(0.14), in: Capsule())
+                }
+                Spacer(minLength: 0)
+                if !text.isEmpty {
+                    Button {
+                        let board = NSPasteboard.general
+                        board.clearContents()
+                        copied = board.setString(text, forType: .string)
+                    } label: {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .frame(width: 24, height: 20)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(copied ? "Copied" : "Copy \(item.label) · \(mode)")
+                    .accessibilityLabel("Copy \(item.label) \(mode) transcript")
+                    .task(id: copied) {
+                        guard copied else { return }
+                        do { try await Task.sleep(for: .seconds(1.4)) } catch { return }
+                        copied = false
+                    }
                 }
             }
-            Text(VoiceDiff.highlight(transcript.text, comparedTo: otherText, accent: accent))
-                .font(.system(size: 13.5))
-                .foregroundStyle(Atlas.ink)
-                .lineSpacing(3)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
-                .privacySensitive()
+            .font(.system(size: 11.5, weight: .semibold))
+            .frame(height: 20)
+            .foregroundStyle(text.isEmpty ? Atlas.secondary.opacity(0.5) : accent)
+            if text.isEmpty {
+                Text("—").foregroundStyle(Atlas.secondary.opacity(0.5))
+            } else {
+                Text(VoiceDiff.highlight(text, comparedTo: baseline, accent: accent))
+                    .font(.system(size: 13))
+                    .foregroundStyle(Atlas.ink)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .privacySensitive()
+            }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(accent.opacity(primary ? 0.07 : 0.025), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(
+            primary ? accent.opacity(0.36) : .white.opacity(0.055)))
     }
 }

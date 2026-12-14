@@ -10,40 +10,53 @@ protocol VoiceStream: AnyObject, Sendable {
 extension FunctionStream: VoiceStream {}
 extension ElevenStream: VoiceStream {}
 
-enum RawMode: String, CaseIterable {
-    static let preferenceKey = "RawProvider"
-
-    case function = "Function"
+enum VoiceProvider: String, CaseIterable, Sendable {
+    case zoom = "Zoom"
     case elevenLabs = "ElevenLabs"
-    case both = "Both"
+    case function = "Function"
 
-    // Only raw destinations participate in the experiment. Keep the archive and
-    // cleanup on the same provider for polished destinations.
-    static func select(polish: Bool, preference: String?) -> Self {
-        polish ? .function : (Self(rawValue: preference ?? "") ?? .function)
-    }
-
-    var providers: [VoiceProvider] {
+    var modelName: String {
         switch self {
-        case .function: [.function]
-        case .elevenLabs: [.elevenLabs]
-        case .both: [.elevenLabs, .function]
+        case .zoom: "Zoom Scribe Pro"
+        case .elevenLabs: "ElevenLabs Scribe v3 Live"
+        case .function: "Function Transcribe 1.2"
         }
     }
 }
 
-enum VoiceProvider: String {
-    case function = "Function"
-    case elevenLabs = "ElevenLabs"
+struct VoicePlan {
+    let primary: VoiceProvider
+    let polish: Bool
+    let rawProviders: [VoiceProvider]
 
-    func stream(key: String, terms: [String], timing: VoiceTiming, cleanup: Bool,
-                completion: @escaping (Result<String, Error>) -> Void) -> any VoiceStream {
-        switch self {
-        case .function:
-            return FunctionStream(apiKey: key, model: cleanup ? "function/dictate-1.2" : "function/transcribe-1.2",
-                                  terms: terms, timing: timing, completion: completion)
-        case .elevenLabs:
-            return ElevenStream(apiKey: key, terms: terms, timing: timing, completion: completion)
-        }
+    init(bundleID: String, name: String, defaults: UserDefaults = .standard) {
+        polish = VoiceRules.polish(bundleID: bundleID, name: name)
+        let raw = defaults.string(forKey: "RawProvider")
+        let selected = VoiceProvider(rawValue: raw ?? "") ?? (raw == "Both" ? .elevenLabs : .function)
+        primary = polish ? .function : selected
+        rawProviders = !polish && defaults.bool(forKey: "CompareRaw") ? VoiceProvider.allCases : [primary]
+    }
+}
+
+struct VoiceResults {
+    let plan: VoicePlan
+    var raw = [VoiceProvider: String]()
+    var polished: String?
+    var failed = Set<VoiceProvider>()
+    var complete: Bool {
+        raw.count == plan.rawProviders.count && (!plan.polish || polished != nil)
+    }
+
+    var rawChoice: VoiceProvider? {
+        guard let primary = raw[plan.primary] else { return nil }
+        if !primary.isEmpty { return plan.primary }
+        return VoiceProvider.allCases.first { raw[$0]?.isEmpty == false }
+    }
+
+    var record: VoiceRecord {
+        let clean = polished.flatMap { $0.isEmpty ? nil : $0 }
+        return VoiceRecord(raw: Dictionary(uniqueKeysWithValues: raw.map { ($0.key.rawValue, $0.value) }),
+                           polished: clean.map { ["Function": $0] } ?? [:],
+                           primary: (rawChoice ?? plan.primary).rawValue, polishPrimary: clean == nil ? nil : "Function")
     }
 }

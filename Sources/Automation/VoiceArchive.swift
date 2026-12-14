@@ -2,23 +2,9 @@ import AppKit
 import Foundation
 import SystemConfiguration
 
-/// nil means pending. An empty string means the provider finished without text.
-struct VoicePair {
-    var eleven: String?
-    var function: String?
-
-    var insertion: String? {
-        guard let eleven else { return nil }
-        return eleven.isEmpty ? function : eleven
-    }
-
+private enum LegacyVoicePair {
     private static let first = "[ElevenLabs]\n"
     private static let second = "\n\n[Function]\n"
-
-    var entry: String? {
-        guard let eleven, let function, !eleven.isEmpty || !function.isEmpty else { return nil }
-        return Self.first + eleven + Self.second + function
-    }
 
     static func transcripts(_ text: String) -> [VoiceHistoryTranscript] {
         guard text.hasPrefix(first), let boundary = text.range(of: second) else {
@@ -32,13 +18,72 @@ struct VoicePair {
     }
 }
 
+struct VoiceRecord: Sendable {
+    let raw: [String: String]
+    let polished: [String: String]
+    let primary: String
+    let polishPrimary: String?
+
+    private static let providers = ["Zoom", "ElevenLabs", "Function"]
+
+    // Keep ordinary prose unchanged. Escape lines that could be mistaken for
+    // a timestamp, provider heading, or an existing escape.
+    private static func escape(_ text: String) -> String {
+        text.split(separator: "\n", omittingEmptySubsequences: false).map { line in
+            line.hasPrefix("[") || line.hasPrefix("\\") || line == "---" ? "\\" + line : String(line)
+        }.joined(separator: "\n")
+    }
+
+    var entry: String {
+        var sections = [String]()
+        for (kind, values, selected) in [("raw", raw, primary), ("polished", polished, polishPrimary)] {
+            for name in Self.providers {
+                guard let text = values[name], !text.isEmpty else { continue }
+                let marker = name == selected ? " primary" : ""
+                sections.append("[\(name) \(kind)\(marker)]\n" + Self.escape(text))
+            }
+        }
+        return sections.joined(separator: "\n\n")
+    }
+
+    static func transcripts(_ text: String) -> [VoiceHistoryTranscript] {
+        let headers = text.matches(of: #/(?:^|\n\n)\[(Zoom|ElevenLabs|Function) (raw|polished)( primary)?\]\n/#)
+        guard headers.first?.range.lowerBound == text.startIndex else {
+            var legacy = LegacyVoicePair.transcripts(text)
+            if !legacy.isEmpty { legacy[0].primary = true }
+            return legacy
+        }
+        var columns: [String: VoiceHistoryTranscript] = [:]
+        var end = text.endIndex
+        for header in headers.reversed() {
+            let name = String(header.output.1)
+            let body = text[header.range.upperBound..<end].split(separator: "\n", omittingEmptySubsequences: false)
+                .map { $0.hasPrefix("\\") ? $0.dropFirst() : $0 }.joined(separator: "\n")
+            end = header.range.lowerBound
+            var column = columns[name] ?? VoiceHistoryTranscript(label: name, text: "")
+            if header.output.2 == "raw" {
+                column.text = body
+                column.primary = header.output.3 != nil
+            } else {
+                column.polished = body
+                column.polishPrimary = header.output.3 != nil
+            }
+            columns[name] = column
+        }
+        return providers.compactMap { columns[$0] }
+    }
+}
+
 extension Notification.Name {
     static let voiceArchiveChanged = Notification.Name("Automation.VoiceArchiveChanged")
 }
 
 struct VoiceHistoryTranscript: Sendable {
     let label: String
-    let text: String
+    var text: String
+    var polished: String? = nil
+    var primary: Bool = false
+    var polishPrimary: Bool = false
 }
 
 struct VoiceHistoryEntry: Identifiable, Sendable {
@@ -62,6 +107,12 @@ struct VoiceArchive: Sendable {
     init(root: URL, host: String) {
         self.root = root
         self.host = host
+    }
+
+    func append(_ record: VoiceRecord, at date: Date) throws {
+        let body = record.entry
+        guard !body.isEmpty else { return }
+        try append(body, at: date)
     }
 
     func append(_ raw: String, at date: Date) throws {
@@ -89,7 +140,8 @@ struct VoiceArchive: Sendable {
     }
 
     func last() -> String? {
-        recent(limit: 1).first?.transcripts.first?.text
+        guard let columns = recent(limit: 1).first?.transcripts else { return nil }
+        return columns.first(where: { $0.primary })?.text ?? columns.first(where: { !$0.text.isEmpty })?.text
     }
 
     func recent(limit: Int) -> [VoiceHistoryEntry] {
@@ -114,7 +166,7 @@ struct VoiceArchive: Sendable {
                     if final && !body.hasSuffix("\n\n") { continue }
                     let text = String(body.dropLast(final ? 2 : 0))
                     entries.append(.init(id: "\(file):\(index)", timestamp: "\(year)-\(day.prefix(2))-\(day.suffix(2)) \(header.output.1)",
-                                         transcripts: VoicePair.transcripts(text)))
+                                         transcripts: VoiceRecord.transcripts(text)))
                     if entries.count == limit { return entries }
                 }
             }

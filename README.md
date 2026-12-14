@@ -72,9 +72,8 @@ Automation chooses a Studio Display first, then the built-in Mac microphone.
 It never selects a Bluetooth headset or changes the system input. The silent
 waveform shows the mode. Each recording stops automatically at 9 min 55 s.
 
-Function receives English speech over a WebSocket in 100 ms frames.
-Raw mode uses Transcribe. Browsers, mail and chat apps also run Dictate in
-parallel to polish the text. Function bills both streams in those apps.
+Raw dictation streams English audio to the selected provider. Browsers, mail
+and chat apps use Function Transcribe and Dictate in parallel. Function bills both streams in those apps.
 Change the app lists and default in `VoiceRules`. The app sends no screen
 contents. It keeps audio in memory only.
 
@@ -91,32 +90,27 @@ copy a transcript, or open the archive folder. Paired transcripts highlight
 changed words. All shows the voice shortcuts without private history.
 
 Escape immediately hides the panel. The providers finish and Automation appends
-the raw text to `~/Personal/Dictation/YYYY/<hostname>-YYYYMMDD.txt`.
+the raw text and any polished result to `~/Personal/Dictation/YYYY/<hostname>-YYYYMMDD.txt`.
 Entries use `[HH:mm]` in local time. These are private plain text files with no automatic deletion. After a
 restart, Paste Last recovers raw text from the log. If the app loses focus
 or cannot verify the field, paste manually. Undo cleanup requires the
 original text and a field that supports Accessibility selection. If it
 cannot verify the text, use Paste Last Raw instead.
 
-### Optional ElevenLabs trial
+### Raw dictation
 
-Function remains the default. For raw apps only, you can try Scribe v3 Live.
-Store a speech-to-text key in `~/Library/Application Support/Automation/ElevenLabs.key`
-with mode 0600. Keep the Function key installed. Choose **ElevenLabs**, **Function**, or **Both**
-in the **Raw dictation** menu at the bottom left of the Automation window.
-The choice takes effect on the next recording.
+Choose **Zoom**, **ElevenLabs** or **Function** in the Raw menu. Changes
+apply to the next recording. Keep the Function key installed for polished
+apps. ElevenLabs Scribe v3 Live uses `no_verbatim=true` and reads
+`~/Library/Application Support/Automation/ElevenLabs.key` (mode 0600).
+Zoom Scribe English Pro reads its key from 1Password through the service
+account in `ZoomCredential.swift` and caches it in memory for the app session.
 
-**Both** sends the same raw audio and dictionary to both services in parallel.
-Both services may bill for usage. Automation inserts ElevenLabs immediately,
-using Function if ElevenLabs returns no text. When both requests finish, one
-daily log entry contains the two transcripts under [ElevenLabs] and [Function].
-An empty section means no text was available from that service. Paste Last
-returns only the selected text. Cleanup apps still use Function alone.
-
-Scribe always uses `no_verbatim=true` to reduce fillers and false starts. It receives raw-mode audio and dictionary hints when enabled. It uses
-manual commits and returns the final text on release. Polished apps keep
-both streams on Function. Single-provider modes never switch providers on failure. As with Function, audio starts streaming 300 ms into a right
-Command hold. The panel shows a sparkle only when cleanup is enabled.
+**Run all for comparison** is off by default. Enabling it sends raw audio
+and dictionary hints to all three services, which can each bill for usage.
+Automation pastes the selected result as soon as it arrives. If it returns
+no text, another successful result can be used. The archive groups results
+under one timestamp. Polished apps always use Function alone.
 
 ## Music and Workflowy
 

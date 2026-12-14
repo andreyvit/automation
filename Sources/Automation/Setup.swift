@@ -89,7 +89,8 @@ private final class AtlasWindow: NSWindow {
 
 private struct SetupView: View {
     @ObservedObject var state: Setup
-    @AppStorage(RawMode.preferenceKey) private var rawProvider = RawMode.function.rawValue
+    @AppStorage("RawProvider") private var rawProvider = "Function"
+    @AppStorage("CompareRaw") private var compareRaw = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -121,22 +122,27 @@ private struct SetupView: View {
         .preferredColorScheme(.dark)
     }
 
+    private var selectedModel: String {
+        (VoiceProvider(rawValue: rawProvider) ?? .elevenLabs).modelName
+    }
+
     private var footer: some View {
-        HStack(spacing: 14) {
-            HStack(spacing: 6) {
-                Image(systemName: "waveform").foregroundStyle(Atlas.blue)
-                Text("Raw dictation").foregroundStyle(Atlas.ink)
-                Picker("Raw dictation", selection: $rawProvider) {
-                    ForEach(RawMode.allCases, id: \.rawValue) { provider in
-                        Text(provider.rawValue).tag(provider.rawValue)
+        HStack(spacing: 12) {
+            Menu {
+                Picker("Insert raw text from", selection: $rawProvider) {
+                    ForEach(VoiceProvider.allCases, id: \.rawValue) { provider in
+                        Text(provider.modelName).tag(provider.rawValue)
                     }
-                }
-                .labelsHidden().pickerStyle(.menu).controlSize(.small)
+                }.pickerStyle(.inline)
+                Divider()
+                Toggle("Run all for comparison", isOn: $compareRaw)
+            } label: {
+                Label("Raw · " + selectedModel + (compareRaw ? " + all" : ""), systemImage: "waveform")
             }
-            .fixedSize()
-            .help("Both pastes ElevenLabs and logs both transcripts. Cleanup always uses Function.")
+            .menuStyle(.borderlessButton).fixedSize()
+            .help("Insert " + selectedModel + (compareRaw ? " and compare all raw providers" : " only"))
             ViewThatFits(in: .horizontal) {
-                Label("Cleanup · Function", systemImage: "sparkles").fixedSize()
+                Label("Polished · Function", systemImage: "sparkles").fixedSize()
                 Color.clear.frame(width: 0, height: 1)
             }
             Spacer(minLength: 4)
@@ -156,14 +162,20 @@ private struct SetupView: View {
                 }
                 .buttonStyle(.plain).foregroundStyle(Atlas.blue)
             } else {
-                Label(state.aqua ? "Aqua Voice active" : "Mic allowed", systemImage: "mic")
+                ViewThatFits {
+                    Label(state.aqua ? "Aqua Voice active" : "Mic allowed", systemImage: "mic").fixedSize()
+                    Image(systemName: "mic")
+                }
                     .help("Automation yields dictation keys while Aqua Voice is open.")
             }
             if state.trusted {
                 HStack(spacing: 6) {
                     Circle().fill(state.listening ? Color.mint : .orange)
                         .frame(width: 6, height: 6)
-                    Text(state.listening ? "Keyboard ready" : "Waiting for keyboard access…")
+                    ViewThatFits {
+                        Text(state.listening ? "Keyboard ready" : "Waiting for keyboard access…").fixedSize()
+                        Image(systemName: "keyboard")
+                    }
                 }
                 .help("Accessibility allowed")
             }

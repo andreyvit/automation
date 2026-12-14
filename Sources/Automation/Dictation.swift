@@ -33,7 +33,9 @@ final class Dictation {
         var finished: TimeInterval?
         var raw: Result<String, Error>?
         var polish = false
-        var pair: VoicePair?
+        var results: VoiceResults
+        var archived = false
+        init(plan: VoicePlan) { results = VoiceResults(plan: plan) }
         var polished: Result<String, Error>?
         var streams = [any VoiceStream]()
         var warning: String?
@@ -147,39 +149,55 @@ final class Dictation {
         default: return hud.message("Allow mic in Settings", error: true)
         }
         let app = NSWorkspace.shared.frontmostApplication
-        let polish = VoiceRules.polish(bundleID: app?.bundleIdentifier ?? "", name: app?.localizedName ?? "")
-        let mode = RawMode.select(polish: polish, preference: UserDefaults.standard.string(forKey: RawMode.preferenceKey))
-        var keys = [VoiceProvider: String]()
-        for provider in mode.providers {
-            let keyFile = Self.directory.appending(path: provider.rawValue + ".key")
-            guard let key = try? String(contentsOf: keyFile, encoding: .utf8)
-                .trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else {
-                return hud.message("Missing " + provider.rawValue + " key", error: true)
-            }
-            keys[provider] = key
-        }
+        let plan = VoicePlan(bundleID: app?.bundleIdentifier ?? "", name: app?.localizedName ?? "")
+        let polish = plan.polish
         let file = Self.directory.appending(path: "Dictionary.json")
         let terms = (try? JSONDecoder().decode([String].self, from: Data(contentsOf: file))) ?? []
-        let s = Session()
+        let s = Session(plan: plan)
         s.protected = Set(terms.compactMap { $0.split(separator: " ").first?.lowercased() })
         s.commandHeld = commandHeld
         current = s
         s.locked = locked
         s.polish = polish
-        if mode == .both { s.pair = VoicePair() }
-        let providers = polish ? [VoiceProvider.function, .function] : mode.providers
-        for (index, provider) in providers.enumerated() {
-            let cleanup = polish && index == 1
-            let key = keys[provider]!
-            let stream = provider.stream(key: key, terms: terms, timing: s.timing, cleanup: cleanup) { result in
-                // Keep the archive callback alive even if polished text arrived first.
+        for provider in plan.rawProviders {
+            // Each stream retains its session until its own final callback, even after insertion.
+            func result(_ value: Result<String, Error>, polished: Bool = false) {
                 DispatchQueue.main.async {
-                    self.result(result, provider: provider, cleanup: cleanup, session: s)
+                    if case .failure = value { s.results.failed.insert(provider) }
+                    let text = (try? value.get()) ?? ""
+                    if polished { s.results.polished = text }
+                    else { s.results.raw[provider] = text }
+                    self.collect(s)
                 }
             }
-            s.streams.append(stream)
-            if !commandHeld { stream.start() }
+            if provider == .zoom {
+                s.streams.append(ZoomStream(terms: terms, timing: s.timing) { result($0) })
+                continue
+            }
+            let file = Self.directory.appending(path: provider.rawValue + ".key")
+            guard let key = try? String(contentsOf: file, encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else {
+                s.results.raw[provider] = ""
+                if polish { s.results.polished = "" }
+                s.results.failed.insert(provider)
+                continue
+            }
+            if provider == .elevenLabs {
+                s.streams.append(ElevenStream(apiKey: key, terms: terms, timing: s.timing) { result($0) })
+            } else {
+                s.streams.append(FunctionStream(apiKey: key, model: "function/transcribe-1.2",
+                                                terms: terms, timing: s.timing) { result($0) })
+                if polish {
+                    s.streams.append(FunctionStream(apiKey: key, model: "function/dictate-1.2",
+                                                    terms: terms, timing: s.timing) { result($0, polished: true) })
+                }
+            }
         }
+        guard !s.streams.isEmpty else {
+            current = nil
+            return hud.message(plan.primary.rawValue + " key unavailable", error: true)
+        }
+        if !commandHeld { s.streams.forEach { $0.start() } }
         audio.async { [streams = s.streams] in
             let fail: (String) -> Void = { _ in
                 DispatchQueue.main.async {
@@ -246,11 +264,10 @@ final class Dictation {
             s.timing.mark("mic drained")
             for stream in s.streams { stream.finish() }
         }
-        // A stream can fail before the right Command key comes up.
-        if s.commandHeld { deliverIfReady(s) }
+        collect(s)
     }
 
-    private func archive(_ text: String, session s: Session) {
+    private func archive(_ text: VoiceRecord, session s: Session) {
         disk.async {
             do { try VoiceArchive().append(text, at: s.date) }
             catch { DispatchQueue.main.async {
@@ -260,26 +277,24 @@ final class Dictation {
         }
     }
 
-    private func result(_ result: Result<String, Error>, provider: VoiceProvider, cleanup: Bool, session s: Session) {
-        guard !s.discarded else { return }
-        if var pair = s.pair {
-            let text = (try? result.get()) ?? ""
-            if provider == .elevenLabs { pair.eleven = text } else { pair.function = text }
-            s.pair = pair
-            if let entry = pair.entry { archive(entry, session: s) }
-            // Only one delivery, even when Function arrives after the next recording starts.
-            guard s.raw == nil, let insertion = pair.insertion else { return }
-            s.raw = .success(insertion)
-            if pair.eleven == "" && !insertion.isEmpty { s.warning = "Using Function" }
-        } else if !cleanup {
-            s.raw = result
-            if case .success(let text) = result, !text.isEmpty {
-                archive(text, session: s)
-            } else if case .failure = result {
-                s.warning = "Raw transcript failed"
-                if current === s && !s.commandHeld && s.streams.count == 1 { stop() }
-            }
-        } else { s.polished = result }
+    private func collect(_ s: Session) {
+        guard !s.discarded, s.finished != nil else { return }
+        let results = s.results
+        if results.complete && !s.archived {
+            s.archived = true
+            let record = results.record
+            if !record.entry.isEmpty { archive(record, session: s) }
+        }
+        let raw = results.rawChoice
+        if let raw, let value = results.raw[raw] {
+            s.raw = .success(value)
+        } else if results.complete { s.raw = .success("") }
+        if let polished = results.polished { s.polished = .success(polished) }
+        if let raw, raw != results.plan.primary {
+            s.warning = "Using " + raw.rawValue
+        } else if results.complete && raw == nil && !results.failed.isEmpty {
+            s.warning = "Raw transcript failed"
+        }
         deliverIfReady(s)
     }
 
@@ -293,8 +308,7 @@ final class Dictation {
                 if !s.text.isEmpty { last = s }
             }
             if last === s && !active {
-                if s.undoRequested { s.undoRequested = false; perform(.useRaw) }
-                else if !s.cancelled, let warning = s.warning { hud.message(warning, error: true) }
+                if s.undoRequested && s.raw != nil { s.undoRequested = false; perform(.useRaw) }
             }
             return
         }

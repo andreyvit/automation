@@ -41,40 +41,22 @@ final class VoiceArchiveTests: XCTestCase {
         XCTAssertEqual(archive.last(), "new")
     }
 
-    func testBothPastesElevenImmediatelyAndStoresOnePair() throws {
-        var pair = VoicePair(eleven: "First\nline")
-        XCTAssertEqual(pair.insertion, "First\nline")
-        XCTAssertNil(pair.entry)
-        pair.function = "Other text"
-        let entry = try XCTUnwrap(pair.entry)
-        XCTAssertEqual(entry, "[ElevenLabs]\nFirst\nline\n\n[Function]\nOther text")
-        try archive.append(entry, at: date(2026))
+    func testLegacyPair() throws {
+        try archive.append("[ElevenLabs]\nFirst\nline\n\n[Function]\nOther text", at: date(2026))
         XCTAssertEqual(archive.last(), "First\nline")
-        XCTAssertEqual(pair.insertion, archive.last())
     }
 
-    func testFunctionFirstAndPartialResults() throws {
-        var pair = VoicePair(function: "Backup")
-        XCTAssertNil(pair.insertion)
-        XCTAssertNil(pair.entry)
-        pair.eleven = "Preferred"
-        XCTAssertEqual(pair.insertion, "Preferred")
-        pair.eleven = ""
-        XCTAssertEqual(pair.insertion, "Backup")
-        try archive.append(XCTUnwrap(pair.entry), at: date(2026))
+    func testLegacyPairPartialResults() throws {
+        try archive.append("[ElevenLabs]\n\n\n[Function]\nBackup", at: date(2026))
         XCTAssertEqual(archive.last(), "Backup")
-        pair.function = ""
-        XCTAssertNil(pair.entry)
-        pair.eleven = "Recovered"
-        try archive.append(XCTUnwrap(pair.entry), at: date(2026))
+        try archive.append("[ElevenLabs]\nRecovered\n\n[Function]\n", at: date(2026))
         XCTAssertEqual(archive.last(), "Recovered")
     }
 
     func testRecentHistory() throws {
         try archive.append("old", at: date(2025))
         try archive.append("Multiline\n\n---\nnotes", at: date(2026))
-        let pair = VoicePair(eleven: "Speech", function: "Speech.")
-        try archive.append(XCTUnwrap(pair.entry), at: date(2026))
+        try archive.append("[ElevenLabs]\nSpeech\n\n[Function]\nSpeech.", at: date(2026))
         try archive.append("last", at: date(2026))
         let entries = archive.recent(limit: 100)
         XCTAssertEqual(entries.map { $0.transcripts.map(\.text) }, [["last"], ["Speech", "Speech."], ["Multiline\n\n---\nnotes"], ["old"]])
@@ -83,6 +65,75 @@ final class VoiceArchiveTests: XCTestCase {
         XCTAssertEqual(Set(entries.map(\.id)).count, 4)
         XCTAssertEqual(archive.recent(limit: 2).map(\.id), entries.prefix(2).map(\.id))
         XCTAssertTrue(archive.recent(limit: 0).isEmpty)
+    }
+
+    func testProviderColumnsAndPrimaryRowsAcrossRestart() throws {
+        try archive.append("Old unlabelled text", at: date(2026))
+        try archive.append("[ElevenLabs]\nOld pair\n\n[Function]\nAlternative", at: date(2026))
+        let record = VoiceRecord(
+            raw: ["Zoom": "one", "ElevenLabs": "two", "Function": "three"],
+            polished: ["Zoom": "One.", "Function": "Three."],
+            primary: "Function", polishPrimary: "Zoom"
+        )
+        try archive.append(record, at: date(2026))
+        let file = root.appending(path: "2026/acrux-20261214.txt")
+        let log = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertTrue(log.hasSuffix("""
+        ---
+        [11:28]
+        [Zoom raw]
+        one
+
+        [ElevenLabs raw]
+        two
+
+        [Function raw primary]
+        three
+
+        [Zoom polished primary]
+        One.
+
+        [Function polished]
+        Three.
+
+
+        """))
+        let entries = archive.recent(limit: 100)
+        XCTAssertEqual(entries.count, 3)
+        let columns = try XCTUnwrap(entries.first?.transcripts)
+        XCTAssertEqual(columns.map(\.label), ["Zoom", "ElevenLabs", "Function"])
+        XCTAssertEqual(columns.map(\.text), ["one", "two", "three"])
+        XCTAssertEqual(columns.map(\.polished), ["One.", nil, "Three."])
+        XCTAssertEqual(columns.map(\.primary), [false, false, true])
+        XCTAssertEqual(columns.map(\.polishPrimary), [true, false, false])
+        XCTAssertEqual(archive.last(), "three")
+        XCTAssertEqual(entries[1].transcripts.map(\.text), ["Old pair", "Alternative"])
+        XCTAssertEqual(entries[2].transcripts.first?.text, "Old unlabelled text")
+    }
+
+    func testLiteralHeadingsDoNotSplitDictations() throws {
+        let text = "  Hi!\n\n[Zoom polished primary]\nПривет!\n\n---\n[13:01]\n\\path\n\n"
+        let record = VoiceRecord(raw: ["ElevenLabs": text], polished: [:],
+                                 primary: "ElevenLabs", polishPrimary: nil)
+        try archive.append(record, at: date(2026))
+        try archive.append(record, at: date(2026))
+        let entries = archive.recent(limit: 3)
+        XCTAssertEqual(entries.map { $0.transcripts.map(\.text) }, [[text], [text]])
+        XCTAssertEqual(archive.last(), text)
+    }
+
+    func testPartialProviderFailuresKeepAvailableText() throws {
+        let record = VoiceRecord(raw: ["Zoom": "", "Function": "raw"], polished: ["Zoom": "Clean."],
+                                 primary: "Zoom", polishPrimary: "Zoom")
+        try archive.append(record, at: date(2026))
+        try archive.append(VoiceRecord(raw: [:], polished: [:], primary: "Zoom", polishPrimary: nil), at: date(2026))
+        let entries = archive.recent(limit: 3)
+        XCTAssertEqual(entries.count, 1)
+        let columns = try XCTUnwrap(entries.first?.transcripts)
+        XCTAssertEqual(columns.map(\.label), ["Zoom", "Function"])
+        XCTAssertEqual(columns.map(\.text), ["", "raw"])
+        XCTAssertEqual(columns.map(\.polished), ["Clean.", nil])
+        XCTAssertEqual(archive.last(), "raw")
     }
 
     func testVoiceRules() {
