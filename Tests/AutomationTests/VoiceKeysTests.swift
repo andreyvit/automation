@@ -44,7 +44,7 @@ final class VoiceKeysTests: XCTestCase {
         }
     }
 
-    func testCommandShortcutsNeverFinishDictation() {
+    func testEarlyCommandShortcutsDiscardDictation() {
         let right = CGEventFlags.maskCommand.union(CGEventFlags(rawValue: 0x10))
         var hold = CommandHold()
         XCTAssertNil(hold.update(.flagsChanged, key: 55, flags: .maskCommand, time: 0, canStart: true))
@@ -52,8 +52,37 @@ final class VoiceKeysTests: XCTestCase {
         XCTAssertNil(hold.update(.flagsChanged, key: 54, flags: right, time: 0, canStart: false))
         for (type, code) in [(CGEventType.keyDown, 8), (.keyDown, 48), (.flagsChanged, 61), (.leftMouseDown, 0)] {
             XCTAssertEqual(hold.update(.flagsChanged, key: 54, flags: right, time: 0, canStart: true), .begin)
-            XCTAssertEqual(hold.update(type, key: code, flags: right, time: 600_000_000, canStart: false), .discard)
+            XCTAssertEqual(hold.update(type, key: code, flags: right, time: 499_000_000, canStart: false), .discard)
             XCTAssertNil(hold.update(.flagsChanged, key: 54, flags: [], time: 700_000_000, canStart: true))
+        }
+    }
+
+    func testAcceptedHoldSurvivesInterruptions() {
+        let right = CGEventFlags.maskCommand.union(CGEventFlags(rawValue: 0x10))
+        for escape in [false, true] {
+            var hold = CommandHold()
+            XCTAssertEqual(hold.update(.flagsChanged, key: 54, flags: right, time: 0, canStart: true), .begin)
+            for (type, key) in [(CGEventType.flagsChanged, 56), (.keyDown, 48), (.leftMouseDown, 0),
+                                (.rightMouseDown, 1), (.otherMouseDown, 6), (.keyDown, 8)] {
+                XCTAssertNil(hold.update(type, key: key, flags: right.union(.maskShift),
+                                         time: 500_000_000, canStart: false))
+            }
+            if escape {
+                XCTAssertEqual(hold.update(.keyDown, key: 53, flags: right.union(.maskShift),
+                                           time: 5_000_000_000, canStart: false), .cancel)
+            }
+            XCTAssertEqual(hold.update(.flagsChanged, key: 54, flags: .maskShift,
+                                       time: 6_000_000_000, canStart: false), escape ? nil : .finish)
+        }
+    }
+
+    func testTapResetRetainsAcceptedSpeech() {
+        var hold = CommandHold()
+        let right = CGEventFlags.maskCommand.union(CGEventFlags(rawValue: 0x10))
+        for ms in [499, 500, 10_000] {
+            XCTAssertEqual(hold.update(.flagsChanged, key: 54, flags: right, time: 0, canStart: true), .begin)
+            XCTAssertEqual(hold.release(at: UInt64(ms) * 1_000_000), ms < 500 ? .discard : .finish)
+            XCTAssertNil(hold.release(at: 20_000_000_000))
         }
     }
 

@@ -216,6 +216,12 @@ final class Dictation {
         DispatchQueue.main.asyncAfter(deadline: .now() + 595, execute: limit)
     }
 
+    func finishInterruptedRecording() {
+        guard let current, current.finished == nil else { return }
+        current.send = false
+        stop()
+    }
+
     private func stop(eventTime: UInt64? = nil) {
         guard let s = current, s.finished == nil else { return }
         if let eventTime { s.timing.mark("input", timestamp: eventTime) }

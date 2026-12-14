@@ -62,9 +62,11 @@ leaving the other hardware keys alone. A custom Voice Command mapping
 takes priority.
 
 Right Command alone starts the mic immediately. At 300 ms the panel appears
-and Function starts receiving audio, including the buffered opening. Release
-before 500 ms to discard without a paste or log. Using Command in a shortcut
-also discards the recording. The system microphone indicator may appear even
+and the selected provider receives audio, including the buffered opening.
+Releasing or using a shortcut before 500 ms discards the recording. After
+500 ms, shortcuts, clicks and focus changes preserve it. Release to finish
+or press Escape to cancel insertion. If focus moved, use Control-Command-V.
+The system microphone indicator may appear even
 on short presses. F5 and Mouse 4 still use 300 ms to distinguish taps from holds.
 Automation chooses a Studio Display first, then the built-in Mac microphone.
 It never selects a Bluetooth headset or changes the system input. The silent

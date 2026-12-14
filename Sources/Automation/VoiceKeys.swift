@@ -30,7 +30,18 @@ enum VoiceKey: Equatable {
 struct CommandHold {
     static let previewMS = 300
     static let minimumMS = 500
-    enum Action { case begin, discard, finish }
+    enum Action { case begin, discard, finish, cancel }
+
+    private func committed(at time: CGEventTimestamp) -> Bool {
+        guard let down else { return false }
+        return time >= down && time - down >= UInt64(Self.minimumMS) * 1_000_000
+    }
+
+    mutating func release(at time: CGEventTimestamp) -> Action? {
+        guard down != nil else { return nil }
+        defer { down = nil }
+        return committed(at: time) ? .finish : .discard
+    }
     private var down: CGEventTimestamp?
 
     mutating func update(_ type: CGEventType, key: Int, flags: CGEventFlags,
@@ -43,11 +54,17 @@ struct CommandHold {
                 down = time
                 return .begin
             }
-            guard let start = down else { return nil }
-            down = nil
-            return time >= start && time - start >= UInt64(Self.minimumMS) * 1_000_000 ? .finish : .discard
+            return release(at: time)
         }
         guard down != nil else { return nil }
+        // Once accepted, keep recording through shortcuts, clicks and app switches.
+        if committed(at: time) {
+            if type == .keyDown && key == kVK_Escape {
+                down = nil
+                return .cancel
+            }
+            return nil
+        }
         switch type {
         case .keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown:
             down = nil
@@ -76,9 +93,12 @@ final class VoiceKeys {
 
     func reset() {
         held.removeAll()
-        command = CommandHold()
-        voice.endCommand(discard: true)
-        if voice.active { voice.perform(.cancel) }
+        // A disabled event tap may lose the key-up. Finalize accepted speech.
+        if let action = command.release(at: DispatchTime.now().uptimeNanoseconds) {
+            voice.endCommand(discard: action == .discard)
+        } else if voice.active {
+            voice.finishInterruptedRecording()
+        }
     }
 
     func consume(_ type: CGEventType, _ event: CGEvent) -> Bool {
@@ -90,6 +110,10 @@ final class VoiceKeys {
         case .begin: voice.beginCommand()
         case .finish: voice.endCommand(discard: false, eventTime: event.timestamp)
         case .discard: voice.endCommand(discard: true)
+        case .cancel:
+            held[number] = (.cancel, event.timestamp)
+            voice.perform(.cancel, eventTime: event.timestamp)
+            return true
         case nil: break
         }
         if type == .flagsChanged { return false }
