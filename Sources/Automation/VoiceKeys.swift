@@ -34,7 +34,7 @@ final class VoiceKeys {
         up >= down && up - down < 300_000_000
     }
     private var chord = false
-    private var available = false
+    private(set) var available = false
     private(set) var aqua = false
 
     func refresh() {

@@ -54,6 +54,12 @@ Voice. Opening Aqua Voice again hands voice shortcuts back to it.
 | Undo cleanup in the original field | Control-Shift-Command-V | |
 | Paste last raw transcript anywhere | Control-Option-Command-V | |
 
+On the built-in Apple keyboard and Magic Keyboard, the microphone key also
+works as F5 while Automation handles voice shortcuts. The app maps the
+Voice Command usage on each keyboard, preserving existing mappings and
+leaving the other hardware keys alone. A custom Voice Command mapping
+takes priority.
+
 A tap lasts under 300 ms. The microphone opens only on a dictation gesture.
 Automation chooses a Studio Display first, then the built-in Mac microphone.
 It never selects a Bluetooth headset or changes the system input. The silent

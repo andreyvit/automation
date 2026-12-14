@@ -29,6 +29,7 @@ enum Action: Equatable {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let setup = Setup()
     private let keyboard = Keyboard()
+    private let dictationKey = DictationKey()
     private let panels = Panels()
     private let pedals = Pedals()
     private let t3 = T3Controller()
@@ -67,6 +68,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let trusted = AXIsProcessTrusted()
         if setup.trusted != trusted { setup.trusted = trusted }
         let listening = trusted && keyboard.start()
+        dictationKey.refresh(enabled: listening && keyboard.voiceKeys.available)
         if setup.listening != listening { setup.listening = listening }
         let login = SMAppService.mainApp.status
         if login != setup.login { setup.login = login }
@@ -95,6 +97,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        dictationKey.stop()
         panels.stop()
         deck.stop()
     }
