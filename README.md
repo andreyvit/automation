@@ -98,14 +98,20 @@ cannot verify the text, use Paste Last Raw instead.
 
 Function remains the default. For raw apps only, you can try Scribe v3 Live.
 Store a speech-to-text key in `~/Library/Application Support/Automation/ElevenLabs.key`
-with mode 0600. Keep the Function key installed. Choose **ElevenLabs** or **Function**
+with mode 0600. Keep the Function key installed. Choose **ElevenLabs**, **Function**, or **Both**
 in the **Raw dictation** menu at the bottom left of the Automation window.
 The choice takes effect on the next recording.
 
+**Both** sends the same raw audio and dictionary to both services in parallel.
+Both services may bill for usage. Automation inserts ElevenLabs immediately,
+using Function if ElevenLabs returns no text. When both requests finish, one
+daily log entry contains the two transcripts under [ElevenLabs] and [Function].
+An empty section means no text was available from that service. Paste Last
+returns only the selected text. Cleanup apps still use Function alone.
+
 Scribe receives raw-mode audio and dictionary hints when enabled. It uses
 manual commits and returns the final text on release. Polished apps keep
-both streams on Function. A failed session never retries with a different
-provider. As with Function, audio starts streaming 300 ms into a right
+both streams on Function. Single-provider modes never switch providers on failure. As with Function, audio starts streaming 300 ms into a right
 Command hold. The panel shows a sparkle only when cleanup is enabled.
 
 ## Music and Workflowy

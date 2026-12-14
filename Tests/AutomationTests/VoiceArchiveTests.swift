@@ -41,6 +41,35 @@ final class VoiceArchiveTests: XCTestCase {
         XCTAssertEqual(archive.last(), "new")
     }
 
+    func testBothPastesElevenImmediatelyAndStoresOnePair() throws {
+        var pair = VoicePair(eleven: "First\nline")
+        XCTAssertEqual(pair.insertion, "First\nline")
+        XCTAssertNil(pair.entry)
+        pair.function = "Other text"
+        let entry = try XCTUnwrap(pair.entry)
+        XCTAssertEqual(entry, "[ElevenLabs]\nFirst\nline\n\n[Function]\nOther text")
+        try archive.append(entry, at: date(2026))
+        XCTAssertEqual(archive.last(), "First\nline")
+        XCTAssertEqual(pair.insertion, archive.last())
+    }
+
+    func testFunctionFirstAndPartialResults() throws {
+        var pair = VoicePair(function: "Backup")
+        XCTAssertNil(pair.insertion)
+        XCTAssertNil(pair.entry)
+        pair.eleven = "Preferred"
+        XCTAssertEqual(pair.insertion, "Preferred")
+        pair.eleven = ""
+        XCTAssertEqual(pair.insertion, "Backup")
+        try archive.append(XCTUnwrap(pair.entry), at: date(2026))
+        XCTAssertEqual(archive.last(), "Backup")
+        pair.function = ""
+        XCTAssertNil(pair.entry)
+        pair.eleven = "Recovered"
+        try archive.append(XCTUnwrap(pair.entry), at: date(2026))
+        XCTAssertEqual(archive.last(), "Recovered")
+    }
+
     func testVoiceRules() {
         for id in ["com.tinyspeck.slackmacgap", "com.apple.MobileSMS", "com.tdesktop.Telegram",
                    "com.apple.mail", "com.apple.Safari", "com.google.Chrome", "com.apple.Safari.WebApp.X"] {

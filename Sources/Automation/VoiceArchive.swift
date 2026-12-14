@@ -2,6 +2,31 @@ import AppKit
 import Foundation
 import SystemConfiguration
 
+/// nil means pending. An empty string means the provider finished without text.
+struct VoicePair {
+    var eleven: String?
+    var function: String?
+
+    var insertion: String? {
+        guard let eleven else { return nil }
+        return eleven.isEmpty ? function : eleven
+    }
+
+    private static let first = "[ElevenLabs]\n"
+    private static let second = "\n\n[Function]\n"
+
+    var entry: String? {
+        guard let eleven, let function, !eleven.isEmpty || !function.isEmpty else { return nil }
+        return Self.first + eleven + Self.second + function
+    }
+
+    static func recover(_ text: String) -> String {
+        guard text.hasPrefix(first), let boundary = text.range(of: second) else { return text }
+        let primary = text[..<boundary.lowerBound].dropFirst(first.count)
+        return primary.isEmpty ? String(text[boundary.upperBound...]) : String(primary)
+    }
+}
+
 struct VoiceArchive {
     private let root: URL
     private let host: String
@@ -52,7 +77,7 @@ struct VoiceArchive {
                       let log = try? String(contentsOf: directory.appending(path: file), encoding: .utf8),
                       let header = log.matches(of: #/(?:^|\n\n)---\n\[\d{4}-\d{2}-\d{2} \d{2}:\d{2} [A-Za-z]{3}\]\n/#).last?.range,
                       log[header.upperBound...].hasSuffix("\n\n") else { continue }
-                return String(log[header.upperBound...].dropLast(2))
+                return VoicePair.recover(String(log[header.upperBound...].dropLast(2)))
             }
         }
         return nil

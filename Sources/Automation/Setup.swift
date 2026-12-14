@@ -89,7 +89,7 @@ private final class AtlasWindow: NSWindow {
 
 private struct SetupView: View {
     @ObservedObject var state: Setup
-    @AppStorage(VoiceProvider.preferenceKey) private var rawProvider = VoiceProvider.function.rawValue
+    @AppStorage(RawMode.preferenceKey) private var rawProvider = RawMode.function.rawValue
 
     var body: some View {
         VStack(spacing: 0) {
@@ -127,14 +127,14 @@ private struct SetupView: View {
                 Image(systemName: "waveform").foregroundStyle(Atlas.blue)
                 Text("Raw dictation").foregroundStyle(Atlas.ink)
                 Picker("Raw dictation", selection: $rawProvider) {
-                    ForEach(VoiceProvider.allCases, id: \.rawValue) { provider in
+                    ForEach(RawMode.allCases, id: \.rawValue) { provider in
                         Text(provider.rawValue).tag(provider.rawValue)
                     }
                 }
                 .labelsHidden().pickerStyle(.menu).controlSize(.small)
             }
             .fixedSize()
-            .help("Applies to the next raw recording. Cleanup always uses Function.")
+            .help("Both pastes ElevenLabs and logs both transcripts. Cleanup always uses Function.")
             ViewThatFits(in: .horizontal) {
                 Label("Cleanup · Function", systemImage: "sparkles").fixedSize()
                 Color.clear.frame(width: 0, height: 1)
