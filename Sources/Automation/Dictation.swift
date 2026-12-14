@@ -10,7 +10,9 @@ final class Dictation {
     private let disk = DispatchQueue(label: "Automation.archive")
     private let capture = VoiceCapture()
     private lazy var hud = VoiceHUD()
-    private var captions: VoiceCaptions?
+    func consumeScroll(_ event: CGEvent) -> Bool {
+        active && hud.consumeScroll(event)
+    }
     private let log = Logger(subsystem: "com.andreyvit.Automation", category: "Voice")
     private var current: Session?
     private var last: Session?
@@ -47,7 +49,6 @@ final class Dictation {
         switch key {
         case .cancel:
             guard let current else { return }
-            captions?.hide()
             current.cancelled = true
             current.send = false
             hud.hide()
@@ -128,7 +129,6 @@ final class Dictation {
     func endCommand(discard: Bool, eventTime: UInt64? = nil) {
         guard let s = current, s.commandHeld, s.finished == nil else { return }
         guard discard else { stop(eventTime: eventTime); return }
-        captions?.hide()
         s.discarded = true
         current = nil
         s.limit?.cancel()
@@ -151,8 +151,8 @@ final class Dictation {
         let app = NSWorkspace.shared.frontmostApplication
         let plan = VoicePlan(bundleID: app?.bundleIdentifier ?? "", name: app?.localizedName ?? "")
         let polish = plan.polish
+        let mode: TranscriptMode = plan.primary == .zoom ? .selected() : .hidden
         let terms = plan.terms(in: Self.directory)
-        captions?.hide()
         let s = Session(plan: plan)
         s.protected = Set(terms.compactMap { $0.split(separator: " ").first?.lowercased() })
         s.commandHeld = commandHeld
@@ -171,13 +171,12 @@ final class Dictation {
             }
             if provider == .zoom {
                 var preview: ((String) -> Void)?
-                if plan.primary == .zoom && UserDefaults.standard.object(forKey: "ZoomCaptions") as? Bool != false {
+                if mode != .hidden {
                     preview = { [weak self, weak s] text in
                         DispatchQueue.main.async {
                             guard let self, let s, self.current === s, s.preview,
                                   !s.cancelled, !s.discarded, s.finished == nil else { return }
-                            if self.captions == nil { self.captions = VoiceCaptions() }
-                            self.captions?.show(text)
+                            self.hud.caption(text)
                         }
                     }
                 }
@@ -230,13 +229,13 @@ final class Dictation {
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(CommandHold.previewMS)) { [weak s] in
                 guard let s, self.current === s, s.finished == nil else { return }
                 s.preview = true
-                self.hud.begin(polish: polish)
+                self.hud.begin(polish: polish, mode: mode)
                 if s.warning != nil { return }
                 s.streams.forEach { $0.start() }
             }
         } else {
             s.preview = true
-            hud.begin(polish: polish)
+            hud.begin(polish: polish, mode: mode)
         }
         // Keep Accessibility queries out of the modifier event callback.
         let captureTarget = {
@@ -265,7 +264,6 @@ final class Dictation {
         guard let s = current, s.finished == nil else { return }
         if let eventTime { s.timing.mark("input", timestamp: eventTime) }
         s.timing.mark(s.polish ? "stop POLISH" : "stop RAW")
-        captions?.hide()
         s.finished = ProcessInfo.processInfo.systemUptime
         s.limit?.cancel()
         if !s.cancelled { hud.finishing() }

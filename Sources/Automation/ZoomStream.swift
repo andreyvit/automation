@@ -223,8 +223,7 @@ final class ZoomStream: VoiceStream, @unchecked Sendable {
 
     private func publishCaption() {
         guard let onCaption else { return }
-        let tail = (raw.suffix(2) + partials.map(\.text)).joined(separator: " ")
-        onCaption(String(tail.suffix(512)))
+        onCaption((raw + partials.map(\.text)).joined(separator: " "))
     }
 
     private func disconnected(_ error: Error, _ task: FunctionSocket) {

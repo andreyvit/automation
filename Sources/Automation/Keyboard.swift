@@ -37,7 +37,7 @@ final class Keyboard {
             if !CGEvent.tapIsEnabled(tap: tap) { CGEvent.tapEnable(tap: tap, enable: true) }
             return CGEvent.tapIsEnabled(tap: tap)
         }
-        let events = [CGEventType.keyDown, .keyUp, .leftMouseDown, .rightMouseDown, .otherMouseDown, .otherMouseUp, .flagsChanged].reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
+        let events = [CGEventType.keyDown, .keyUp, .leftMouseDown, .rightMouseDown, .otherMouseDown, .otherMouseUp, .flagsChanged, .scrollWheel].reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
         guard let port = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
             options: .defaultTap, eventsOfInterest: CGEventMask(events), callback: { proxy, type, event, ptr in
                 let keyboard = Unmanaged<Keyboard>.fromOpaque(ptr!).takeUnretainedValue()
@@ -56,6 +56,7 @@ final class Keyboard {
             _ = start()
             return false
         }
+        if type == .scrollWheel { return voiceKeys.consumeScroll(event) }
         if voiceKeys.consume(type, event) { expansion.reset(); return true }
         if type == .otherMouseUp || type == .flagsChanged { return false }
         let key = Int(event.getIntegerValueField(.keyboardEventKeycode))

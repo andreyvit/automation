@@ -90,7 +90,7 @@ private final class AtlasWindow: NSWindow {
 private struct SetupView: View {
     @ObservedObject var state: Setup
     @AppStorage("RawProvider") private var rawProvider = "Function"
-    @AppStorage("ZoomCaptions") private var zoomCaptions = true
+    @AppStorage("TranscriptMode") private var transcriptMode = TranscriptMode.selected()
     @AppStorage("CompareRaw") private var compareRaw = false
 
     var body: some View {
@@ -136,13 +136,23 @@ private struct SetupView: View {
                     }
                 }.pickerStyle(.inline)
                 Divider()
-                Toggle("Show Zoom live captions", isOn: $zoomCaptions)
                 Toggle("Run all for comparison", isOn: $compareRaw)
             } label: {
                 Label("Raw · " + selectedModel + (compareRaw ? " + all" : ""), systemImage: "waveform")
             }
             .menuStyle(.borderlessButton).fixedSize()
             .help("Insert " + selectedModel + (compareRaw ? " and compare all raw providers" : " only"))
+            Menu {
+                Picker("Transcript", selection: $transcriptMode) {
+                    ForEach(TranscriptMode.allCases, id: \.self) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }.pickerStyle(.inline)
+            } label: {
+                Label(transcriptMode.rawValue, systemImage: "captions.bubble")
+            }
+            .menuStyle(.borderlessButton).fixedSize()
+            .help("Live transcript when Zoom is the primary provider")
             ViewThatFits(in: .horizontal) {
                 Label("Polished · Function", systemImage: "sparkles").fixedSize()
                 Color.clear.frame(width: 0, height: 1)

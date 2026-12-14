@@ -109,17 +109,47 @@ final class ZoomStreamTests: XCTestCase {
         }
     }
 
-    func testSidePanelAvoidsTheActiveWindow() {
-        let screen = CGRect(x: 0, y: 40, width: 1800, height: 1000)
-        let other = CGRect(x: 1800, y: 150, width: 1200, height: 800)
-        let right = CaptionPlacement.frame(screen: screen, window: nil, others: [])
-        XCTAssertEqual(right.maxX, screen.maxX - 16)
-        XCTAssertEqual(right.minY, 290)
-        let left = CaptionPlacement.frame(screen: screen, window: right, others: [other])
-        XCTAssertEqual(left.minX, screen.minX + 16)
-        let second = CaptionPlacement.frame(screen: screen, window: screen, others: [other])
-        XCTAssertTrue(other.contains(second))
-        XCTAssertEqual(CaptionPlacement.frame(screen: screen, window: screen, others: []), right)
+    func testLongCaptionsRetainOpeningAcrossFinalizedItems() {
+        let socket = ZoomSocket()
+        var last = ""
+        let stream = make([socket], onCaption: { last = $0 })
+        stream.start()
+        stream.append(frame)
+        queue.sync { socket.sent(); socket.ready() }
+        queue.sync { socket.sent() }
+        let items = ["First.", "Second.", String(repeating: "Long sentence. ", count: 70) + "End."]
+        for (index, text) in items.enumerated() {
+            queue.sync {
+                socket.event(#"{"type":"transcription.completed","item_id":"\#(index)","transcript":"\#(text)"}"#)
+            }
+        }
+        queue.sync { XCTAssertEqual(last, items.joined(separator: " ")) }
+        stream.cancel()
+    }
+
+    func testTranscriptGrowsUpWithoutMovingMeter() {
+        let screen = CGRect(x: -1800, y: 40, width: 1800, height: 1000)
+        let center = CaptionPlacement.frame(screen: screen, side: false, textHeight: 0, footer: 36)
+        XCTAssertEqual(center, CGRect(x: -1001, y: 48, width: 202, height: 36))
+        for h: CGFloat in [0, 22, 800, 10000] {
+            let frame = CaptionPlacement.frame(screen: screen, side: true, textHeight: h, footer: 36)
+            XCTAssertEqual(frame.maxX, screen.maxX - 16)
+            XCTAssertEqual(frame.minY, center.minY)
+            XCTAssertEqual(frame.height, min(976, h == 0 ? 36 : 52 + h))
+        }
+    }
+
+    func testTranscriptDefaultAndLegacyPreference() throws {
+        let id = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: id))
+        defer { defaults.removePersistentDomain(forName: id) }
+        XCTAssertEqual(TranscriptMode.selected(defaults), .joined)
+        defaults.set(false, forKey: "ZoomCaptions")
+        XCTAssertEqual(TranscriptMode.selected(defaults), .hidden)
+        for mode in TranscriptMode.allCases {
+            defaults.set(mode.rawValue, forKey: "TranscriptMode")
+            XCTAssertEqual(TranscriptMode.selected(defaults), mode)
+        }
     }
 
     func testCancellationNeverOpensBufferedAudio() {

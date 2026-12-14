@@ -108,11 +108,13 @@ apps. ElevenLabs Scribe v3 Live uses `no_verbatim=true` and reads
 Zoom Scribe English Pro reads its key from 1Password through the service
 account in `ZoomCredential.swift` and caches it in memory for the app session.
 
-**Show Zoom live captions** is on by default. With Zoom selected, the same
-stream supplies a three-line, click-through side panel during recording.
-It prefers the right margin, then the left, then an adjacent display.
-On a single full screen it overlays the right edge. Stopping or canceling
-hides the panel. Only finalized text reaches the clipboard and archive.
+The transcript menu applies to the next recording with Zoom as the primary provider.
+**Show Transcript** puts the waveform at bottom right and grows the transcript
+above it. **Split Transcript** keeps the original centered waveform and shows
+the transcript on the right. **Hide Transcript** keeps just the centered waveform.
+Scroll over a full transcript to reread earlier speech. Scroll to the bottom
+to follow new words again. Clicks pass through. Only final text reaches the
+clipboard and archive.
 
 **Run all for comparison** is off by default. Enabling it sends raw audio
 and dictionary hints to all three services, which can each bill for usage.

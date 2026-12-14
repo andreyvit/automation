@@ -3,25 +3,31 @@ import AppKit
 @preconcurrency @MainActor
 final class VoiceHUD {
     private let view = VoiceMeter(frame: NSRect(x: 0, y: 0, width: 202, height: 36))
-    private let panel: NSPanel
+    private let panel = VoicePanel()
+    private let split = VoicePanel()
+    private var mode = TranscriptMode.hidden
     private var animation: Task<Void, Never>?
     private var dismissal: Task<Void, Never>?
 
-    init() {
-        panel = NSPanel(contentRect: view.bounds, styleMask: [.borderless, .nonactivatingPanel],
-                        backing: .buffered, defer: false)
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.level = .floating
-        panel.hidesOnDeactivate = false
-        panel.ignoresMouseEvents = true
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
-        panel.animationBehavior = .none
-        panel.contentView = view
+    func caption(_ text: String) {
+        switch mode {
+        case .hidden: break
+        case .joined: panel.update(text)
+        case .split: split.update(text)
+        }
     }
 
-    func begin(polish: Bool) {
+    func consumeScroll(_ event: CGEvent) -> Bool {
+        panel.consumeScroll(event) || split.consumeScroll(event)
+    }
+
+    func begin(polish: Bool, mode: TranscriptMode) {
+        guard let frame = NSScreen.main?.visibleFrame else { return }
+        self.mode = mode
+        split.clearText()
+        panel.clearText()
+        panel.prepare(screen: frame, side: mode == .joined, meter: view)
+        if mode == .split { split.prepare(screen: frame, side: true, meter: nil) }
         animation?.cancel()
         dismissal?.cancel()
         view.polish = polish
@@ -52,6 +58,7 @@ final class VoiceHUD {
 
     func finishing() {
         guard case .recording = view.state else { return }
+        caption("")
         view.state = .processing(CACurrentMediaTime())
         view.symbol("waveform", color: view.accent)
         view.needsDisplay = true
@@ -60,6 +67,7 @@ final class VoiceHUD {
     func message(_ text: String, error: Bool) {
         animation?.cancel()
         dismissal?.cancel()
+        caption("")
         view.state = .message(text)
         let quiet = text == "No speech detected"
         let icon = quiet ? "mic.slash.fill" : error ? "exclamationmark.circle.fill" :
@@ -93,6 +101,8 @@ final class VoiceHUD {
         animation?.cancel()
         dismissal?.cancel()
         panel.orderOut(nil)
+        caption("")
+        mode = .hidden
         view.state = .hidden
     }
 
@@ -100,7 +110,7 @@ final class VoiceHUD {
         panel.alphaValue = 1
         view.needsDisplay = true
         guard !panel.isVisible, let frame = NSScreen.main?.visibleFrame else { return }
-        panel.setFrameOrigin(NSPoint(x: (frame.midX - view.bounds.midX).rounded(), y: frame.minY + 8))
+        if mode == .hidden { panel.prepare(screen: frame, side: false, meter: view) }
         panel.orderFrontRegardless()
     }
 }
@@ -119,9 +129,7 @@ private final class VoiceMeter: NSView {
     let amber = NSColor(srgbRed: 0.96, green: 0.77, blue: 0.60, alpha: 1)
     private let mint = NSColor(srgbRed: 0.42, green: 1, blue: 0.79, alpha: 1)
     private let blue = NSColor(srgbRed: 0.35, green: 0.67, blue: 1, alpha: 1)
-    private let top = NSColor(srgbRed: 0.137, green: 0.224, blue: 0.325, alpha: 1)
-    private let bottom = NSColor(srgbRed: 0.071, green: 0.125, blue: 0.208, alpha: 1)
-    private var waveWidth: CGFloat { polish ? 84 : 106 }
+    private var waveWidth: CGFloat { bounds.width - (polish ? 118 : 96) }
     var barCount: Int { Int(waveWidth / 3) }
     static let messageFont = NSFont.systemFont(ofSize: 12, weight: .medium)
     private let glyph = NSImageView(frame: NSRect(x: 10, y: 9, width: 18, height: 18))
@@ -146,15 +154,6 @@ private final class VoiceMeter: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let line = 1 / (window?.backingScaleFactor ?? 2)
-        let capsule = NSBezierPath(roundedRect: bounds.insetBy(dx: line / 2, dy: line / 2),
-                                   xRadius: bounds.midY, yRadius: bounds.midY)
-        NSGradient(starting: top,
-                   ending: bottom)?.draw(in: capsule, angle: -90)
-        accent.withAlphaComponent(0.33).setStroke()
-        capsule.lineWidth = line
-        capsule.stroke()
-
         let now = CACurrentMediaTime()
         switch state {
         case .hidden:
@@ -190,7 +189,7 @@ private final class VoiceMeter: NSView {
             }
         }
         if polish, let sparkle = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "Cleanup") {
-            let rect = NSRect(x: 169, y: 9.5, width: 17, height: 17)
+            let rect = NSRect(x: bounds.width - 33, y: 9.5, width: 17, height: 17)
             NSGraphicsContext.current?.cgContext.beginTransparencyLayer(auxiliaryInfo: nil)
             sparkle.draw(in: rect)
             accent.setFill()
@@ -207,7 +206,7 @@ private final class VoiceMeter: NSView {
     private func timer(_ end: CFTimeInterval) {
         let seconds = Int(end - started)
         let text = String(format: "%02d:%02d", seconds / 60, seconds % 60)
-        label(text, at: polish ? 143 : 169, font: .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
+        label(text, at: bounds.width - (polish ? 59 : 33), font: .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
               color: .white)
     }
 

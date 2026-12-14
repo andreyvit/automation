@@ -100,6 +100,8 @@ final class VoiceKeys {
         }
     }
 
+    func consumeScroll(_ event: CGEvent) -> Bool { voice.consumeScroll(event) }
+
     func consume(_ type: CGEventType, _ event: CGEvent) -> Bool {
         let mouse = type == .otherMouseDown || type == .otherMouseUp
         let number = Int(event.getIntegerValueField(mouse ? .mouseEventButtonNumber : .keyboardEventKeycode))
