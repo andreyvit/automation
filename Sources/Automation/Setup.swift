@@ -90,6 +90,7 @@ private final class AtlasWindow: NSWindow {
 private struct SetupView: View {
     @ObservedObject var state: Setup
     @AppStorage("RawProvider") private var rawProvider = "Function"
+    @AppStorage("ZoomCaptions") private var zoomCaptions = true
     @AppStorage("CompareRaw") private var compareRaw = false
 
     var body: some View {
@@ -135,6 +136,7 @@ private struct SetupView: View {
                     }
                 }.pickerStyle(.inline)
                 Divider()
+                Toggle("Show Zoom live captions", isOn: $zoomCaptions)
                 Toggle("Run all for comparison", isOn: $compareRaw)
             } label: {
                 Label("Raw · " + selectedModel + (compareRaw ? " + all" : ""), systemImage: "waveform")

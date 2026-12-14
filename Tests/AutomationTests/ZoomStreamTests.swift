@@ -62,9 +62,9 @@ final class ZoomStreamTests: XCTestCase {
     private var results = [Result<String, Error>]()
 
     private func make(_ sockets: [ZoomSocket], terms: [String] = [], timeout: TimeInterval = 30,
-                      completed: XCTestExpectation? = nil) -> ZoomStream {
+                      onCaption: ((String) -> Void)? = nil, completed: XCTestExpectation? = nil) -> ZoomStream {
         ZoomStream(apiKey: "test-token", terms: terms, timing: VoiceTiming(), timeout: timeout,
-                   queue: queue, makeSocket: { [self] request in
+                   queue: queue, onCaption: onCaption, makeSocket: { [self] request in
             requests.append(request)
             guard sockets.count >= requests.count else {
                 XCTFail("Unexpected connection")
@@ -75,6 +75,51 @@ final class ZoomStreamTests: XCTestCase {
             results.append(result)
             completed?.fulfill()
         })
+    }
+
+    func testLiveCaptionsReplaceEachItemAndNeverEnterTheFinalResult() throws {
+        let socket = ZoomSocket()
+        var previews = [String]()
+        let stream = make([socket], onCaption: { previews.append($0) })
+        stream.start()
+        stream.append(frame)
+        queue.sync {
+            let config = socket.payloads.first?["config"] as? [String: Any]
+            XCTAssertEqual(config?["interim_results"] as? Bool, true)
+            socket.sent()
+            socket.ready()
+        }
+        queue.sync {
+            socket.sent()
+            socket.event(#"{"type":"transcription.delta","item_id":"a","delta":"Four"}"#)
+        }
+        queue.sync { socket.event(#"{"type":"transcription.delta","item_id":"a","delta":"Five pears"}"#) }
+        queue.sync { socket.event(#"{"type":"transcription.delta","item_id":"b","delta":"Tomorrow"}"#) }
+        queue.sync { socket.event(#"{"type":"transcription.completed","item_id":"a","transcript":"Five pears."}"#) }
+        queue.sync { socket.event(#"{"type":"transcription.delta","item_id":"a","delta":"stale"}"#) }
+        queue.sync {
+            XCTAssertEqual(previews, ["Four", "Five pears", "Five pears Tomorrow", "Five pears. Tomorrow"])
+            XCTAssertTrue(results.isEmpty)
+        }
+        stream.finish()
+        queue.sync { socket.event(#"{"type":"transcription.completed","item_id":"b","transcript":"Today."}"#) }
+        queue.sync { socket.closed() }
+        try queue.sync {
+            XCTAssertEqual(try XCTUnwrap(results.first).get(), "Five pears. Today.")
+        }
+    }
+
+    func testSidePanelAvoidsTheActiveWindow() {
+        let screen = CGRect(x: 0, y: 40, width: 1800, height: 1000)
+        let other = CGRect(x: 1800, y: 150, width: 1200, height: 800)
+        let right = CaptionPlacement.frame(screen: screen, window: nil, others: [])
+        XCTAssertEqual(right.maxX, screen.maxX - 16)
+        XCTAssertEqual(right.minY, 290)
+        let left = CaptionPlacement.frame(screen: screen, window: right, others: [other])
+        XCTAssertEqual(left.minX, screen.minX + 16)
+        let second = CaptionPlacement.frame(screen: screen, window: screen, others: [other])
+        XCTAssertTrue(other.contains(second))
+        XCTAssertEqual(CaptionPlacement.frame(screen: screen, window: screen, others: []), right)
     }
 
     func testCancellationNeverOpensBufferedAudio() {
@@ -113,6 +158,7 @@ final class ZoomStreamTests: XCTestCase {
             let config = try XCTUnwrap(update["config"] as? [String: Any])
             XCTAssertEqual(config["model"] as? String, "zoom-scribe-en-pro")
             XCTAssertEqual(config["language"] as? String, "en-US")
+            XCTAssertNil(config["interim_results"])
             XCTAssertEqual(config["vocabulary"] as? [String: [String]], ["phrases": ["UIs", "Тбилиси"]])
             XCTAssertNil(update["outputs"])
             socket.event(#"{"type":"session.created"}"#)

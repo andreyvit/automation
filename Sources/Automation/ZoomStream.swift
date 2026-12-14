@@ -20,18 +20,22 @@ final class ZoomStream: VoiceStream, @unchecked Sendable {
     private var audio = Data()
     private var offset = 0
     private var raw = [String]()
+    private let onCaption: ((String) -> Void)?
+    private var partials: [(id: String, text: String)] = []
+    private var finishedItems = Set<String>()
     private var finishDeadline: DispatchTime?
     private var watchdog: DispatchSourceTimer?
 
     convenience init(apiKey: String? = nil, terms: [String], timing: VoiceTiming,
+                     onCaption: ((String) -> Void)? = nil,
                      completion: @escaping (Result<String, Error>) -> Void) {
         self.init(apiKey: apiKey, terms: terms, timing: timing,
-                  timeout: 30, makeSocket: { Self.session.webSocketTask(with: $0) }, completion: completion)
+                  timeout: 30, onCaption: onCaption, makeSocket: { Self.session.webSocketTask(with: $0) }, completion: completion)
     }
 
     init(apiKey: String?, terms: [String], timing: VoiceTiming,
          timeout: TimeInterval, queue: DispatchQueue = DispatchQueue(label: "Automation.ZoomStream", qos: .userInitiated),
-         makeSocket: @escaping (URLRequest) -> FunctionSocket,
+         onCaption: ((String) -> Void)? = nil, makeSocket: @escaping (URLRequest) -> FunctionSocket,
          completion: @escaping (Result<String, Error>) -> Void) {
         var request = URLRequest(url: URL(string: "wss://api.zoom.us/v2/aiservices/scribe/live")!)
         if let apiKey { request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization") }
@@ -40,10 +44,12 @@ final class ZoomStream: VoiceStream, @unchecked Sendable {
         self.queue = queue
         self.timing = timing
         self.timeout = timeout
+        self.onCaption = onCaption
         self.makeSocket = makeSocket
         self.completion = completion
 
         var config: [String: Any] = ["language": "en-US", "model": "zoom-scribe-en-pro"]
+        if onCaption != nil { config["interim_results"] = true }
         let phrases = terms.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         if !phrases.isEmpty { config["vocabulary"] = ["phrases": phrases] }
         let payload: [String: Any] = ["type": "session.update", "config": config, "audio": ["format": "pcm16"]]
@@ -87,6 +93,9 @@ final class ZoomStream: VoiceStream, @unchecked Sendable {
 
     private func connect() {
         phase = .opening
+        partials.removeAll()
+        finishedItems.removeAll()
+        if retried { onCaption?("") }
         sending = false
         offset = 0
         var authorized = request
@@ -164,6 +173,8 @@ final class ZoomStream: VoiceStream, @unchecked Sendable {
     private struct Event: Decodable {
         let type: String
         let transcript: String?
+        let item_id: String?
+        let delta: String?
     }
 
     private func handle(_ message: URLSessionWebSocketTask.Message) {
@@ -181,18 +192,39 @@ final class ZoomStream: VoiceStream, @unchecked Sendable {
             timing.mark("zoom ready")
             phase = .streaming
             pump()
+        case "transcription.delta":
+            // Each delta replaces the whole hypothesis for this item. Adjacent
+            // items can overlap while the server finalizes the previous one.
+            guard onCaption != nil, phase != .opening, let delta = event.delta else { return }
+            let id = event.item_id ?? ""
+            guard !finishedItems.contains(id) else { return }
+            if let index = partials.firstIndex(where: { $0.id == id }) {
+                partials[index].text = delta
+            } else {
+                partials.append((id, delta))
+            }
+            publishCaption()
         case "transcription.completed":
             guard phase != .opening, let text = event.transcript?.trimmingCharacters(in: .whitespacesAndNewlines) else {
                 return fail(.invalidResponse)
             }
+            if let id = event.item_id, !finishedItems.insert(id).inserted { return }
+            partials.removeAll { $0.id == (event.item_id ?? "") }
             if !text.isEmpty { raw.append(text) }
+            publishCaption()
         case "session.closed":
             guard phase == .closing else { return fail(.disconnected) }
             timing.mark("zoom response")
             complete(.success(raw.joined(separator: " ")))
         case "error": fail(.rejected)
-        default: break // session.created, speech boundaries and nonfinal deltas
+        default: break // session.created, speech boundaries
         }
+    }
+
+    private func publishCaption() {
+        guard let onCaption else { return }
+        let tail = (raw.suffix(2) + partials.map(\.text)).joined(separator: " ")
+        onCaption(String(tail.suffix(512)))
     }
 
     private func disconnected(_ error: Error, _ task: FunctionSocket) {
