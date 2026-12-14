@@ -10,6 +10,14 @@ final class VoiceKeysTests: XCTestCase {
         XCTAssertTrue(Dictation.ready(polish: false, rawDone: true, polishDone: false, clean: ""))
     }
 
+    func testTapUsesEventTimestampsRegardlessOfCallbackDelay() {
+        let start: UInt64 = 7_000_000_000
+        XCTAssertTrue(VoiceKeys.isTap(down: start, up: start + 299_999_999))
+        XCTAssertFalse(VoiceKeys.isTap(down: start, up: start + 300_000_000))
+        XCTAssertFalse(VoiceKeys.isTap(down: start, up: start + 3_000_000_000))
+        XCTAssertFalse(VoiceKeys.isTap(down: start, up: start - 1))
+    }
+
     func testVoiceBindings() {
         XCTAssertEqual(VoiceKey.match(96, .maskSecondaryFn), .dictate)
         XCTAssertEqual(VoiceKey.match(96, [.maskSecondaryFn, .maskShift]), .lock)

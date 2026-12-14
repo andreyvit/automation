@@ -29,7 +29,11 @@ enum VoiceKey: Equatable {
 
 final class VoiceKeys {
     private let voice = Dictation()
-    private var held = [Int: VoiceKey]()
+    private var held = [Int: (action: VoiceKey, down: CGEventTimestamp)]()
+
+    static func isTap(down: CGEventTimestamp, up: CGEventTimestamp) -> Bool {
+        up >= down && up - down < 300_000_000
+    }
     private var chord = false
     private var available = false
     private(set) var aqua = false
@@ -51,8 +55,8 @@ final class VoiceKeys {
         let number = Int(event.getIntegerValueField(mouse ? .mouseEventButtonNumber : .keyboardEventKeycode))
         let id = mouse ? 1000 + number : number
         if type == .keyUp || type == .otherMouseUp {
-            guard let action = held.removeValue(forKey: id) else { return false }
-            if action == .dictate { voice.release() }
+            guard let press = held.removeValue(forKey: id) else { return false }
+            if press.action == .dictate { voice.release(tap: Self.isTap(down: press.down, up: event.timestamp)) }
             return true
         }
         guard available || voice.active else { return false }
@@ -68,7 +72,7 @@ final class VoiceKeys {
         guard let action = mouse ? VoiceKey.mouse(number) : VoiceKey.match(number, event.flags),
               action != .cancel || voice.active,
               mouse || event.getIntegerValueField(.keyboardEventAutorepeat) == 0 else { return false }
-        held[id] = action
+        held[id] = (action, event.timestamp)
         voice.perform(action)
         return true
     }

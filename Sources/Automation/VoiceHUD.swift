@@ -2,7 +2,7 @@ import AppKit
 
 @preconcurrency @MainActor
 final class VoiceHUD {
-    private let view = VoiceMeter(frame: NSRect(x: 0, y: 0, width: 250, height: 48))
+    private let view = VoiceMeter(frame: NSRect(x: 0, y: 0, width: 202, height: 36))
     private let panel: NSPanel
     private var animation: Task<Void, Never>?
     private var dismissal: Task<Void, Never>?
@@ -28,8 +28,8 @@ final class VoiceHUD {
         view.symbol(locked ? "lock.fill" : "mic.fill", color: view.accent)
         view.started = CACurrentMediaTime()
         view.peak = 0
-        view.bars = Array(repeating: 0, count: 28)
-        show()
+        view.bars = Array(repeating: 0, count: 22)
+        show(width: 202, height: 36)
         animation = Task { [weak view] in
             while !Task.isCancelled, view != nil {
                 view?.tick()
@@ -52,19 +52,29 @@ final class VoiceHUD {
     func finishing() {
         guard case .recording = view.state else { return }
         view.state = .writing(CACurrentMediaTime())
-        view.symbol("pencil", color: view.accent)
-        view.needsDisplay = true
+        view.symbol(nil, color: view.accent)
+        show(width: 58, height: 28)
     }
 
     func message(_ text: String, error: Bool) {
         hide()
         view.state = .message(text)
-        view.symbol(error ? "exclamationmark.triangle.fill" : "info.circle.fill",
-                    color: error ? .systemOrange : view.mint)
-        show()
+        let quiet = text == "No speech detected"
+        let icon = quiet ? "mic.slash.fill" : error ? "exclamationmark.circle.fill" :
+            text.contains("⌘V") ? "doc.on.clipboard" : "checkmark.circle.fill"
+        view.symbol(icon, color: quiet ? .lightGray : error ? .systemOrange : view.mint)
+        let width = text.size(withAttributes: [.font: VoiceMeter.messageFont]).width
+        show(width: ceil(width) + 45, height: 30)
+        let duration = quiet ? 850 : text.contains("⌘V") ? 1600 : error ? 1350 : 1000
         dismissal = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(4))
-            if !Task.isCancelled { self?.hide() }
+            try? await Task.sleep(for: .milliseconds(duration))
+            guard !Task.isCancelled else { return }
+            for step in 1...6 {
+                self?.panel.alphaValue = 1 - CGFloat(step) / 6
+                try? await Task.sleep(for: .milliseconds(16))
+                if Task.isCancelled { return }
+            }
+            self?.hide()
         }
     }
 
@@ -75,9 +85,12 @@ final class VoiceHUD {
         panel.orderOut(nil)
     }
 
-    private func show() {
+    private func show(width: CGFloat, height: CGFloat) {
         guard let frame = NSScreen.main?.visibleFrame else { return }
-        panel.setFrameOrigin(NSPoint(x: (frame.midX - view.bounds.midX).rounded(), y: frame.minY + 72))
+        panel.alphaValue = 1
+        panel.setFrame(NSRect(x: (frame.midX - width / 2).rounded(), y: frame.minY + 8,
+                              width: width, height: height), display: false)
+        view.positionSymbol()
         view.needsDisplay = true
         panel.orderFrontRegardless()
     }
@@ -98,11 +111,16 @@ private final class VoiceMeter: NSView {
     let mint = NSColor(srgbRed: 0.42, green: 1, blue: 0.79, alpha: 1)
     private let lavender = NSColor(srgbRed: 0.81, green: 0.72, blue: 1, alpha: 1)
     private let blue = NSColor(srgbRed: 0.35, green: 0.67, blue: 1, alpha: 1)
-    private let glyph = NSImageView(frame: NSRect(x: 13, y: 14, width: 20, height: 20))
+    static let messageFont = NSFont.systemFont(ofSize: 12, weight: .medium)
+    private let glyph = NSImageView(frame: NSRect(x: 10, y: 9, width: 18, height: 18))
+
+    func positionSymbol() {
+        glyph.setFrameOrigin(NSPoint(x: 10, y: bounds.midY - 9))
+    }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        glyph.symbolConfiguration = .init(pointSize: 15, weight: .medium)
+        glyph.symbolConfiguration = .init(pointSize: 13, weight: .medium)
         addSubview(glyph)
     }
 
@@ -122,7 +140,7 @@ private final class VoiceMeter: NSView {
     override func draw(_ dirtyRect: NSRect) {
         let line = 1 / (window?.backingScaleFactor ?? 2)
         let capsule = NSBezierPath(roundedRect: bounds.insetBy(dx: line / 2, dy: line / 2),
-                                   xRadius: 24, yRadius: 24)
+                                   xRadius: bounds.midY, yRadius: bounds.midY)
         NSGradient(starting: NSColor(white: 0.21, alpha: 0.98),
                    ending: NSColor(white: 0.095, alpha: 0.98))?.draw(in: capsule, angle: -90)
         NSColor.white.withAlphaComponent(0.24).setStroke()
@@ -134,59 +152,49 @@ private final class VoiceMeter: NSView {
         case .hidden:
             return
         case let .message(text):
-            let style = NSMutableParagraphStyle()
-            style.lineBreakMode = .byWordWrapping
-            let attributes: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 12, weight: .medium),
-                .foregroundColor: NSColor.white, .paragraphStyle: style
-            ]
-            let options: NSString.DrawingOptions = [.usesLineFragmentOrigin, .truncatesLastVisibleLine]
-            let size = NSSize(width: 192, height: 32)
-            let height = min(size.height, ceil((text as NSString).boundingRect(
-                with: size, options: options, attributes: attributes).height))
-            (text as NSString).draw(with: NSRect(x: 40, y: 24 - height / 2, width: size.width, height: height),
-                                    options: options, attributes: attributes)
+            label(text, at: bounds.midX + 10, font: Self.messageFont, color: .white)
         case .recording:
             let wave = NSBezierPath()
             for (index, sample) in bars.enumerated() {
-                let half = 1.25 + 12 * sqrt(sample)
-                let rect = NSRect(x: 41 + CGFloat(index) * 3.5, y: 24 - half, width: 2.5, height: half * 2)
+                let half = 1 + 9 * sqrt(sample)
+                let rect = NSRect(x: 34 + CGFloat(index) * 3, y: bounds.midY - half, width: 2, height: half * 2)
                 wave.appendRoundedRect(rect, xRadius: 1.25, yRadius: 1.25)
             }
             NSGradient(starting: mint, ending: blue)?.draw(in: wave, angle: 0)
             timer(now)
-            let badge = NSRect(x: 190, y: 14, width: 48, height: 20)
+            let badge = NSRect(x: 148, y: 9, width: 46, height: 18)
             accent.withAlphaComponent(0.13).setFill()
-            NSBezierPath(roundedRect: badge, xRadius: 10, yRadius: 10).fill()
+            NSBezierPath(roundedRect: badge, xRadius: 9, yRadius: 9).fill()
             label(polish ? "POLISH" : "RAW", at: badge.midX, font: .systemFont(ofSize: 10, weight: .bold),
                   color: accent)
         case let .writing(end):
-            let phase = ((now - end) / 1.35).truncatingRemainder(dividingBy: 1)
-            for (index, letter) in "WRITING".enumerated() {
-                let distance = CGFloat(index) - (phase * 12 - 3)
-                let glow = exp(-distance * distance / 3)
-                label(String(letter), at: 64 + CGFloat(index) * 13, font: .systemFont(ofSize: 12, weight: .bold),
-                      color: accent.blended(withFraction: glow, of: .white) ?? accent)
+            let phase = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : (now - end) * 6
+            for index in -2...2 {
+                let pulse = 0.5 + 0.5 * cos(phase - Double(index) * 1.1)
+                let height = 4 + pulse * 10
+                let rect = NSRect(x: bounds.midX + CGFloat(index) * 6 - 1.5,
+                                  y: bounds.midY - height / 2, width: 3, height: height)
+                accent.withAlphaComponent(0.42 + pulse * 0.58).setFill()
+                NSBezierPath(roundedRect: rect, xRadius: 1.5, yRadius: 1.5).fill()
             }
-            timer(end, x: 207)
         }
     }
 
-    func symbol(_ name: String, color: NSColor) {
-        glyph.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)
+    func symbol(_ name: String?, color: NSColor) {
+        glyph.image = name.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
         glyph.contentTintColor = color
     }
 
-    private func timer(_ end: CFTimeInterval, x: CGFloat = 164) {
+    private func timer(_ end: CFTimeInterval) {
         let seconds = Int(end - started)
         let text = String(format: "%02d:%02d", seconds / 60, seconds % 60)
-        label(text, at: x, font: .monospacedDigitSystemFont(ofSize: seconds < 6000 ? 12 : 10, weight: .medium),
+        label(text, at: 123, font: .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
               color: .white)
     }
 
     private func label(_ text: String, at x: CGFloat, font: NSFont, color: NSColor) {
         let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
         let size = text.size(withAttributes: attributes)
-        text.draw(at: NSPoint(x: x - size.width / 2, y: 24 - size.height / 2), withAttributes: attributes)
+        text.draw(at: NSPoint(x: x - size.width / 2, y: bounds.midY - size.height / 2), withAttributes: attributes)
     }
 }

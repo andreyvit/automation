@@ -98,9 +98,9 @@ final class Dictation {
         }
     }
 
-    func release() {
+    func release(tap: Bool) {
         guard let current, !current.locked, current.finished == nil else { return }
-        if ProcessInfo.processInfo.systemUptime - current.start < 0.30 {
+        if tap {
             current.locked = true
             hud.lock()
         } else { stop() }
