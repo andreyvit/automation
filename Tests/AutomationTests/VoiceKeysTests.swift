@@ -22,6 +22,7 @@ final class VoiceKeysTests: XCTestCase {
         let cards = ShortcutCatalog.sections.filter { $0.topic == .controls && $0.title == "Voice" }
         XCTAssertEqual(cards.map(\.title), ["Voice"])
         XCTAssertEqual(cards.first?.rows.count, 8)
+        XCTAssertEqual(cards.first?.rows.first { $0.name == "Hands-free" }?.keys, "Mouse 5")
     }
 
     func testBoardToggle() {

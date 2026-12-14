@@ -33,7 +33,6 @@ final class VoiceKeys {
     static func isTap(down: CGEventTimestamp, up: CGEventTimestamp) -> Bool {
         up >= down && up - down < 300_000_000
     }
-    private var chord = false
     private(set) var available = false
     private(set) var aqua = false
 
@@ -45,7 +44,6 @@ final class VoiceKeys {
 
     func reset() {
         held.removeAll()
-        chord = false
         if voice.active { voice.perform(.cancel) }
     }
 
@@ -59,13 +57,6 @@ final class VoiceKeys {
             return true
         }
         guard available || voice.active else { return false }
-        if type == .flagsChanged {
-            // NX_DEVICERCMDKEYMASK + NX_DEVICERALTKEYMASK
-            let both = event.flags.rawValue & 0x50 == 0x50
-            if both && !chord { voice.perform(.lock) }
-            chord = both
-            return false
-        }
         guard type == .keyDown || type == .otherMouseDown else { return false }
         if held[id] != nil { return true }
         guard let action = mouse ? VoiceKey.mouse(number) : VoiceKey.match(number, event.flags),
