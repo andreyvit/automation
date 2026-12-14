@@ -183,21 +183,22 @@ final class Dictation {
                 s.streams.append(ZoomStream(terms: terms, timing: s.timing, onCaption: preview) { result($0) })
                 continue
             }
-            if plan.polishProviders.contains(.aqua) {
-                let file = VoiceProvider.secrets.appending(path: "Aqua.key")
-                if let key = try? String(contentsOf: file, encoding: .utf8)
-                    .trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
+            if provider == .function, plan.polishProviders.contains(.aqua) {
+                if let key = VoiceProvider.aqua.readKey() {
                     s.streams.append(AquaDictation(key: key, autoLanguage: plan.russianMessenger,
                                                    timing: s.timing) { result($0, polished: .aqua) })
                 } else { s.results.clean[.aqua] = "" }
             }
             guard let key = provider.readKey() else {
                 s.results.raw[provider] = ""
-                if plan.polishProviders.contains(.function) { s.results.clean[.function] = "" }
+                if provider == .function, plan.polishProviders.contains(.function) { s.results.clean[.function] = "" }
                 s.results.failed.insert(provider)
                 continue
             }
-            if provider == .elevenLabs {
+            if provider == .aqua {
+                s.streams.append(AquaDictation(key: key, autoLanguage: plan.russianMessenger,
+                                               timing: s.timing, mode: .raw(terms)) { result($0) })
+            } else if provider == .elevenLabs {
                 s.streams.append(ElevenStream(apiKey: key, terms: terms, timing: s.timing) { result($0) })
             } else {
                 s.streams.append(FunctionStream(apiKey: key, model: "function/transcribe-1.2",

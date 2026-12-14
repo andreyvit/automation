@@ -22,6 +22,18 @@ final class AquaDictationTests: XCTestCase {
         }
     }
 
+    func testAvalonTranscriptionUsesLocalHintsAndFileField() throws {
+        let request = AquaDictation.request(key: "fixture", pcm: Data([1, 2]), autoLanguage: true,
+                                             mode: .raw(["Пример", "Automation"]))
+        XCTAssertEqual(request.url?.path, "/v1/audio/transcriptions")
+        let body = String(decoding: try XCTUnwrap(request.httpBody), as: UTF8.self)
+        XCTAssertTrue(body.contains("name=\"language\"\r\n\r\nauto\r\n"))
+        XCTAssertTrue(body.contains("name=\"model\"\r\n\r\navalon-2\r\n"))
+        XCTAssertTrue(body.contains("name=\"prompt\"\r\n\r\nПример, Automation\r\n"))
+        XCTAssertTrue(body.contains("name=\"file\"; filename=\"voice.wav\""))
+        XCTAssertFalse(body.contains("name=\"audio\""))
+    }
+
     func testOnlyCleanTextIsReturned() throws {
         XCTAssertEqual(try AquaDictation.decode(Data(#"{"text":" В среду. ","raw_text":null}"#.utf8)), "В среду.")
         XCTAssertThrowsError(try AquaDictation.decode(Data(#"{"error":{}}"#.utf8)))

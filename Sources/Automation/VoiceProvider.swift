@@ -15,10 +15,12 @@ enum VoiceProvider: String, CaseIterable, Sendable {
     case elevenLabs = "ElevenLabs"
     case function = "Function"
 
+    case aqua = "Aqua Voice"
+
     static let secrets = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".secrets")
 
     func keyURL(in directory: URL = VoiceProvider.secrets) -> URL {
-        directory.appending(path: rawValue + ".key")
+        directory.appending(path: self == .aqua ? "Aqua.key" : rawValue + ".key")
     }
 
     func readKey(in directory: URL = VoiceProvider.secrets) -> String? {
@@ -29,6 +31,7 @@ enum VoiceProvider: String, CaseIterable, Sendable {
 
     var modelName: String {
         switch self {
+        case .aqua: "Aqua Avalon 2"
         case .zoom: "Zoom Scribe Pro"
         case .elevenLabs: "ElevenLabs Scribe v3 Live"
         case .function: "Function Transcribe 1.2"
@@ -67,7 +70,12 @@ struct VoicePlan {
         let raw = defaults.string(forKey: "RawProvider")
         let selected = VoiceProvider(rawValue: raw ?? "") ?? (raw == "Both" ? .elevenLabs : .function)
         primary = polish ? .function : selected
-        rawProviders = !polish && defaults.bool(forKey: "CompareRaw") ? VoiceProvider.allCases : [primary]
+        if polish {
+            rawProviders = russianMessenger && defaults.bool(forKey: "CompareMessengerRaw")
+                ? [.function, .aqua] : [.function]
+        } else {
+            rawProviders = defaults.bool(forKey: "CompareRaw") ? VoiceProvider.allCases : [primary]
+        }
     }
 }
 

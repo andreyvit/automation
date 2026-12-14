@@ -2,6 +2,19 @@ import Foundation
 
 /// Aqua accepts a completed audio file. Keep PCM in memory until the mic drains.
 final class AquaDictation: VoiceStream, @unchecked Sendable {
+    enum Mode: Sendable {
+        case polished
+        case raw([String])
+
+        var label: String {
+            switch self {
+            case .polished: "aqua"
+            case .raw: "avalon"
+            }
+        }
+    }
+
+    private let mode: Mode
     private let queue = DispatchQueue(label: "Automation.AquaDictation", qos: .userInitiated)
     private let key: String
     private let autoLanguage: Bool
@@ -12,8 +25,9 @@ final class AquaDictation: VoiceStream, @unchecked Sendable {
     private var task: URLSessionDataTask?
     private var completion: ((Result<String, Error>) -> Void)?
 
-    init(key: String, autoLanguage: Bool, timing: VoiceTiming, session: URLSession = shared,
+    init(key: String, autoLanguage: Bool, timing: VoiceTiming, mode: Mode = .polished, session: URLSession = shared,
          completion: @escaping (Result<String, Error>) -> Void) {
+        self.mode = mode
         self.key = key
         self.autoLanguage = autoLanguage
         self.timing = timing
@@ -34,14 +48,14 @@ final class AquaDictation: VoiceStream, @unchecked Sendable {
         queue.async {
             guard self.completion != nil, self.task == nil else { return }
             guard !self.pcm.isEmpty else { return self.complete(.success("")) }
-            self.timing.mark("aqua upload")
-            let request = Self.request(key: self.key, pcm: self.pcm, autoLanguage: self.autoLanguage)
+            self.timing.mark(self.mode.label + " upload")
+            let request = Self.request(key: self.key, pcm: self.pcm, autoLanguage: self.autoLanguage, mode: self.mode)
             self.pcm = Data()
             let task = self.session.dataTask(with: request) { data, response, error in
                 self.queue.async {
                     guard self.completion != nil else { return }
                     let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                    self.timing.mark("aqua response HTTP " + String(status))
+                    self.timing.mark(self.mode.label + " response HTTP " + String(status))
                     self.complete(Result {
                         if let error { throw error }
                         guard (200..<300).contains(status), let data else { throw URLError(.badServerResponse) }
@@ -75,9 +89,15 @@ final class AquaDictation: VoiceStream, @unchecked Sendable {
         return try JSONDecoder().decode(Reply.self, from: data).text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    static func request(key: String, pcm: Data, autoLanguage: Bool) -> URLRequest {
+    static func request(key: String, pcm: Data, autoLanguage: Bool, mode: Mode = .polished) -> URLRequest {
         let boundary = UUID().uuidString
-        var request = URLRequest(url: URL(string: "https://api.aquavoice.com/v1/dictations")!, timeoutInterval: 30)
+        let path: String
+        let field: String
+        switch mode {
+        case .polished: (path, field) = ("dictations", "audio")
+        case .raw: (path, field) = ("audio/transcriptions", "file")
+        }
+        var request = URLRequest(url: URL(string: "https://api.aquavoice.com/v1/" + path)!, timeoutInterval: 30)
         request.httpMethod = "POST"
         request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
         request.setValue("multipart/form-data; boundary=" + boundary, forHTTPHeaderField: "Content-Type")
@@ -88,7 +108,14 @@ final class AquaDictation: VoiceStream, @unchecked Sendable {
         }
         write("--\(boundary)\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n")
         write(autoLanguage ? "auto" : "en")
-        write("\r\n--\(boundary)\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"voice.wav\"\r\n")
+        if case .raw(let terms) = mode {
+            write("\r\n--\(boundary)\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\navalon-2")
+            if !terms.isEmpty {
+                write("\r\n--\(boundary)\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n")
+                write(terms.joined(separator: ", "))
+            }
+        }
+        write("\r\n--\(boundary)\r\nContent-Disposition: form-data; name=\"\(field)\"; filename=\"voice.wav\"\r\n")
         write("Content-Type: audio/wav\r\n\r\n")
         // VoiceCapture delivers little-endian signed 16-bit mono at 16 kHz.
         write("RIFF")

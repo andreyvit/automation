@@ -93,6 +93,7 @@ private struct SetupView: View {
     @AppStorage("TranscriptMode") private var transcriptMode = TranscriptMode.selected()
     @AppStorage("PolishProvider") private var polishProvider = PolishProvider.function
     @AppStorage("ComparePolish") private var comparePolish = false
+    @AppStorage("CompareMessengerRaw") private var compareMessengerRaw = false
     @AppStorage("CompareRaw") private var compareRaw = false
 
     var body: some View {
@@ -139,6 +140,8 @@ private struct SetupView: View {
                 }.pickerStyle(.inline)
                 Divider()
                 Toggle("Run all for comparison", isOn: $compareRaw)
+                Divider()
+                Toggle("Compare Function and Aqua in Russian-enabled chats", isOn: $compareMessengerRaw)
             } label: {
                 Label("Raw · " + selectedModel + (compareRaw ? " + all" : ""), systemImage: "waveform")
             }

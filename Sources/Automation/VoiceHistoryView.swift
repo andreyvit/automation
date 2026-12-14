@@ -164,6 +164,10 @@ private struct HistoryEntryRow: View {
         if polished, item.text.isEmpty {
             return entry.transcripts.first(where: { $0.primary })?.text
         }
+        if !polished, item.polished != nil,
+           let peer = entry.transcripts.first(where: { $0.label != item.label && !$0.text.isEmpty }) {
+            return peer.text
+        }
         if item.polished != nil {
             guard let clean = item.polished, !clean.isEmpty, !item.text.isEmpty else { return nil }
             return polished ? item.text : clean
@@ -171,7 +175,7 @@ private struct HistoryEntryRow: View {
         let candidates = entry.transcripts.filter { cell in
             cell.label != item.label && (polished ? cell.polished?.isEmpty == false : !cell.text.isEmpty)
         }
-        // A two-way diff is symmetric. With three providers the selected
+        // A two-way diff is symmetric. With more providers the selected
         // transcript is the reference, so don't compare it to an arbitrary peer.
         if candidates.count > 1 && (polished ? item.polishPrimary : item.primary) { return nil }
         let other = candidates.first { polished ? $0.polishPrimary : $0.primary } ?? candidates.first

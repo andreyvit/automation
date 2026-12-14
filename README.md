@@ -74,17 +74,24 @@ Automation chooses a Studio Display first, then the built-in Mac microphone.
 It never selects a Bluetooth headset or changes the system input. The silent
 waveform shows the mode. Each recording stops automatically at 9 min 55 s.
 
-Raw dictation streams English audio to the selected provider. Browsers, mail
+Raw dictation sends English audio to the selected provider. Browsers, mail
 and chat apps use the **Polished** menu. Pick Function or Aqua Voice for insertion.
 Function Transcribe still runs for the raw archive and Undo Cleanup. Each service
 bills its own audio. Enable **Run all for comparison** in the Polished menu to
 run both polishers. The selected result can paste immediately. The other goes
 to Voice history and can serve as a fallback if the first fails.
 
-For Aqua Voice, put a dictation key in `~/.secrets/Aqua.key` (mode 0600).
+For Aqua Voice, put a key with Dictation and/or Transcription access in `~/.secrets/Aqua.key` (mode 0600).
 Automation uploads a WAV after recording stops. Aqua applies the account’s
 dictionary, instructions and retention settings. Local dictionary hints go
-to Function. The Aqua request contains only the audio and language setting.
+to Function. The Aqua polishing request contains only audio and language.
+Avalon 2 uses the Transcription permission and gets local dictionary hints.
+It uploads after release, has no live captions and can remove spoken corrections.
+
+In **Raw**, enable **Compare Function and Aqua in Russian-enabled chats** to
+save both raw transcripts in Voice history, even with raw comparison off elsewhere.
+This sends an extra billable request to Aqua in those apps. Function remains the
+first choice for Undo Cleanup. Pasting polished text never waits for Avalon.
 
 Change the app lists and default in `VoiceRules`. The app sends no screen
 contents. It keeps audio in memory only.
@@ -115,7 +122,7 @@ cannot verify the text, use Paste Last Raw instead.
 
 ### Raw dictation
 
-Choose **Zoom**, **ElevenLabs** or **Function** in the Raw menu. Changes
+Choose **Zoom**, **ElevenLabs**, **Function** or **Aqua Avalon 2** in the Raw menu. Changes
 apply to the next recording. Keep the Function key installed for polished
 apps. ElevenLabs Scribe v3 Live uses `no_verbatim=true` and reads
 `~/.secrets/ElevenLabs.key`. Zoom Scribe English Pro reads `~/.secrets/Zoom.key`
@@ -130,7 +137,7 @@ to follow new words again. Clicks pass through. Only final text reaches the
 clipboard and archive.
 
 **Run all for comparison** is off by default. Enabling it sends raw audio
-and dictionary hints to all three services, which can each bill for usage.
+and dictionary hints to all four services, which can each bill for usage.
 Automation pastes the selected result as soon as it arrives. If it returns
 no text, another successful result can be used. The archive groups results
 under one timestamp. Raw and polished comparison settings are independent.
