@@ -39,6 +39,7 @@ final class ElevenStream: @unchecked Sendable {
         url.queryItems = [URLQueryItem(name: "model_id", value: "scribe_v3_live"),
                           URLQueryItem(name: "audio_format", value: "pcm_16000"),
                           URLQueryItem(name: "language_code", value: "en"),
+                          URLQueryItem(name: "no_verbatim", value: "true"),
                           URLQueryItem(name: "commit_strategy", value: "manual")]
         var request = URLRequest(url: url.url!)
         request.setValue(apiKey, forHTTPHeaderField: "xi-api-key")

@@ -79,7 +79,7 @@ struct VoiceArchive: Sendable {
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         // Existing files may have been created with a more permissive umask.
         guard fchmod(fd, 0o600) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        formatter.dateFormat = "yyyy-MM-dd HH:mm EEE"
+        formatter.dateFormat = "HH:mm"
         let entry = "---\n[\(formatter.string(from: date))]\n\(raw)\n\n"
         try handle.write(contentsOf: Data(entry.utf8))
         try handle.close()
@@ -105,7 +105,7 @@ struct VoiceArchive: Sendable {
                 let day = file.dropFirst(prefix.count).dropLast(4)
                 guard day.count == 4, day.allSatisfy(\.isNumber),
                       let log = try? String(contentsOf: directory.appending(path: file), encoding: .utf8) else { continue }
-                let headers = log.matches(of: #/(?:^|\n\n)---\n\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2} [A-Za-z]{3})\]\n/#)
+                let headers = log.matches(of: #/(?:^|\n\n)---\n\[(\d{2}:\d{2})\]\n/#)
                 var end = log.endIndex
                 for (index, header) in headers.enumerated().reversed() {
                     let body = log[header.range.upperBound..<end]
@@ -113,7 +113,7 @@ struct VoiceArchive: Sendable {
                     let final = index == headers.count - 1
                     if final && !body.hasSuffix("\n\n") { continue }
                     let text = String(body.dropLast(final ? 2 : 0))
-                    entries.append(.init(id: "\(file):\(index)", timestamp: String(header.output.1),
+                    entries.append(.init(id: "\(file):\(index)", timestamp: "\(year)-\(day.prefix(2))-\(day.suffix(2)) \(header.output.1)",
                                          transcripts: VoicePair.transcripts(text)))
                     if entries.count == limit { return entries }
                 }

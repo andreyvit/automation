@@ -25,7 +25,7 @@ final class VoiceArchiveTests: XCTestCase {
         try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
         let raw = "  Привет!\n---\n[aside]\n🙂\n"
         try archive.append(raw, at: date(2026))
-        let header = "---\n[2026-12-14 11:28 Mon]\n"
+        let header = "---\n[11:28]\n"
         XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "\(header)first\n\n\(header)\(raw)\n\n")
         XCTAssertEqual(try fm.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int, 0o600)
         XCTAssertEqual(archive.last(), raw)
@@ -79,7 +79,7 @@ final class VoiceArchiveTests: XCTestCase {
         let entries = archive.recent(limit: 100)
         XCTAssertEqual(entries.map { $0.transcripts.map(\.text) }, [["last"], ["Speech", "Speech."], ["Multiline\n\n---\nnotes"], ["old"]])
         XCTAssertEqual(entries[1].transcripts.map(\.label), ["ElevenLabs", "Function"])
-        XCTAssertEqual(entries.first?.timestamp, "2026-12-14 11:28 Mon")
+        XCTAssertEqual(entries.first?.timestamp, "2026-12-14 11:28")
         XCTAssertEqual(Set(entries.map(\.id)).count, 4)
         XCTAssertEqual(archive.recent(limit: 2).map(\.id), entries.prefix(2).map(\.id))
         XCTAssertTrue(archive.recent(limit: 0).isEmpty)

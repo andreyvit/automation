@@ -115,7 +115,7 @@ final class ElevenStreamTests: XCTestCase {
             let request = try XCTUnwrap(requests.first)
             XCTAssertTrue(socket.resumed)
             XCTAssertEqual(request.url?.absoluteString,
-                           "wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id=scribe_v3_live&audio_format=pcm_16000&language_code=en&commit_strategy=manual")
+                           "wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id=scribe_v3_live&audio_format=pcm_16000&language_code=en&no_verbatim=true&commit_strategy=manual")
             XCTAssertEqual(request.value(forHTTPHeaderField: "xi-api-key"), "test-token")
             XCTAssertTrue(socket.messages.isEmpty)
             socket.started()

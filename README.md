@@ -92,7 +92,7 @@ changed words. All shows the voice shortcuts without private history.
 
 Escape immediately hides the panel. The providers finish and Automation appends
 the raw text to `~/Personal/Dictation/YYYY/<hostname>-YYYYMMDD.txt`.
-These are private plain text files with no automatic deletion. After a
+Entries use `[HH:mm]` in local time. These are private plain text files with no automatic deletion. After a
 restart, Paste Last recovers raw text from the log. If the app loses focus
 or cannot verify the field, paste manually. Undo cleanup requires the
 original text and a field that supports Accessibility selection. If it
@@ -113,7 +113,7 @@ daily log entry contains the two transcripts under [ElevenLabs] and [Function].
 An empty section means no text was available from that service. Paste Last
 returns only the selected text. Cleanup apps still use Function alone.
 
-Scribe receives raw-mode audio and dictionary hints when enabled. It uses
+Scribe always uses `no_verbatim=true` to reduce fillers and false starts. It receives raw-mode audio and dictionary hints when enabled. It uses
 manual commits and returns the final text on release. Polished apps keep
 both streams on Function. Single-provider modes never switch providers on failure. As with Function, audio starts streaming 300 ms into a right
 Command hold. The panel shows a sparkle only when cleanup is enabled.
