@@ -1,6 +1,6 @@
 # Automation
 
-A small background Mac app for T3 Code and the AJAZZ AKP03E revision 2.
+A background Mac app for switching apps, controlling T3 Code and driving the AJAZZ AKP03E revision 2.
 Keyboard and deck events share one command queue. Shortcuts live in Swift.
 
 ## Install
@@ -21,13 +21,25 @@ For a disposable build use `SIGN_IDENTITY=- ./build.sh`.
 
 Allow Automation in System Settings → Privacy & Security → Accessibility.
 Choose Open at Login if desired. Reopen Automation from Applications to see
-status, change the login setting, or quit. There is no Dock or menu bar icon.
+all shortcuts by topic, search by action, check permissions, change the login setting, or quit. There is no Dock or menu bar icon.
 
 Stop any other dock driver and disable overlapping keyboard macros first.
 The app opens the vendor HID interface (0300:3002, usage page FFA0). It
 leaves the keyboard interface alone.
 
-## Controls
+## App switching
+
+Global shortcuts use Option, sometimes with Shift or Control. Reopen
+Automation and select App switching to see the list. Search for “Switch back”
+to see which apps return to the previous visible app on a second press.
+Other bindings hide the active app. The app uses macOS activation history,
+including switches made with the mouse and Cmd-Tab.
+
+Edit the bindings in `AppSwitcher.swift`. The reference window reads the same
+table. A missing app appears as “Not installed”. The X shortcut looks for
+the Safari web app at `~/Applications/X.app`.
+
+## T3 Code and AJAZZ
 
 Focus the T3 message box. Keep the target models in Favorites and leave
 the default Cmd-Shift-M picker shortcut and Cmd-1 through Cmd-9 jumps enabled.

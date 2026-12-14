@@ -8,12 +8,17 @@ final class Keyboard {
         45: "standard", 38: "fast", 32: "ultrafast", 3: "toggle",
     ]
 
+    static func modifiers(_ flags: CGEventFlags) -> CGEventFlags {
+        flags.intersection([.maskControl, .maskAlternate, .maskCommand, .maskShift, .maskSecondaryFn])
+    }
+
     static func command(_ key: Int, _ flags: CGEventFlags) -> String? {
-        let mods = flags.intersection([.maskControl, .maskAlternate, .maskCommand, .maskShift, .maskSecondaryFn])
+        let mods = modifiers(flags)
         if mods == [.maskControl, .maskShift] && key == 5 { return "grok-alt" }
         return mods == .maskControl ? commands[key] : nil
     }
 
+    private let switcher = AppSwitcher()
     private var tap: CFMachPort?
     private var held = Set<Int>()
     var pending = 0
@@ -43,6 +48,13 @@ final class Keyboard {
         }
         let key = Int(event.getIntegerValueField(.keyboardEventKeycode))
         if type == .keyUp { return held.remove(key) != nil }
+        if let shortcut = AppShortcut.match(key, event.flags) {
+            held.insert(key)
+            if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+                DispatchQueue.main.async { [switcher] in switcher.perform(shortcut) }
+            }
+            return true
+        }
         guard let command = Self.command(key, event.flags),
               let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier == Self.bundle,
               pending > 0 || T3Controller.composerFocused(app.processIdentifier) else { return false }
