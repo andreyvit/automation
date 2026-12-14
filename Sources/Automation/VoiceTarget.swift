@@ -5,6 +5,7 @@ import Carbon.HIToolbox
 struct VoiceTarget {
     let bundleID: String
     let name: String
+    private let terminal: Bool
     private let app: NSRunningApplication
     private let window: AXUIElement
     private let focus: AXUIElement?
@@ -13,6 +14,8 @@ struct VoiceTarget {
     // Copies kept by the dictation session and the paste callback share one record.
     private final class History {
         var last: VoiceInsertion?
+        var join = VoiceJoin()
+        var protected = Set<String>()
     }
     private let history = History()
 
@@ -43,6 +46,7 @@ struct VoiceTarget {
             } else if !terminal { return nil }
             guard !app.isTerminated, app == NSWorkspace.shared.frontmostApplication,
                   !IsSecureEventInputEnabled() else { return nil }
+            self.terminal = terminal
             self.app = app
             bundleID = id
             name = app.localizedName ?? id
@@ -151,21 +155,22 @@ struct VoiceTarget {
     }
 
     /// Success means the requested events were posted. macOS provides no insertion receipt.
-    func paste(_ text: String, send: Bool, timing: VoiceTiming? = nil, completion: @escaping (Bool) -> Void) {
-        paste(text, send: send, replacing: nil, timing: timing, completion: completion)
+    func paste(_ text: String, send: Bool, timing: VoiceTiming? = nil, protected: Set<String> = [], completion: @escaping (Bool) -> Void) {
+        paste(text, send: send, replacing: nil, timing: timing, protected: protected, completion: completion)
     }
 
     func replacePrevious(_ polished: String, with raw: String, completion: @escaping (Bool) -> Void) {
         precondition(Thread.isMainThread)
-        guard let last = history.last, last.matches(polished) else { return completion(false) }
+        guard let last = history.last, last.matches(history.join.apply(polished, protected: history.protected)) else { return completion(false) }
         paste(raw, send: false, replacing: last, completion: completion)
     }
 
-    private func paste(_ text: String, send: Bool, replacing previous: VoiceInsertion?, timing: VoiceTiming? = nil,
+    private func paste(_ originalText: String, send: Bool, replacing previous: VoiceInsertion?, timing: VoiceTiming? = nil,
+                       protected: Set<String> = [],
                        completion: @escaping (Bool) -> Void) {
         precondition(Thread.isMainThread)
         timing?.mark("checking focus")
-        guard !Self.pasting, !text.isEmpty, current() else { return completion(false) }
+        guard !Self.pasting, !originalText.isEmpty, current() else { return completion(false) }
         Self.pasting = true
         func finish(_ success: Bool) {
             Self.pasting = false
@@ -177,7 +182,18 @@ struct VoiceTarget {
         let original = board.changeCount
         guard let saved = Self.snapshot(board) else { return finish(false) }
         timing?.mark("clipboard saved")
-        let start = previous == nil && !send ? selection()?.location : nil
+        let cursor = previous == nil ? selection() : nil
+        let start = send ? nil : cursor?.location
+        var join = previous == nil ? VoiceJoin() : history.join
+        if !terminal, let cursor, cursor.length == 0, cursor.location > 0 {
+            let count = min(cursor.location, 32)
+            let range = NSRange(location: cursor.location - count, length: count)
+            if let before = text(in: range, selected: false), before.utf16.count == count {
+                join = VoiceJoin(before: before)
+            }
+        }
+        let text = join.apply(originalText, protected: previous == nil ? protected : history.protected)
+        timing?.mark(text == originalText ? "join unchanged" : "join adjusted")
         guard current(), board.changeCount == original else { return finish(false) }
         let transient = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
         let owned = board.declareTypes([.string, transient], owner: nil)
@@ -217,6 +233,8 @@ struct VoiceTarget {
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(20)) { checkCaret(0) }
         }
+        history.join = join
+        history.protected = protected
         history.last = start.flatMap { VoiceInsertion(text, at: $0) }
         // Give Electron and terminal event loops time to read the pasteboard.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {

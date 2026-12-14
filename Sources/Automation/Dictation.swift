@@ -21,6 +21,7 @@ final class Dictation {
         let start = ProcessInfo.processInfo.systemUptime
         var target: VoiceTarget?
         var inserted: VoiceTarget?
+        var protected = Set<String>()
         var text = ""
         var undoRequested = false
         var commandHeld = false
@@ -152,6 +153,7 @@ final class Dictation {
         let app = NSWorkspace.shared.frontmostApplication
         let polish = VoiceRules.polish(bundleID: app?.bundleIdentifier ?? "", name: app?.localizedName ?? "")
         let s = Session()
+        s.protected = Set(terms.compactMap { $0.split(separator: " ").first?.lowercased() })
         s.commandHeld = commandHeld
         current = s
         s.locked = locked
@@ -297,7 +299,7 @@ final class Dictation {
     }
 
     private func paste(_ text: String, into target: VoiceTarget, send: Bool, session: Session? = nil) {
-        target.paste(text, send: send, timing: session?.timing) { ok in
+        target.paste(text, send: send, timing: session?.timing, protected: session?.protected ?? []) { ok in
             if ok && !send { session?.inserted = target }
             if !ok && !self.active { self.hud.message("Kept · ⌃⌘V to paste", error: false) }
         }
