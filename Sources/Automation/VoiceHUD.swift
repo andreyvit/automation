@@ -22,14 +22,15 @@ final class VoiceHUD {
     }
 
     func begin(polish: Bool, locked: Bool) {
-        hide()
+        animation?.cancel()
+        dismissal?.cancel()
         view.polish = polish
         view.state = .recording
         view.symbol(locked ? "lock.fill" : "mic.fill", color: view.accent)
         view.started = CACurrentMediaTime()
         view.peak = 0
         view.bars = Array(repeating: 0, count: 22)
-        show(width: 202, height: 36)
+        show()
         animation = Task { [weak view] in
             while !Task.isCancelled, view != nil {
                 view?.tick()
@@ -51,21 +52,31 @@ final class VoiceHUD {
 
     func finishing() {
         guard case .recording = view.state else { return }
-        view.state = .writing(CACurrentMediaTime())
-        view.symbol(nil, color: view.accent)
-        show(width: 58, height: 28)
+        view.state = .processing(CACurrentMediaTime())
+        view.symbol("waveform", color: view.accent)
+        view.needsDisplay = true
     }
 
     func message(_ text: String, error: Bool) {
-        hide()
+        animation?.cancel()
+        dismissal?.cancel()
         view.state = .message(text)
         let quiet = text == "No speech detected"
         let icon = quiet ? "mic.slash.fill" : error ? "exclamationmark.circle.fill" :
             text.contains("⌘V") ? "doc.on.clipboard" : "checkmark.circle.fill"
-        view.symbol(icon, color: quiet ? .lightGray : error ? .systemOrange : view.mint)
-        let width = text.size(withAttributes: [.font: VoiceMeter.messageFont]).width
-        show(width: ceil(width) + 45, height: 30)
+        view.symbol(icon, color: error && !quiet ? view.amber : view.silver)
+        show()
         let duration = quiet ? 850 : text.contains("⌘V") ? 1600 : error ? 1350 : 1000
+        fade(after: duration)
+    }
+
+    func completed() {
+        guard case .processing = view.state else { return }
+        fade(after: 0)
+    }
+
+    private func fade(after duration: Int) {
+        dismissal?.cancel()
         dismissal = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(duration))
             guard !Task.isCancelled else { return }
@@ -81,42 +92,38 @@ final class VoiceHUD {
     func hide() {
         animation?.cancel()
         dismissal?.cancel()
-        view.state = .hidden
         panel.orderOut(nil)
+        view.state = .hidden
     }
 
-    private func show(width: CGFloat, height: CGFloat) {
-        guard let frame = NSScreen.main?.visibleFrame else { return }
+    private func show() {
         panel.alphaValue = 1
-        panel.setFrame(NSRect(x: (frame.midX - width / 2).rounded(), y: frame.minY + 8,
-                              width: width, height: height), display: false)
-        view.positionSymbol()
         view.needsDisplay = true
+        guard !panel.isVisible, let frame = NSScreen.main?.visibleFrame else { return }
+        panel.setFrameOrigin(NSPoint(x: (frame.midX - view.bounds.midX).rounded(), y: frame.minY + 8))
         panel.orderFrontRegardless()
     }
 }
 
 private final class VoiceMeter: NSView {
     enum State {
-        case hidden, recording, writing(CFTimeInterval), message(String)
+        case hidden, recording, processing(CFTimeInterval), message(String)
     }
 
     var state = State.hidden
     var polish = false
-    var accent: NSColor { polish ? lavender : mint }
+    var accent: NSColor { polish ? lavender : silver }
     var started: CFTimeInterval = 0
     var peak: CGFloat = 0
     var bars: [CGFloat] = []
 
-    let mint = NSColor(srgbRed: 0.42, green: 1, blue: 0.79, alpha: 1)
-    private let lavender = NSColor(srgbRed: 0.81, green: 0.72, blue: 1, alpha: 1)
+    let silver = NSColor(srgbRed: 0.76, green: 0.83, blue: 0.94, alpha: 1)
+    let amber = NSColor(srgbRed: 0.96, green: 0.77, blue: 0.60, alpha: 1)
+    private let mint = NSColor(srgbRed: 0.42, green: 1, blue: 0.79, alpha: 1)
+    private let lavender = NSColor(srgbRed: 0.83, green: 0.79, blue: 0.94, alpha: 1)
     private let blue = NSColor(srgbRed: 0.35, green: 0.67, blue: 1, alpha: 1)
     static let messageFont = NSFont.systemFont(ofSize: 12, weight: .medium)
     private let glyph = NSImageView(frame: NSRect(x: 10, y: 9, width: 18, height: 18))
-
-    func positionSymbol() {
-        glyph.setFrameOrigin(NSPoint(x: 10, y: bounds.midY - 9))
-    }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -141,9 +148,9 @@ private final class VoiceMeter: NSView {
         let line = 1 / (window?.backingScaleFactor ?? 2)
         let capsule = NSBezierPath(roundedRect: bounds.insetBy(dx: line / 2, dy: line / 2),
                                    xRadius: bounds.midY, yRadius: bounds.midY)
-        NSGradient(starting: NSColor(white: 0.21, alpha: 0.98),
-                   ending: NSColor(white: 0.095, alpha: 0.98))?.draw(in: capsule, angle: -90)
-        NSColor.white.withAlphaComponent(0.24).setStroke()
+        NSGradient(starting: NSColor(srgbRed: 0.19, green: 0.20, blue: 0.23, alpha: 0.99),
+                   ending: NSColor(srgbRed: 0.10, green: 0.105, blue: 0.13, alpha: 0.99))?.draw(in: capsule, angle: -90)
+        NSColor.white.withAlphaComponent(0.16).setStroke()
         capsule.lineWidth = line
         capsule.stroke()
 
@@ -152,7 +159,9 @@ private final class VoiceMeter: NSView {
         case .hidden:
             return
         case let .message(text):
-            label(text, at: bounds.midX + 10, font: Self.messageFont, color: .white)
+            let width = text.size(withAttributes: [.font: Self.messageFont]).width
+            label(text, at: 34 + width / 2, font: Self.messageFont, color: .white)
+            return
         case .recording:
             let wave = NSBezierPath()
             for (index, sample) in bars.enumerated() {
@@ -162,22 +171,28 @@ private final class VoiceMeter: NSView {
             }
             NSGradient(starting: mint, ending: blue)?.draw(in: wave, angle: 0)
             timer(now)
-            let badge = NSRect(x: 148, y: 9, width: 46, height: 18)
-            accent.withAlphaComponent(0.13).setFill()
-            NSBezierPath(roundedRect: badge, xRadius: 9, yRadius: 9).fill()
-            label(polish ? "POLISH" : "RAW", at: badge.midX, font: .systemFont(ofSize: 10, weight: .bold),
-                  color: accent)
-        case let .writing(end):
-            let phase = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : (now - end) * 6
-            for index in -2...2 {
-                let pulse = 0.5 + 0.5 * cos(phase - Double(index) * 1.1)
-                let height = 4 + pulse * 10
-                let rect = NSRect(x: bounds.midX + CGFloat(index) * 6 - 1.5,
-                                  y: bounds.midY - height / 2, width: 3, height: height)
-                accent.withAlphaComponent(0.42 + pulse * 0.58).setFill()
-                NSBezierPath(roundedRect: rect, xRadius: 1.5, yRadius: 1.5).fill()
+        case let .processing(end):
+            timer(end)
+            let elapsed = now - end
+            let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            let t = reduce ? 1 : min(1, elapsed / 0.18)
+            let settle = t * t * (3 - 2 * t)
+            // Settle the existing waveform into a quiet traveling pulse in the same slot.
+            for (index, sample) in bars.enumerated() {
+                let x = CGFloat(index) / CGFloat(bars.count - 1)
+                let phase = reduce ? 0.5 : (elapsed / 1.2).truncatingRemainder(dividingBy: 1) * 1.6 - 0.3
+                let pulse = exp(-pow((x - phase) / 0.14, 2))
+                let half = 1 + 9 * sqrt(sample) * (1 - settle) + 4 * pulse * settle
+                let rect = NSRect(x: 34 + CGFloat(index) * 3, y: bounds.midY - half, width: 2, height: 2 * half)
+                accent.withAlphaComponent(1 - settle * 0.72 * (1 - pulse)).setFill()
+                NSBezierPath(roundedRect: rect, xRadius: 1, yRadius: 1).fill()
             }
         }
+        let badge = NSRect(x: 148, y: 9, width: 46, height: 18)
+        accent.withAlphaComponent(0.13).setFill()
+        NSBezierPath(roundedRect: badge, xRadius: 9, yRadius: 9).fill()
+        label(polish ? "POLISH" : "RAW", at: badge.midX, font: .systemFont(ofSize: 10, weight: .bold),
+              color: accent)
     }
 
     func symbol(_ name: String?, color: NSColor) {

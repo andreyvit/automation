@@ -288,7 +288,7 @@ final class Dictation {
         } else {
             if s.warning == nil && s.polished != nil && clean.isEmpty { s.warning = "Cleanup failed · raw" }
             if let warning = s.warning { hud.message(warning, error: true) }
-            else { hud.hide() }
+            else { hud.completed() }
             paste(text, into: s.target!, send: s.send && s.warning == nil, session: s)
         }
     }
