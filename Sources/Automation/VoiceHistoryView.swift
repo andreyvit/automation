@@ -148,10 +148,10 @@ private struct HistoryEntryRow: View {
     }
 
     private func row(_ columns: [VoiceHistoryTranscript], polished: Bool, showMode: Bool) -> some View {
-        HStack(alignment: .top, spacing: 8) {
+        HStack(alignment: .top, spacing: 22) {
             ForEach(columns, id: \.label) { item in
                 TranscriptCell(item: item, polished: polished, showMode: showMode,
-                               baseline: baseline(for: item, polished: polished))
+                               showPrimary: entry.transcripts.count > 1, baseline: baseline(for: item, polished: polished))
             }
         }
     }
@@ -176,6 +176,7 @@ private struct TranscriptCell: View {
     let item: VoiceHistoryTranscript
     let polished: Bool
     let showMode: Bool
+    let showPrimary: Bool
     let baseline: String?
     @State private var copied = false
 
@@ -193,11 +194,10 @@ private struct TranscriptCell: View {
                 }
                 Text(verbatim: polished ? "Polished" : item.label)
                     .lineLimit(1)
-                if primary && !text.isEmpty && !showMode && item.label != "Raw" {
-                    Text("Primary")
+                if primary && !text.isEmpty && showPrimary {
+                    Text("· Primary")
                         .font(.system(size: 10, weight: .semibold))
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(accent.opacity(0.14), in: Capsule())
+                        .foregroundStyle(Atlas.secondary)
                 }
                 Spacer(minLength: 0)
                 if !text.isEmpty {
@@ -235,11 +235,6 @@ private struct TranscriptCell: View {
                     .privacySensitive()
             }
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 7)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(accent.opacity(primary ? 0.07 : 0.025), in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(
-            primary ? accent.opacity(0.36) : .white.opacity(0.055)))
+        .frame(maxWidth: .infinity, alignment: .topLeading)
     }
 }

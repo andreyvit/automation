@@ -72,6 +72,19 @@ final class FunctionStreamTests: XCTestCase {
         })
     }
 
+    func testAutoLanguageLeavesBothRequestsUnpinned() {
+        for model in ["function/transcribe-1.2", "function/dictate-1.2"] {
+            let stream = FunctionStream(apiKey: "test", model: model, terms: [], timeout: 30,
+                                        autoLanguage: true, queue: queue, makeSocket: { [self] request in
+                requests.append(request)
+                return Socket()
+            }, completion: { _ in })
+            stream.start()
+            queue.sync { XCTAssertEqual(requests.last?.url?.query, "model=\(model)&sample_rate=16000") }
+            stream.cancel()
+        }
+    }
+
     func testTentativeAudioStaysLocalUntilStart() {
         let socket = Socket()
         let tap = stream([])

@@ -190,10 +190,20 @@ enum VoiceRules {
 
     // Edit these lists to opt apps into polishing. Agents, terminals, Heynote
     // and all other unlisted apps get the raw transcript.
+    static func russianMessenger(bundleID: String, name: String) -> Bool {
+        switch bundleID.lowercased() {
+        case "com.apple.mobilesms", "com.apple.ichat", "com.tdesktop.telegram",
+             "ru.keepcoder.telegram", "net.whatsapp.whatsapp", "org.whispersystems.signal-desktop":
+            return true
+        case "":
+            return ["messages", "telegram", "telegram desktop", "whatsapp", "signal"].contains(name.lowercased())
+        default:
+            return false
+        }
+    }
+
     private static let polishedIDs: Set<String> = [
-        "com.tinyspeck.slackmacgap", "com.apple.mobilesms", "com.apple.ichat",
-        "com.tdesktop.telegram", "ru.keepcoder.telegram", "net.whatsapp.whatsapp",
-        "org.whispersystems.signal-desktop", "com.hnc.discord", "com.microsoft.teams2", "us.zoom.xos",
+        "com.tinyspeck.slackmacgap", "com.hnc.discord", "com.microsoft.teams2", "us.zoom.xos",
         "com.apple.mail", "com.microsoft.outlook", "org.mozilla.thunderbird",
         "com.apple.safari", "com.apple.safaritechnologypreview", "com.google.chrome",
         "org.mozilla.firefox", "com.microsoft.edgemac", "com.brave.browser", "company.thebrowser.browser",
@@ -208,7 +218,7 @@ enum VoiceRules {
     static func polish(bundleID: String, name: String) -> Bool {
         let id = bundleID.lowercased()
         if rawIDs.contains(id) { return false }
-        if polishedIDs.contains(id) || id.hasPrefix("com.apple.safari.webapp.")
+        if russianMessenger(bundleID: id, name: name) || polishedIDs.contains(id) || id.hasPrefix("com.apple.safari.webapp.")
             || polishedNames.contains(name.lowercased()) || handlers.contains(id) { return true }
         return defaultPolish
     }

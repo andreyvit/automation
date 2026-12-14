@@ -27,9 +27,20 @@ enum VoiceProvider: String, CaseIterable, Sendable {
 struct VoicePlan {
     let primary: VoiceProvider
     let polish: Bool
+    let russianMessenger: Bool
     let rawProviders: [VoiceProvider]
 
+    func terms(in directory: URL) -> [String] {
+        let files = russianMessenger ? ["RussianMessengerDictionary.json", "Dictionary.json"] : ["Dictionary.json"]
+        var seen = Set<String>()
+        return files.flatMap { file -> [String] in
+            guard let data = try? Data(contentsOf: directory.appending(path: file)) else { return [] }
+            return (try? JSONDecoder().decode([String].self, from: data)) ?? []
+        }.filter { seen.insert($0).inserted }
+    }
+
     init(bundleID: String, name: String, defaults: UserDefaults = .standard) {
+        russianMessenger = VoiceRules.russianMessenger(bundleID: bundleID, name: name)
         polish = VoiceRules.polish(bundleID: bundleID, name: name)
         let raw = defaults.string(forKey: "RawProvider")
         let selected = VoiceProvider(rawValue: raw ?? "") ?? (raw == "Both" ? .elevenLabs : .function)

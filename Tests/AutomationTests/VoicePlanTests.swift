@@ -13,6 +13,27 @@ final class VoicePlanTests: XCTestCase {
         VoicePlan(bundleID: "", name: name, defaults: prefs)
     }
 
+    func testPersonalMessengerDictionaryIsScopedAndAdditive() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try JSONEncoder().encode(["UIs", "shared"]).write(to: dir.appending(path: "Dictionary.json"))
+        try JSONEncoder().encode(["Пример", "shared"]).write(to: dir.appending(path: "RussianMessengerDictionary.json"))
+        prefs.set(true, forKey: "CompareRaw")
+        for id in ["com.tdesktop.Telegram", "ru.keepcoder.Telegram", "com.apple.MobileSMS",
+                   "net.whatsapp.WhatsApp", "org.whispersystems.signal-desktop"] {
+            let p = VoicePlan(bundleID: id, name: "", defaults: prefs)
+            XCTAssertTrue(p.russianMessenger && p.polish)
+            XCTAssertEqual(p.rawProviders, [.function])
+            XCTAssertEqual(p.terms(in: dir), ["Пример", "shared", "UIs"])
+        }
+        for app in ["Slack", "Teams", "Mail", "Safari", "T3 Code", "Discord"] {
+            XCTAssertFalse(plan(app).russianMessenger)
+            XCTAssertEqual(plan(app).terms(in: dir), ["UIs", "shared"])
+        }
+        XCTAssertFalse(VoicePlan(bundleID: "com.tinyspeck.slackmacgap", name: "Telegram", defaults: prefs).russianMessenger)
+    }
+
     func testSingleProviderIsDefaultForEachChoice() {
         for provider in VoiceProvider.allCases {
             prefs.set(provider.rawValue, forKey: "RawProvider")

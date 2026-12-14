@@ -151,8 +151,7 @@ final class Dictation {
         let app = NSWorkspace.shared.frontmostApplication
         let plan = VoicePlan(bundleID: app?.bundleIdentifier ?? "", name: app?.localizedName ?? "")
         let polish = plan.polish
-        let file = Self.directory.appending(path: "Dictionary.json")
-        let terms = (try? JSONDecoder().decode([String].self, from: Data(contentsOf: file))) ?? []
+        let terms = plan.terms(in: Self.directory)
         let s = Session(plan: plan)
         s.protected = Set(terms.compactMap { $0.split(separator: " ").first?.lowercased() })
         s.commandHeld = commandHeld
@@ -186,10 +185,10 @@ final class Dictation {
                 s.streams.append(ElevenStream(apiKey: key, terms: terms, timing: s.timing) { result($0) })
             } else {
                 s.streams.append(FunctionStream(apiKey: key, model: "function/transcribe-1.2",
-                                                terms: terms, timing: s.timing) { result($0) })
+                                                terms: terms, timing: s.timing, autoLanguage: plan.russianMessenger) { result($0) })
                 if polish {
                     s.streams.append(FunctionStream(apiKey: key, model: "function/dictate-1.2",
-                                                    terms: terms, timing: s.timing) { result($0, polished: true) })
+                                                    terms: terms, timing: s.timing, autoLanguage: plan.russianMessenger) { result($0, polished: true) })
                 }
             }
         }

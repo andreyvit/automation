@@ -35,13 +35,13 @@ final class FunctionStream: @unchecked Sendable {
     private var finishDeadline: DispatchTime?
     private var watchdog: DispatchSourceTimer?
 
-    convenience init(apiKey: String, model: String, terms: [String], timing: VoiceTiming? = nil,
+    convenience init(apiKey: String, model: String, terms: [String], timing: VoiceTiming? = nil, autoLanguage: Bool = false,
                      completion: @escaping (Result<String, Error>) -> Void) {
-        self.init(apiKey: apiKey, model: model, terms: terms, timeout: 30, timing: timing,
+        self.init(apiKey: apiKey, model: model, terms: terms, timeout: 30, timing: timing, autoLanguage: autoLanguage,
                   makeSocket: { Self.session.webSocketTask(with: $0) }, completion: completion)
     }
 
-    init(apiKey: String, model: String, terms: [String], timeout: TimeInterval, timing: VoiceTiming? = nil,
+    init(apiKey: String, model: String, terms: [String], timeout: TimeInterval, timing: VoiceTiming? = nil, autoLanguage: Bool = false,
          queue: DispatchQueue = DispatchQueue(label: "Automation.FunctionStream", qos: .userInitiated),
          makeSocket: @escaping (URLRequest) -> FunctionSocket,
          completion: @escaping (Result<String, Error>) -> Void) {
@@ -49,6 +49,7 @@ final class FunctionStream: @unchecked Sendable {
         url.queryItems = [URLQueryItem(name: "model", value: model),
                           URLQueryItem(name: "language", value: "en"),
                           URLQueryItem(name: "sample_rate", value: "16000")]
+        if autoLanguage { url.queryItems?.removeAll { $0.name == "language" } }
         var request = URLRequest(url: url.url!)
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         self.timing = timing

@@ -40,8 +40,11 @@ then closes the window. The search box never expands snippets.
 Put a Function API key with both Transcription and Dictation permissions in
 `~/Library/Application Support/Automation/Function.key`. An optional
 `Dictionary.json` next to it contains a JSON array of spelling hints. Keep
-both files private (mode 0600). Automation reads them at the start of each
-recording. Allow microphone access from the shortcut board, then quit Aqua
+these files private (mode 0600). Automation reads them at the start of each
+recording. Telegram, Messages, WhatsApp and Signal also load
+RussianMessengerDictionary.json from the same folder and let Function detect
+the language for both raw and polished text. Slack and other apps keep
+English and the base dictionary only. Allow microphone access from the shortcut board, then quit Aqua
 Voice. Opening Aqua Voice again hands voice shortcuts back to it.
 
 | Action | Keyboard | Mouse |
