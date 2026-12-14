@@ -17,7 +17,7 @@ final class VoiceHUD {
         split.consumeScroll(event)
     }
 
-    func begin(polish: Bool, mode: TranscriptMode) {
+    func begin(polish: Bool, mode: TranscriptMode, deadline: DispatchTime) {
         guard let frame = NSScreen.main?.visibleFrame else { return }
         self.mode = mode
         split.clearText()
@@ -28,6 +28,7 @@ final class VoiceHUD {
         view.polish = polish
         view.state = .recording
         view.symbol("mic.fill", color: view.accent)
+        view.deadline = deadline
         view.started = CACurrentMediaTime()
         view.peak = 0
         view.bars = Array(repeating: 0, count: view.barCount)
@@ -110,6 +111,22 @@ final class VoiceHUD {
     }
 }
 
+struct VoiceCountdown {
+    let seconds: Int
+    let remaining: Double
+    var urgent: Bool { seconds <= 5 }
+    var label: String { seconds == 0 ? "Stopping" : "Stops in \(seconds)s" }
+
+    init?(deadline: DispatchTime, now: DispatchTime = .now()) {
+        let end = deadline.uptimeNanoseconds
+        let current = now.uptimeNanoseconds
+        let nanos = end > current ? end - current : 0
+        guard nanos <= 15_000_000_000 else { return nil }
+        remaining = Double(nanos) / 1_000_000_000
+        seconds = Int(ceil(remaining))
+    }
+}
+
 private final class VoiceMeter: NSView {
     enum State {
         case hidden, recording, processing(CFTimeInterval), message(String)
@@ -118,6 +135,7 @@ private final class VoiceMeter: NSView {
     var state = State.hidden
     var polish = false
     var started: CFTimeInterval = 0
+    var deadline = DispatchTime.distantFuture
     var peak: CGFloat = 0
     var bars: [CGFloat] = []
     let accent = NSColor(srgbRed: 0.54, green: 0.79, blue: 0.96, alpha: 1)
@@ -158,6 +176,10 @@ private final class VoiceMeter: NSView {
             label(text, at: 34 + width / 2, font: Self.messageFont, color: .white)
             return
         case .recording:
+            if let countdown = VoiceCountdown(deadline: deadline) {
+                drawCountdown(countdown)
+                return
+            }
             let wave = NSBezierPath()
             for (index, sample) in bars.enumerated() {
                 let half = 1 + 9 * sqrt(sample)
@@ -191,6 +213,29 @@ private final class VoiceMeter: NSView {
             rect.fill(using: .sourceIn)
             NSGraphicsContext.current?.cgContext.endTransparencyLayer()
         }
+    }
+
+    private func drawCountdown(_ countdown: VoiceCountdown) {
+        let hot = countdown.urgent
+        let tint = hot ? NSColor(srgbRed: 1, green: 0.35, blue: 0.31, alpha: 1)
+                       : NSColor(srgbRed: 1, green: 0.69, blue: 0.22, alpha: 1)
+        let pulse = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            ? 1 : 0.5 + 0.5 * cos(countdown.remaining * .pi * (hot ? 4 : 2))
+        let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 17, yRadius: 17)
+        tint.withAlphaComponent(0.16 + 0.22 * pulse).setFill()
+        shape.fill()
+        tint.withAlphaComponent(0.5 + 0.5 * pulse).setStroke()
+        shape.lineWidth = 2
+        shape.stroke()
+
+        // Keep a short, live waveform next to the warning, even with the mic locked.
+        NSColor.white.withAlphaComponent(0.88).setFill()
+        for (i, level) in bars.suffix(15).enumerated() {
+            let half = 1 + 8 * sqrt(level)
+            let rect = NSRect(x: 35 + CGFloat(i) * 3, y: bounds.midY - half, width: 2, height: half * 2)
+            NSBezierPath(roundedRect: rect, xRadius: 1, yRadius: 1).fill()
+        }
+        label(countdown.label, at: 136, font: .monospacedDigitSystemFont(ofSize: 15, weight: .bold), color: .white)
     }
 
     func symbol(_ name: String?, color: NSColor) {

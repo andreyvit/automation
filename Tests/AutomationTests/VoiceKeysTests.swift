@@ -18,6 +18,23 @@ final class VoiceKeysTests: XCTestCase {
         XCTAssertFalse(VoiceKeys.isTap(down: start, up: start - 1))
     }
 
+    func testRecordingCountdownUsesActualStopDeadline() {
+        let start = DispatchTime.now()
+        let deadline = start + .seconds(20)
+        func warning(_ ms: Int) -> VoiceCountdown? {
+            VoiceCountdown(deadline: deadline, now: start + .milliseconds(ms))
+        }
+        XCTAssertNil(warning(4999))
+        XCTAssertEqual(warning(5000)?.label, "Stops in 15s")
+        XCTAssertEqual(warning(5999)?.seconds, 15)
+        XCTAssertEqual(warning(6000)?.seconds, 14)
+        XCTAssertEqual(warning(14999)?.urgent, false)
+        XCTAssertEqual(warning(15000)?.urgent, true)
+        XCTAssertEqual(warning(19999)?.label, "Stops in 1s")
+        XCTAssertEqual(warning(20000)?.label, "Stopping")
+        XCTAssertEqual(warning(20200)?.seconds, 0)
+    }
+
     func testVoiceControls() {
         let cards = ShortcutCatalog.sections.filter { $0.topic == .voice }
         XCTAssertEqual(cards.map(\.title), ["Voice"])

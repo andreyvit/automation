@@ -206,6 +206,8 @@ final class Dictation {
             current = nil
             return hud.message(plan.primary.rawValue + " key unavailable", error: true)
         }
+        // Leave five seconds for capture draining before the providers' ten-minute cap.
+        let deadline = DispatchTime.now() + .seconds(595)
         if !commandHeld { s.streams.forEach { $0.start() } }
         audio.async { [streams = s.streams] in
             let fail: (String) -> Void = { _ in
@@ -229,13 +231,13 @@ final class Dictation {
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(CommandHold.previewMS)) { [weak s] in
                 guard let s, self.current === s, s.finished == nil else { return }
                 s.preview = true
-                self.hud.begin(polish: polish, mode: mode)
+                self.hud.begin(polish: polish, mode: mode, deadline: deadline)
                 if s.warning != nil { return }
                 s.streams.forEach { $0.start() }
             }
         } else {
             s.preview = true
-            hud.begin(polish: polish, mode: mode)
+            hud.begin(polish: polish, mode: mode, deadline: deadline)
         }
         // Keep Accessibility queries out of the modifier event callback.
         let captureTarget = {
@@ -251,7 +253,7 @@ final class Dictation {
             self.stop()
         }
         s.limit = limit
-        DispatchQueue.main.asyncAfter(deadline: .now() + 595, execute: limit)
+        DispatchQueue.main.asyncAfter(deadline: deadline, execute: limit)
     }
 
     func finishInterruptedRecording() {

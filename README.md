@@ -91,6 +91,10 @@ Open **Voice** (Command-6) to search the latest 100 dictations on this Mac,
 copy a transcript, or open the archive folder. Paired transcripts highlight
 changed words. All shows the voice shortcuts without private history.
 
+Recording stops at 9:55 to leave five seconds before the providers’ ten-minute
+limit. The centered meter counts down from 15 seconds in amber and turns red
+for the last five. Reduce Motion disables the pulse.
+
 Escape immediately hides the panel. The providers finish and Automation appends
 the raw text and any polished result to `~/Personal/Dictation/YYYY/<hostname>-YYYYMMDD.txt`.
 Entries use `[HH:mm]` in local time. These are private plain text files with no automatic deletion. After a
