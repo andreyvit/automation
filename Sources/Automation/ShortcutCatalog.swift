@@ -72,10 +72,10 @@ enum ShortcutCatalog {
             ])
         ] + AppCommands.sections + [
             .init(title: "Voice", icon: "waveform", rows: [
-                .init(name: "Tap to toggle · hold to talk", keys: "F5", detail: "Mic · Mouse 4"),
+                .init(name: "Tap to toggle · hold to talk", keys: "F5", detail: "Mic · Mouse 5"),
                 .init(name: "Tap to toggle · hold to talk", keys: "⇧F5", detail: ""),
                 .init(name: "Hold to talk", keys: "Right ⌘", detail: "500 ms"),
-                .init(name: "Send", keys: "F16", detail: "Mouse 5 · ⌘F5"),
+                .init(name: "Send", keys: "F16", detail: "Mouse 4 · ⌘F5"),
                 .init(name: "Cancel and keep", keys: "Esc", detail: ""),
                 .init(name: "Paste last", keys: "⌃⌘V", detail: ""),
                 .init(name: "Undo cleanup", keys: "⌃⇧⌘V", detail: "In place"),

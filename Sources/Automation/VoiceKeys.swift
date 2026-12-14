@@ -19,8 +19,8 @@ enum VoiceKey: Equatable {
 
     static func mouse(_ button: Int) -> Self? {
         switch button {
-        case 3: .dictate
-        case 4: .send
+        case 3: .send
+        case 4: .dictate
         default: nil
         }
     }

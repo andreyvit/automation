@@ -49,9 +49,9 @@ Voice. Opening Aqua Voice again hands voice shortcuts back to it.
 
 | Action | Keyboard | Mouse |
 | --- | --- | --- |
-| Tap to start or stop, hold for push-to-talk | F5 or Shift-F5 | Button 4 |
+| Tap to start or stop, hold for push-to-talk | F5 or Shift-F5 | Button 5 |
 | Push-to-talk only | Hold right Command | |
-| Finish and send, or Return when idle | F16 or Command-F5 | Button 5 |
+| Finish and send, or Return when idle | F16 or Command-F5 | Button 4 |
 | Cancel insertion and keep the transcript | Escape | |
 | Paste last dictation | Control-Command-V | |
 | Undo cleanup in the original field | Control-Shift-Command-V | |
@@ -69,7 +69,7 @@ Releasing or using a shortcut before 500 ms discards the recording. After
 500 ms, shortcuts, clicks and focus changes preserve it. Release to finish
 or press Escape to cancel insertion. If focus moved, use Control-Command-V.
 The system microphone indicator may appear even
-on short presses. F5 and Mouse 4 still use 300 ms to distinguish taps from holds.
+on short presses. F5 and Mouse 5 still use 300 ms to distinguish taps from holds.
 Automation chooses a Studio Display first, then the built-in Mac microphone.
 It never selects a Bluetooth headset or changes the system input. The silent
 waveform shows the mode. Each recording stops automatically at 9 min 55 s.
