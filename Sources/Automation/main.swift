@@ -1,3 +1,4 @@
+import AVFoundation
 import AppKit
 import OSLog
 import ServiceManagement
@@ -43,6 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        _ = VoiceRules.handlers
         keyboard.send = { [weak self] in self?.send($0) }
         refresh()
         if !setup.trusted || !UserDefaults.standard.bool(forKey: "onboarded") {
@@ -57,6 +59,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refresh() {
+        keyboard.voiceKeys.refresh()
+        let mic = AVCaptureDevice.authorizationStatus(for: .audio)
+        if setup.microphone != mic { setup.microphone = mic }
+        if setup.aqua != keyboard.voiceKeys.aqua { setup.aqua = keyboard.voiceKeys.aqua }
         let trusted = AXIsProcessTrusted()
         if setup.trusted != trusted { setup.trusted = trusted }
         let listening = trusted && keyboard.start()

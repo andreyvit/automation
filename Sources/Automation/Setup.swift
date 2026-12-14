@@ -1,3 +1,4 @@
+import AVFoundation
 import AppKit
 import ServiceManagement
 import SwiftUI
@@ -6,6 +7,8 @@ final class Setup: ObservableObject {
     @Published var trusted = AXIsProcessTrusted()
     @Published var listening = false
     @Published var login = SMAppService.mainApp.status
+    @Published var microphone = AVCaptureDevice.authorizationStatus(for: .audio)
+    @Published var aqua = false
     @Published var error: String?
     private var window: NSWindow?
 
@@ -115,11 +118,24 @@ private struct SetupView: View {
                 Label("Switch back", systemImage: "arrow.uturn.backward")
             }
             Spacer(minLength: 4)
+            if state.microphone != .authorized {
+                Button("Allow microphone", systemImage: "mic") {
+                    if state.microphone == .notDetermined {
+                        AVCaptureDevice.requestAccess(for: .audio) { _ in }
+                    } else {
+                        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!)
+                    }
+                }
+                .buttonStyle(.plain).foregroundStyle(Atlas.blue)
+            } else {
+                Label(state.aqua ? "Aqua Voice active" : "Mic allowed", systemImage: "mic")
+                    .help("Automation yields dictation keys while Aqua Voice is open.")
+            }
             if state.trusted {
                 HStack(spacing: 6) {
                     Circle().fill(state.listening ? Color.mint : .orange)
                         .frame(width: 6, height: 6)
-                    Text(state.listening ? "Listening" : "Waiting for keyboard access…")
+                    Text(state.listening ? "Keyboard ready" : "Waiting for keyboard access…")
                 }
                 .help("Accessibility allowed")
             }

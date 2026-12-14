@@ -59,8 +59,8 @@ enum ShortcutCatalog {
                 ai("toggle", "Toggle speed", "Standard ↔ fastest available")
             ]),
             .init(title: "Foot pedals", icon: "shoeprints.fill", rows: [
-                .init(name: "Left pedal", keys: "F16", detail: "Page Up"),
-                .init(name: "Right pedal", keys: "F5", detail: "Page Down · Aqua Voice")
+                .init(name: "Left pedal", keys: "F16", detail: "Page Up · Send"),
+                .init(name: "Right pedal", keys: "F5", detail: "Page Down · Dictate")
             ]),
             .init(title: "AJAZZ", icon: "square.grid.3x2", rows: deck + [
                 .init(name: "Effort", keys: "Left knob", detail: "Press for Medium"),
@@ -70,6 +70,17 @@ enum ShortcutCatalog {
                 .init(name: "Mute", keys: "Center button", detail: ""),
                 .init(name: "Next track", keys: "Right button", detail: "")
             ])
-        ] + AppCommands.sections + Snippets.sections(formKeys: Set(Snippets.forms.map(\.trigger)))
+        ] + AppCommands.sections + [
+            .init(title: "Dictation", icon: "waveform", rows: [
+                .init(name: "Tap to toggle · hold to talk", keys: "F5", detail: "Mouse 4"),
+                .init(name: "Hands-free", keys: "⇧F5", detail: "Mouse 5"),
+                .init(name: "Hands-free", keys: "Right ⌥⌘", detail: ""),
+                .init(name: "Send", keys: "F16", detail: "Middle click · ⌘F5"),
+                .init(name: "Cancel and keep", keys: "Esc", detail: ""),
+                .init(name: "Paste last", keys: "⌃⌘V", detail: ""),
+                .init(name: "Undo cleanup", keys: "⌃⇧⌘V", detail: "In place"),
+                .init(name: "Paste last raw", keys: "⌃⌥⌘V", detail: "")
+            ])
+        ] + Snippets.sections(formKeys: Set(Snippets.forms.map(\.trigger)))
     }
 }

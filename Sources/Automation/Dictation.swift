@@ -1,0 +1,238 @@
+import AppKit
+import AVFoundation
+import OSLog
+
+/// Only the main thread owns the gesture, target and HUD. Audio never waits for them.
+final class Dictation {
+    static let directory = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Application Support/Automation")
+    private let audio = DispatchQueue(label: "Automation.capture", qos: .userInteractive)
+    private let disk = DispatchQueue(label: "Automation.archive")
+    private let capture = VoiceCapture()
+    private lazy var hud = VoiceHUD()
+    private let log = Logger(subsystem: "com.andreyvit.Automation", category: "Voice")
+    private var current: Session?
+    private var last: Session?
+    var active: Bool { current != nil }
+
+    private final class Session {
+        let date = Date()
+        let start = ProcessInfo.processInfo.systemUptime
+        var target: VoiceTarget?
+        var inserted: VoiceTarget?
+        var text = ""
+        var undoRequested = false
+        var locked = false
+        var send = false
+        var cancelled = false
+        var finished: TimeInterval?
+        var raw: Result<String, Error>?
+        var polished: Result<String, Error>?
+        var streams = [FunctionStream]()
+        var warning: String?
+        var limit: DispatchWorkItem?
+    }
+
+    func perform(_ key: VoiceKey) {
+        switch key {
+        case .cancel:
+            current?.cancelled = true
+            stop()
+        case .send:
+            if let current {
+                current.send = true
+                stop()
+            } else {
+                DispatchQueue.main.async { VoiceTarget()?.enter() }
+            }
+        case .useRaw:
+            guard !active, let last, let target = last.inserted else {
+                if !active { hud.message("Paste raw with ⌃⌥⌘V", error: false) }
+                return
+            }
+            guard last.raw != nil else {
+                last.undoRequested = true
+                return hud.message("Waiting for raw text", error: false)
+            }
+            guard let raw = try? last.raw?.get(), !raw.isEmpty, raw != last.text else {
+                return hud.message("No alternate text", error: false)
+            }
+            target.replacePrevious(last.text, with: raw) { ok in
+                if ok { last.text = raw; last.inserted = nil }
+                guard !self.active else { return }
+                self.hud.message(ok ? "Original restored" : "Paste raw with ⌃⌥⌘V", error: false)
+            }
+        case .paste, .pasteRaw:
+            if let current {
+                if key == .paste && current.finished != nil {
+                    current.target = VoiceTarget()
+                    current.send = false
+                    current.cancelled = false
+                }
+                return
+            }
+            guard let target = VoiceTarget() else { return hud.message("Focus a text field", error: true) }
+            if let last {
+                if key == .pasteRaw {
+                    guard let raw = try? last.raw?.get(), !raw.isEmpty else {
+                        return hud.message("Raw text unavailable", error: true)
+                    }
+                    paste(raw, into: target, send: false)
+                } else { paste(last.text, into: target, send: false, session: last) }
+                return
+            }
+            disk.async {
+                let text = VoiceArchive().last()
+                DispatchQueue.main.async {
+                    guard !self.active else { return }
+                    if let text { self.paste(text, into: target, send: false) }
+                    else { self.hud.message("No dictation yet", error: true) }
+                }
+            }
+        case .dictate, .lock:
+            if let current {
+                if key == .lock && !current.locked && current.finished == nil {
+                    current.locked = true
+                    hud.lock()
+                } else { stop() }
+            } else { begin(locked: key == .lock) }
+        }
+    }
+
+    func release() {
+        guard let current, !current.locked, current.finished == nil else { return }
+        if ProcessInfo.processInfo.systemUptime - current.start < 0.30 {
+            current.locked = true
+            hud.lock()
+        } else { stop() }
+    }
+
+    private func begin(locked: Bool) {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: break
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .audio) { ok in
+                DispatchQueue.main.async { self.hud.message(ok ? "Ready · press Dictate" : "Mic access denied", error: !ok) }
+            }
+            return
+        default: return hud.message("Allow mic in Settings", error: true)
+        }
+        guard let key = try? String(contentsOf: Self.directory.appending(path: "Function.key"), encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else {
+            return hud.message("Missing Function key", error: true)
+        }
+        let file = Self.directory.appending(path: "Dictionary.json")
+        let terms = (try? JSONDecoder().decode([String].self, from: Data(contentsOf: file))) ?? []
+        let app = NSWorkspace.shared.frontmostApplication
+        let polish = VoiceRules.polish(bundleID: app?.bundleIdentifier ?? "", name: app?.localizedName ?? "")
+        let s = Session()
+        current = s
+        s.locked = locked
+        for model in polish ? ["transcribe", "dictate"] : ["transcribe"] {
+            let stream = FunctionStream(apiKey: key, model: "function/\(model)-1.2", terms: terms) { result in
+                // Keep the archive callback alive even if polished text arrived first.
+                DispatchQueue.main.async {
+                    self.result(result, raw: model == "transcribe", session: s)
+                }
+            }
+            s.streams.append(stream)
+            stream.start()
+        }
+        audio.async { [streams = s.streams] in
+            let fail: (String) -> Void = { _ in
+                DispatchQueue.main.async {
+                    guard self.current === s else { return }
+                    s.warning = "Mic unavailable"
+                    self.stop()
+                }
+            }
+            do {
+                let mic = try self.capture.start(onAudio: { bytes, level in
+                    for stream in streams { stream.append(bytes) }
+                    DispatchQueue.main.async { if self.current === s { self.hud.level(level) } }
+                }, onError: fail)
+                let ms = Int((ProcessInfo.processInfo.systemUptime - s.start) * 1000)
+                self.log.notice("Mic ready in \(ms) ms, \(mic, privacy: .public)")
+            } catch { fail(error.localizedDescription) }
+        }
+        hud.begin(polish: polish, locked: locked)
+        s.target = VoiceTarget()
+        if s.target?.bundleID != app?.bundleIdentifier { s.target = nil }
+        let limit = DispatchWorkItem { [weak s] in
+            guard let s, self.current === s else { return }
+            s.warning = "Recording limit reached"
+            self.stop()
+        }
+        s.limit = limit
+        DispatchQueue.main.asyncAfter(deadline: .now() + 595, execute: limit)
+    }
+
+    private func stop() {
+        guard let s = current, s.finished == nil else { return }
+        s.finished = ProcessInfo.processInfo.systemUptime
+        s.limit?.cancel()
+        hud.finishing()
+        audio.async {
+            self.capture.stop()
+            for stream in s.streams { stream.finish() }
+        }
+    }
+
+    private func result(_ result: Result<String, Error>, raw: Bool, session s: Session) {
+        if raw {
+            s.raw = result
+            if case .success(let text) = result, !text.isEmpty {
+                disk.async {
+                    do { try VoiceArchive().append(text, at: s.date) }
+                    catch { DispatchQueue.main.async {
+                        self.log.error("Could not save dictation log")
+                        if !self.active { self.hud.message("Could not save log", error: true) }
+                    } }
+                }
+            } else if case .failure = result {
+                s.warning = "Raw transcript failed"
+                if current === s && s.streams.count == 1 { stop() }
+            }
+        } else { s.polished = result }
+        guard current === s else {
+            if last === s && !active {
+                if s.undoRequested { s.undoRequested = false; perform(.useRaw) }
+                else if let warning = s.warning { hud.message(warning, error: true) }
+            }
+            return
+        }
+        let clean = (try? s.polished?.get()) ?? ""
+        guard Self.ready(polish: s.streams.count > 1, rawDone: s.raw != nil,
+                         polishDone: s.polished != nil, clean: clean) else { return }
+        if s.finished == nil { stop() }
+        current = nil
+        let ms = Int((ProcessInfo.processInfo.systemUptime - (s.finished ?? s.start)) * 1000)
+        log.notice("Transcript ready in \(ms) ms")
+        let original = (try? s.raw?.get()) ?? ""
+        guard !original.isEmpty || !clean.isEmpty else {
+            return hud.message(s.warning ?? "No speech detected", error: true)
+        }
+        let text = clean.isEmpty ? original : clean
+        s.text = text
+        last = s
+        if s.cancelled || s.target == nil {
+            hud.message(s.warning ?? "Kept · ⌃⌘V to paste", error: s.warning != nil)
+        } else {
+            if s.warning == nil && s.polished != nil && clean.isEmpty { s.warning = "Cleanup failed · raw" }
+            if let warning = s.warning { hud.message(warning, error: true) }
+            else { hud.hide() }
+            paste(text, into: s.target!, send: s.send && s.warning == nil, session: s)
+        }
+    }
+
+    static func ready(polish: Bool, rawDone: Bool, polishDone: Bool, clean: String) -> Bool {
+        if !polish { return rawDone }
+        return polishDone && (!clean.isEmpty || rawDone)
+    }
+
+    private func paste(_ text: String, into target: VoiceTarget, send: Bool, session: Session? = nil) {
+        target.paste(text, send: send) { ok in
+            if ok && !send { session?.inserted = target }
+            if !ok && !self.active { self.hud.message("Kept · ⌃⌘V to paste", error: false) }
+        }
+    }
+}

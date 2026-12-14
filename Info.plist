@@ -10,6 +10,7 @@
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
-    <key>NSAppleEventsUsageDescription</key><string>Show the current song and artist when you request Now Playing.</string>
+    <key>NSMicrophoneUsageDescription</key><string>Stream your dictation to Function only when you press Dictate. Save the raw transcript in your Personal folder.</string>
+    <key>NSAppleEventsUsageDescription</key><string>Show the current song and update its favorite or dislike status on request.</string>
     <key>NSAccessibilityUsageDescription</key><string>Automation uses Accessibility for T3 Code shortcuts and system media keys.</string>
 </dict></plist>

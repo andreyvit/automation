@@ -34,6 +34,44 @@ and Snippets. Cmd-F focuses search. Try an app name, a trigger like
 `;ccF`, or a modifier like `ctrl`. Escape clears a search, returns to All,
 then closes the window. The search box never expands snippets.
 
+## Voice
+
+Put a Function API key with both Transcription and Dictation permissions in
+`~/Library/Application Support/Automation/Function.key`. An optional
+`Dictionary.json` next to it contains a JSON array of spelling hints. Keep
+both files private (mode 0600). Automation reads them at the start of each
+recording. Allow microphone access from the shortcut board, then quit Aqua
+Voice. Opening Aqua Voice again hands voice shortcuts back to it.
+
+| Action | Keyboard | Mouse |
+| --- | --- | --- |
+| Tap to start or stop, hold for push-to-talk | F5 | Button 4 |
+| Hands-free | Shift-F5 or right Option + right Command | Button 5 |
+| Finish and send, or Return when idle | F16 or Command-F5 | Middle |
+| Cancel insertion and keep the transcript | Escape | |
+| Paste last dictation | Control-Command-V | |
+| Undo cleanup in the original field | Control-Shift-Command-V | |
+| Paste last raw transcript anywhere | Control-Option-Command-V | |
+
+A tap lasts under 300 ms. The microphone opens only on a dictation gesture.
+Automation chooses a Studio Display first, then the built-in Mac microphone.
+It never selects a Bluetooth headset or changes the system input. The silent
+waveform shows the mode. Each recording stops automatically at 9 min 55 s.
+
+Function receives English speech over a WebSocket in 100 ms frames.
+Raw mode uses Transcribe. Browsers, mail and chat apps also run Dictate in
+parallel to polish the text. Function bills both streams in those apps.
+Change the app lists and default in `VoiceRules`. The app sends no screen
+contents. It keeps audio in memory only.
+
+Even after Escape, Function finishes the request and Automation appends
+the raw text to `~/Personal/Dictation/YYYY/<hostname>-YYYYMMDD.txt`.
+These are private plain text files with no automatic deletion. After a
+restart, Paste Last recovers raw text from the log. If the app loses focus
+or cannot verify the field, paste manually. Undo cleanup requires the
+original text and a field that supports Accessibility selection. If it
+cannot verify the text, use Paste Last Raw instead.
+
 ## Music and Workflowy
 
 Hold Control-Option-Command and press L to favorite the current track,
@@ -128,7 +166,7 @@ types a command into the draft or presses Return or Escape.
 ## Bluetooth foot pedals
 
 Set the Bluetooth Music Pedal to Page Up / Page Down mode. Automation maps
-the left pedal to F16 and the right to F5 (Aqua Voice). It targets only the
+the left pedal to F16 (Send) and the right to F5 (Dictate). It targets only the
 Bluetooth keyboard service with the matching product name and IDs 04e8:7021.
 It leaves Page Up and Page Down on other keyboards alone.
 
