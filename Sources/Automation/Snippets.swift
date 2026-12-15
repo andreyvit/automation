@@ -1,6 +1,6 @@
 import Foundation
 
-struct Snippet: Decodable {
+struct Snippet: Decodable, Equatable {
     let trigger: String
     let name: String
     let text: String
@@ -85,25 +85,31 @@ enum Snippets {
         .init(";hotfr", "Hotfix running", "🔥💉:immolator:"),
     ]
 
-    // Personal prompts stay outside the public repository.
-    static let coding: [Snippet] = {
-        let url = VoiceProvider.configuration.appending(path: "Coding.json")
-        guard let data = try? Data(contentsOf: url) else { return [] }
-        return (try? JSONDecoder().decode([Snippet].self, from: data)) ?? []
-    }()
+    static let changed = Notification.Name("Automation.snippetsChanged")
+    private static let directory = VoiceProvider.configuration.appending(path: "Snippets")
+    private static let reader = DispatchQueue(label: "Automation.snippets", qos: .utility)
+    private static var personal = PersonalSnippets.load(from: directory)
+    static var coding: [Snippet] { personal.coding }
+    static var forms: [Snippet] { personal.forms }
+
+    // Called by the existing two-second app timer. Read off the keyboard event loop.
+    static func refresh() {
+        let previous = personal
+        reader.async {
+            let next = PersonalSnippets.load(from: directory, previous: previous)
+            guard next != previous else { return }
+            DispatchQueue.main.async {
+                guard personal == previous else { return }
+                personal = next
+                NotificationCenter.default.post(name: changed, object: nil)
+            }
+        }
+    }
 
     static let formLabels = [
         ("eemm", "Personal email"), ("eedm", "Personal alias today"),
         ("eemb", "Work email"), ("eedb", "Work alias today"), ("eemB", "Test login")
     ]
-
-    static let forms: [Snippet] = {
-        guard Bundle.main.bundleIdentifier == "com.andreyvit.Automation" else { return [] }
-        let url = VoiceProvider.configuration.appending(path: "Forms.json")
-        guard let data = try? Data(contentsOf: url),
-              let fields = try? JSONDecoder().decode([String: String].self, from: data) else { return [] }
-        return formLabels.compactMap { key, name in fields[key].map { Snippet(key, name, $0) } }
-    }()
 
     static func sections(formKeys: Set<String>) -> [ShortcutSection] {
         func group(_ title: String, _ icon: String, _ items: [Snippet]) -> ShortcutSection {
@@ -120,5 +126,32 @@ enum Snippets {
             group("Commit messages", "arrow.triangle.branch", commits),
             group("Symbols", "face.smiling", symbols)
         ].filter { !$0.rows.isEmpty }
+    }
+}
+
+struct PersonalSnippets: Equatable {
+    var coding: [Snippet] = []
+    var forms: [Snippet] = []
+
+    static func load(from directory: URL, previous: Self = Self(),
+                     includeForms: Bool = Bundle.main.bundleIdentifier == "com.andreyvit.Automation") -> Self {
+        // Reopen by path so atomic editor saves and pCloud replacements work.
+        // A malformed file keeps its last good values independently of the other file.
+        func read<T: Decodable>(_ file: String, fallback: [Snippet], decode: (T) -> [Snippet]) -> [Snippet] {
+            do {
+                let data = try Data(contentsOf: directory.appending(path: file))
+                return decode(try JSONDecoder().decode(T.self, from: data))
+            } catch CocoaError.fileReadNoSuchFile {
+                return []
+            } catch {
+                return fallback
+            }
+        }
+        let coding = read("Coding.json", fallback: previous.coding) { (items: [Snippet]) in items }
+        guard includeForms else { return Self(coding: coding) }
+        let forms = read("Forms.json", fallback: previous.forms) { (fields: [String: String]) in
+            Snippets.formLabels.compactMap { key, name in fields[key].map { Snippet(key, name, $0) } }
+        }
+        return Self(coding: coding, forms: forms)
     }
 }

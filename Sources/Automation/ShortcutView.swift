@@ -114,6 +114,9 @@ struct ShortcutView: View {
                 sections = ShortcutCatalog.sections
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: Snippets.changed)) { _ in
+            sections = ShortcutCatalog.sections
+        }
         .onExitCommand {
             if !search.isEmpty { search = "" }
             else if topic != .all { topic = .all }

@@ -61,6 +61,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refresh() {
+        Snippets.refresh()
         keyboard.voiceKeys.refresh()
         let mic = AVCaptureDevice.authorizationStatus(for: .audio)
         if setup.microphone != mic { setup.microphone = mic }

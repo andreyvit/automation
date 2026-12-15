@@ -40,8 +40,7 @@ then closes the window. The search box never expands snippets.
 Put a Function API key with both Transcription and Dictation permissions in
 `~/.secrets/Function.key`. Store each key as plain text in its own file
 (mode 0600). Automation reads these files directly without a password manager.
-Move existing dictionary and snippet JSON files from `~/Library/Application Support/Automation/`
-to `~/.secrets/Automation/` before upgrading. Leave other app data in place.
+Automation rereads both dictionaries at the start of each recording.
 The optional `~/.secrets/Automation/Dictionary.json`
 contains a JSON array of spelling hints. Telegram, Messages, WhatsApp and Signal also load
 RussianMessengerDictionary.json from the same folder and enable automatic detection of
@@ -168,9 +167,10 @@ boundary. Add `boundary: false` to match inside words. Date templates
 use ICU patterns, for example `%ICUDateTime%yyyy-MM-dd%`.
 
 Private text lives in two optional UTF-8 files under
-`~/.secrets/Automation/`. Edit them and relaunch the
-app. Keep both files outside the repository, with directory mode 700
-and file mode 600.
+`~/.secrets/Automation/Snippets/`. Move existing Coding.json and Forms.json here
+when upgrading. Automation refreshes expansion and the shortcut board every two
+seconds. Invalid JSON keeps the last valid entries until the next valid edit.
+Deleting a file clears its snippets. Keep directories at mode 700 and files at 600.
 
 - `Coding.json` contains an array of records. Example below. Set
   `"wordOnly": true` to require a word boundary.

@@ -39,8 +39,24 @@ struct TriggerMatcher {
 }
 
 final class Expansion {
-    private var matcher = TriggerMatcher(Snippets.dates + Snippets.commits + Snippets.symbols +
-                                         Snippets.coding + Snippets.forms)
+    private var matcher = TriggerMatcher([])
+    private var observer: NSObjectProtocol?
+
+    init() {
+        reload()
+        observer = NotificationCenter.default.addObserver(forName: Snippets.changed, object: nil,
+                                                           queue: .main) { [weak self] _ in self?.reload() }
+    }
+
+    deinit {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    private func reload() {
+        matcher = TriggerMatcher(Snippets.dates + Snippets.commits + Snippets.symbols +
+                                 Snippets.coding + Snippets.forms)
+    }
+
     private var lastPID: pid_t?
     private var lastTime: CGEventTimestamp = 0
     private static let marker: Int64 = 0x4155544F534E4950

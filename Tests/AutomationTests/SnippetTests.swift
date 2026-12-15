@@ -37,3 +37,30 @@ final class SnippetTests: XCTestCase {
         XCTAssertTrue(rows?.allSatisfy { $0.detail.isEmpty } == true)
     }
 }
+
+extension SnippetTests {
+    func testReloadAfterReplacementInvalidEditAndDeletion() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let coding = dir.appending(path: "Coding.json")
+        let forms = dir.appending(path: "Forms.json")
+        var state = PersonalSnippets()
+        func reload() { state = .load(from: dir, previous: state, includeForms: true) }
+        try Data(#"[{"trigger":"abc","name":"Test","text":"one"}]"#.utf8).write(to: coding)
+        try Data(#"{"eemm":"first"}"#.utf8).write(to: forms)
+        reload()
+        XCTAssertEqual(state.coding.first?.text, "one")
+        XCTAssertEqual(state.forms.first?.text, "first")
+        try Data("[".utf8).write(to: coding)
+        try Data(#"{"eemm":"second"}"#.utf8).write(to: forms, options: .atomic)
+        reload()
+        XCTAssertEqual(state.coding.first?.text, "one")
+        XCTAssertEqual(state.forms.first?.text, "second")
+        try Data(#"[{"trigger":"abc","name":"Test","text":"two"}]"#.utf8).write(to: coding, options: .atomic)
+        try FileManager.default.removeItem(at: forms)
+        reload()
+        XCTAssertEqual(state.coding.first?.text, "two")
+        XCTAssertTrue(state.forms.isEmpty)
+    }
+}
