@@ -5,7 +5,6 @@ import OSLog
 
 /// Only the main thread owns the gesture, target and HUD. Audio never waits for them.
 final class Dictation {
-    static let directory = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Application Support/Automation")
     private let audio = DispatchQueue(label: "Automation.capture", qos: .userInteractive)
     private let disk = DispatchQueue(label: "Automation.archive")
     private let capture = VoiceCapture()
@@ -152,7 +151,7 @@ final class Dictation {
         let plan = VoicePlan(bundleID: app?.bundleIdentifier ?? "", name: app?.localizedName ?? "")
         let polish = plan.polish
         let mode: TranscriptMode = plan.primary == .zoom ? .selected() : .hidden
-        let terms = plan.terms(in: Self.directory)
+        let terms = plan.terms(in: VoiceProvider.configuration)
         let s = Session(plan: plan)
         s.protected = Set(terms.compactMap { $0.split(separator: " ").first?.lowercased() })
         s.commandHeld = commandHeld

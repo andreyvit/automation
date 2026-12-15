@@ -87,8 +87,7 @@ enum Snippets {
 
     // Personal prompts stay outside the public repository.
     static let coding: [Snippet] = {
-        let url = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/Automation/Coding.json")
+        let url = VoiceProvider.configuration.appending(path: "Coding.json")
         guard let data = try? Data(contentsOf: url) else { return [] }
         return (try? JSONDecoder().decode([Snippet].self, from: data)) ?? []
     }()
@@ -100,8 +99,7 @@ enum Snippets {
 
     static let forms: [Snippet] = {
         guard Bundle.main.bundleIdentifier == "com.andreyvit.Automation" else { return [] }
-        let url = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/Automation/Forms.json")
+        let url = VoiceProvider.configuration.appending(path: "Forms.json")
         guard let data = try? Data(contentsOf: url),
               let fields = try? JSONDecoder().decode([String: String].self, from: data) else { return [] }
         return formLabels.compactMap { key, name in fields[key].map { Snippet(key, name, $0) } }

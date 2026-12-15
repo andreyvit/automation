@@ -40,7 +40,9 @@ then closes the window. The search box never expands snippets.
 Put a Function API key with both Transcription and Dictation permissions in
 `~/.secrets/Function.key`. Store each key as plain text in its own file
 (mode 0600). Automation reads these files directly without a password manager.
-The optional `~/Library/Application Support/Automation/Dictionary.json`
+Move existing dictionary and snippet JSON files from `~/Library/Application Support/Automation/`
+to `~/.secrets/Automation/` before upgrading. Leave other app data in place.
+The optional `~/.secrets/Automation/Dictionary.json`
 contains a JSON array of spelling hints. Telegram, Messages, WhatsApp and Signal also load
 RussianMessengerDictionary.json from the same folder and enable automatic detection of
 the language for both raw and polished text. Slack and other apps keep
@@ -166,7 +168,7 @@ boundary. Add `boundary: false` to match inside words. Date templates
 use ICU patterns, for example `%ICUDateTime%yyyy-MM-dd%`.
 
 Private text lives in two optional UTF-8 files under
-`~/Library/Application Support/Automation/`. Edit them and relaunch the
+`~/.secrets/Automation/`. Edit them and relaunch the
 app. Keep both files outside the repository, with directory mode 700
 and file mode 600.
 

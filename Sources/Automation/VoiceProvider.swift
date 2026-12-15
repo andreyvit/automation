@@ -14,10 +14,11 @@ enum VoiceProvider: String, CaseIterable, Sendable {
     case zoom = "Zoom"
     case elevenLabs = "ElevenLabs"
     case function = "Function"
-
     case aqua = "Aqua Voice"
 
     static let secrets = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".secrets")
+
+    static let configuration = secrets.appending(path: "Automation")
 
     func keyURL(in directory: URL = VoiceProvider.secrets) -> URL {
         directory.appending(path: self == .aqua ? "Aqua.key" : rawValue + ".key")
