@@ -45,8 +45,7 @@ The optional `~/.secrets/Automation/Dictionary.json`
 contains a JSON array of spelling hints. Telegram, Messages, WhatsApp and Signal also load
 RussianMessengerDictionary.json from the same folder and enable automatic detection of
 the language for both raw and polished text. Slack and other apps keep
-English and the base dictionary only. Allow microphone access from the shortcut board, then quit Aqua
-Voice. Opening Aqua Voice again hands voice shortcuts back to it.
+English and the base dictionary only. Allow microphone access from the shortcut board. The standalone Aqua Voice app is unnecessary.
 
 | Action | Keyboard | Mouse |
 | --- | --- | --- |
@@ -168,8 +167,7 @@ use ICU patterns, for example `%ICUDateTime%yyyy-MM-dd%`.
 
 Private text lives in two optional UTF-8 files under
 `~/.secrets/Automation/Snippets/`. Move existing Coding.json and Forms.json here
-when upgrading. Automation refreshes expansion and the shortcut board every two
-seconds. Invalid JSON keeps the last valid entries until the next valid edit.
+when upgrading. Automation uses macOS FSEvents to refresh expansion and the shortcut board on save. Invalid JSON keeps the last valid entries until the next valid edit.
 Deleting a file clears its snippets. Keep directories at mode 700 and files at 600.
 
 - `Coding.json` contains an array of records. Example below. Set

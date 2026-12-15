@@ -33,6 +33,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let panels = Panels()
     private let pedals = Pedals()
     private let skills = SkillSync()
+    private lazy var configuration = ConfigurationEvents { [weak self] snippets, key in
+        if snippets { Snippets.refresh() }
+        if key { self?.refreshVoiceKeys() }
+    }
     private let t3 = T3Controller()
     private let queue = DispatchQueue(label: "Automation.T3", qos: .userInitiated)
     private let log = Logger(subsystem: "com.andreyvit.Automation", category: "Commands")
@@ -49,30 +53,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         _ = VoiceRules.handlers
         keyboard.toggleBoard = { [weak self] in self?.setup.toggleBoard() }
         keyboard.send = { [weak self] in self?.send($0) }
+        keyboard.tapFailed = { [weak self] in self?.refresh() }
+        configuration.start()
+        dictationKey.start()
+        observeLifecycle()
         refresh()
         if !setup.trusted || !UserDefaults.standard.bool(forKey: "onboarded") {
             setup.show()
             UserDefaults.standard.set(true, forKey: "onboarded")
         }
-        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.refresh() }
-        panels.start { [weak self] image, index in self?.deck.setImage(image, at: index) }
+        deck.connectionChanged = { [weak self] connected in
+            guard let self else { return }
+            if connected {
+                panels.start { [weak self] image, index in self?.deck.setImage(image, at: index) }
+            } else { panels.stop() }
+        }
         deck.start()
         pedals.start()
         skills.start()
-        log.notice("Started. Accessibility \(self.setup.trusted), keyboard \(self.setup.listening)")
+        log.notice("Started. Accessibility \(self.setup.trusted), keyboard \(self.setup.listening), voice shortcuts \(self.keyboard.voiceKeys.available)")
+    }
+
+    private func observeLifecycle() {
+        let workspace = NSWorkspace.shared.notificationCenter
+        for event in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification,
+                      NSWorkspace.didDeactivateApplicationNotification] {
+            workspace.addObserver(forName: event, object: nil, queue: .main) { [weak self] note in
+                if event == NSWorkspace.didDeactivateApplicationNotification {
+                    let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                    guard app?.bundleIdentifier == "com.apple.systempreferences" else { return }
+                }
+                self?.refresh()
+                if event == NSWorkspace.didWakeNotification { self?.dictationKey.reconnect() }
+            }
+        }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) { refresh() }
+
+    private func refreshVoiceKeys() {
+        keyboard.voiceKeys.refresh()
+        dictationKey.refresh(enabled: setup.listening && keyboard.voiceKeys.available)
     }
 
     private func refresh() {
-        Snippets.refresh()
-        keyboard.voiceKeys.refresh()
         let mic = AVCaptureDevice.authorizationStatus(for: .audio)
         if setup.microphone != mic { setup.microphone = mic }
-        if setup.aqua != keyboard.voiceKeys.aqua { setup.aqua = keyboard.voiceKeys.aqua }
         let trusted = AXIsProcessTrusted()
         if setup.trusted != trusted { setup.trusted = trusted }
         let listening = trusted && keyboard.start()
-        dictationKey.refresh(enabled: listening && keyboard.voiceKeys.available)
         if setup.listening != listening { setup.listening = listening }
+        refreshVoiceKeys()
         let login = SMAppService.mainApp.status
         if login != setup.login { setup.login = login }
     }

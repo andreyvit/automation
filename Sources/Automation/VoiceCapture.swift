@@ -132,7 +132,9 @@ final class VoiceCaptureStream {
     private let onError: (String) -> Void
     private var closed = false // queue only
     private var watchdog: DispatchSourceTimer?
-    private var lastInput = DispatchTime.now()
+    private var formatListener: (AudioStreamID, AudioObjectPropertyListenerBlock)?
+    private var formatAddress = AudioObjectPropertyAddress(mSelector: kAudioStreamPropertyVirtualFormat,
+        mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
 
     init(format: AVAudioFormat, onAudio: @escaping (Data, Float) -> Void,
          onError: @escaping (String) -> Void) throws {
@@ -178,7 +180,7 @@ final class VoiceCaptureStream {
         queue.async {
             defer { self.available.signal() }
             guard !self.closed else { return }
-            self.lastInput = .now()
+            self.watchdog?.schedule(deadline: .now() + 1)
             self.convert(buffer)
         }
     }
@@ -186,14 +188,23 @@ final class VoiceCaptureStream {
     func watch(_ mic: VoiceMicrophone) {
         // Some drivers simply stop calling the IOProc on unplug.
         queue.sync {
-            lastInput = .now()
-            let timer = DispatchSource.makeTimerSource(queue: queue)
-            timer.schedule(deadline: .now() + 0.5, repeating: 0.5)
-            timer.setEventHandler { [weak self] in
+            let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
                 guard let self, !closed else { return }
-                if lastInput + 1 < .now() || (try? mic.format()) != converter.inputFormat {
-                    fail("\(mic.name) stopped delivering audio or changed format.")
+                if (try? mic.format()) != converter.inputFormat {
+                    fail("\(mic.name) changed format.")
                 }
+            }
+            if AudioObjectAddPropertyListenerBlock(mic.inputStream, &formatAddress, queue, listener) == noErr {
+                formatListener = (mic.inputStream, listener)
+            }
+            // Check once after registration to close the gap since device selection.
+            guard (try? mic.format()) == converter.inputFormat else {
+                return fail("\(mic.name) changed format or disconnected.")
+            }
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now() + 1)
+            timer.setEventHandler { [weak self] in
+                self?.fail("\(mic.name) stopped delivering audio.")
             }
             watchdog = timer
             timer.resume()
@@ -204,6 +215,10 @@ final class VoiceCaptureStream {
     /// signal end of stream to recover the sample rate converter's final frames.
     func finish(stopStatus: OSStatus = noErr) {
         queue.sync {
+            if let (id, listener) = formatListener {
+                AudioObjectRemovePropertyListenerBlock(id, &formatAddress, queue, listener)
+                formatListener = nil
+            }
             watchdog?.cancel()
             watchdog = nil
             guard !closed else { return }

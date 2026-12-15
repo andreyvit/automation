@@ -5,6 +5,7 @@ import os
 /// One AKP03E rev 2. Call on main. Images and USB traffic run on a serial queue.
 final class Deck {
     private let io = DeckIO()
+    var connectionChanged: ((Bool) -> Void)?
     private let onEvent: (DeckEvent) -> Void
     private var observers: [NSObjectProtocol] = []
     private var power = DeckPower()
@@ -29,6 +30,7 @@ final class Deck {
     private func setAwake(_ awake: Bool) {
         generation += 1
         guard awake else {
+            connectionChanged?(false)
             io.queue.async { [io] in io.close() }
             return
         }
@@ -38,7 +40,14 @@ final class Deck {
                 self.onEvent(event)
             }
         }
+        let connection: (Bool) -> Void = { [weak self, generation] connected in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == generation else { return }
+                self.connectionChanged?(connected)
+            }
+        }
         io.queue.async { [io] in
+            io.connection = connection
             io.onEvent = deliver
             io.connect()
         }
@@ -87,6 +96,7 @@ struct DeckPower {
 private final class DeckIO {
     let queue = DispatchQueue(label: "Automation.Deck", qos: .userInitiated)
     var onEvent: ((DeckEvent) -> Void)?
+    var connection: ((Bool) -> Void)?
     private let log = Logger(subsystem: "com.andreyvit.Automation", category: "Deck")
     private var manager: IOHIDManager?
     private var device: IOHIDDevice?
@@ -168,6 +178,7 @@ private final class DeckIO {
         do { try display.initialize(write: write) }
         catch { return failed(error) }
         log.notice("AKP03E initialized")
+        connection?(true)
 
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 30, repeating: 30, leeway: .seconds(1))
@@ -181,6 +192,7 @@ private final class DeckIO {
     }
 
     private func detached() {
+        if device != nil { connection?(false) }
         keepAlive?.cancel()
         keepAlive = nil
         device = nil

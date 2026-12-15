@@ -21,11 +21,55 @@ final class DictationKey {
         return rows.filter { $0 != mapping }
     }
 
+    private var enabled = false // main queue
+    private var port: IONotificationPortRef?
+    private var iterator: io_iterator_t = 0
+    private var pending: DispatchWorkItem?
+
+    func start() {
+        guard let port = IONotificationPortCreate(kIOMainPortDefault) else { return }
+        self.port = port
+        let status = IOServiceAddMatchingNotification(port, kIOFirstMatchNotification,
+            IOServiceMatching("IOHIDEventService"), { context, iterator in
+                let owner = Unmanaged<DictationKey>.fromOpaque(context!).takeUnretainedValue()
+                owner.drain(iterator)
+                owner.reconnect()
+            }, Unmanaged.passUnretained(self).toOpaque(), &iterator)
+        guard status == KERN_SUCCESS else {
+            log.error("Cannot watch keyboard services")
+            return
+        }
+        drain(iterator)
+        IONotificationPortSetDispatchQueue(port, .main)
+    }
+
+    private func drain(_ iterator: io_iterator_t) {
+        while case let service = IOIteratorNext(iterator), service != 0 { IOObjectRelease(service) }
+    }
+
+    func reconnect() {
+        // Give newly matched services time to appear in the HID event client.
+        pending?.cancel()
+        guard enabled else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, enabled else { return }
+            queue.async { self.apply(true) }
+        }
+        pending = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+
     func refresh(enabled: Bool) {
+        guard self.enabled != enabled else { return }
+        self.enabled = enabled
         queue.async { self.apply(enabled) }
     }
 
     func stop() {
+        enabled = false
+        pending?.cancel()
+        if let port { IONotificationPortDestroy(port); self.port = nil }
+        if iterator != 0 { IOObjectRelease(iterator); iterator = 0 }
         queue.sync { apply(false) }
     }
 

@@ -82,12 +82,9 @@ final class VoiceKeys {
         up >= down && up - down < 300_000_000
     }
     private(set) var available = false
-    private(set) var aqua = false
 
-    func refresh() {
-        aqua = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.electron.aqua-voice").isEmpty
-        available = !aqua
-            && FileManager.default.isReadableFile(atPath: VoiceProvider.function.keyURL().path)
+    func refresh(key: URL = VoiceProvider.function.keyURL()) {
+        available = FileManager.default.isReadableFile(atPath: key.path)
     }
 
     func reset() {

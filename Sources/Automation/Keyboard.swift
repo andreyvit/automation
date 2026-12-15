@@ -25,6 +25,7 @@ final class Keyboard {
     var toggleBoard: () -> Void = {}
     let voiceKeys = VoiceKeys()
     private let expansion = Expansion()
+    var tapFailed: (() -> Void)?
     private let appCommands = AppCommands()
     private let switcher = AppSwitcher()
     private var tap: CFMachPort?
@@ -53,7 +54,7 @@ final class Keyboard {
             expansion.reset()
             held.removeAll()
             voiceKeys.reset()
-            _ = start()
+            if !start() { DispatchQueue.main.async { [weak self] in self?.tapFailed?() } }
             return false
         }
         if type == .scrollWheel { return voiceKeys.consumeScroll(event) }

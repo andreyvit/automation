@@ -27,7 +27,14 @@ extension ShortcutSection {
     }
 }
 
+private struct DateFrame: PreferenceKey {
+    static let defaultValue = CGRect.zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
+}
+
 struct ShortcutView: View {
+    let boardVisible: Bool
+    @State private var dateVisible = false
     @State private var sections = ShortcutCatalog.sections
     @State private var search = ""
     @State private var topic = AtlasTopic.all
@@ -74,31 +81,37 @@ struct ShortcutView: View {
             .frame(height: 56)
             Divider()
             GeometryReader { geometry in
-                if topic == .voice {
-                    HStack(alignment: .top, spacing: 12) {
-                        if let shortcuts = visible.first {
-                            AtlasCard(section: shortcuts, lanes: 1)
-                                .frame(width: 340)
+                Group {
+                    if topic == .voice {
+                        HStack(alignment: .top, spacing: 12) {
+                            if let shortcuts = visible.first {
+                                AtlasCard(section: shortcuts, lanes: 1)
+                                    .frame(width: 340)
+                            }
+                            VoiceHistoryView(search: search, boardVisible: boardVisible)
                         }
-                        VoiceHistoryView(search: search)
-                    }
-                    .padding(14)
-                } else if visible.isEmpty {
-                    ContentUnavailableView {
-                        Label("No matching shortcuts", systemImage: "magnifyingglass")
-                    } actions: {
-                        Button("Show all shortcuts") {
-                            topic = .all
-                            search = ""
+                        .padding(14)
+                    } else if visible.isEmpty {
+                        ContentUnavailableView {
+                            Label("No matching shortcuts", systemImage: "magnifyingglass")
+                        } actions: {
+                            Button("Show all shortcuts") {
+                                topic = .all
+                                search = ""
+                            }
                         }
+                    } else {
+                        ScrollView {
+                            AtlasBoard(sections: visible, topic: topic, filtering: !search.isEmpty,
+                                       count: geometry.size.width >= 1130 ? 4 : 3)
+                                .padding(14)
+                        }
+                        .coordinateSpace(name: "boardViewport")
+                        .id([topic.rawValue, search])
                     }
-                } else {
-                    ScrollView {
-                        AtlasBoard(sections: visible, topic: topic, filtering: !search.isEmpty,
-                                   count: geometry.size.width >= 1130 ? 4 : 3)
-                            .padding(14)
-                    }
-                    .id([topic.rawValue, search])
+                }
+                .onPreferenceChange(DateFrame.self) { frame in
+                    dateVisible = !frame.isEmpty && CGRect(origin: .zero, size: geometry.size).intersects(frame)
                 }
             }
             .background {
@@ -107,15 +120,21 @@ struct ShortcutView: View {
                     .background(Color.black.opacity(0.17))
             }
         }
-        .task {
+        .task(id: boardVisible && dateVisible) {
+            guard boardVisible && dateVisible else { return }
             while !Task.isCancelled {
+                if let index = sections.firstIndex(where: { $0.title == "Date & time" }) {
+                    sections[index] = Snippets.dateSection
+                }
                 let remaining = 60 - Date().timeIntervalSince1970.truncatingRemainder(dividingBy: 60)
                 do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
-                sections = ShortcutCatalog.sections
             }
         }
+        .onChange(of: boardVisible) { _, visible in
+            if visible { sections = ShortcutCatalog.sections }
+        }
         .onReceive(NotificationCenter.default.publisher(for: Snippets.changed)) { _ in
-            sections = ShortcutCatalog.sections
+            if boardVisible { sections = ShortcutCatalog.sections }
         }
         .onExitCommand {
             if !search.isEmpty { search = "" }
@@ -259,6 +278,14 @@ private struct AtlasBoard: View {
                 VStack(spacing: 12) {
                     ForEach(groups[index], id: \.title) { section in
                         AtlasCard(section: section, lanes: wide ? 2 : 1)
+                            .background {
+                                if section.title == "Date & time" {
+                                    GeometryReader { proxy in
+                                        Color.clear.preference(key: DateFrame.self,
+                                            value: proxy.frame(in: .named("boardViewport")))
+                                    }
+                                }
+                            }
                     }
                 }
                 .frame(maxWidth: .infinity)

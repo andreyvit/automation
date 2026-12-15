@@ -9,6 +9,14 @@ final class VoiceHUD {
     private var animation: Task<Void, Never>?
     private var dismissal: Task<Void, Never>?
 
+    private var visibilityObserver: NSObjectProtocol?
+
+    init() {
+        visibilityObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didChangeOcclusionStateNotification, object: panel, queue: .main
+        ) { [weak self] _ in self?.updateAnimation() }
+    }
+
     func caption(_ text: String) {
         if mode == .split { split.update(text) }
     }
@@ -33,6 +41,16 @@ final class VoiceHUD {
         view.peak = 0
         view.bars = Array(repeating: 0, count: view.barCount)
         show()
+        updateAnimation()
+    }
+
+    private func updateAnimation() {
+        animation?.cancel()
+        guard panel.isVisible, panel.occlusionState.contains(.visible) else { return }
+        switch view.state {
+        case .hidden, .message: return
+        case .recording, .processing: break
+        }
         animation = Task { [weak view] in
             while !Task.isCancelled, view != nil {
                 view?.tick()

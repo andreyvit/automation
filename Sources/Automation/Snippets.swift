@@ -92,14 +92,14 @@ enum Snippets {
     static var coding: [Snippet] { personal.coding }
     static var forms: [Snippet] { personal.forms }
 
-    // Called by the existing two-second app timer. Read off the keyboard event loop.
+    // FSEvents can arrive while another read is in flight. Apply snapshots in order.
     static func refresh() {
         let previous = personal
         reader.async {
             let next = PersonalSnippets.load(from: directory, previous: previous)
-            guard next != previous else { return }
+
             DispatchQueue.main.async {
-                guard personal == previous else { return }
+                guard personal != next else { return }
                 personal = next
                 NotificationCenter.default.post(name: changed, object: nil)
             }
@@ -111,14 +111,17 @@ enum Snippets {
         ("eemb", "Work email"), ("eedb", "Work alias today"), ("eemB", "Test login")
     ]
 
+    static var dateSection: ShortcutSection { group("Date & time", "calendar", dates) }
+
+    private static func group(_ title: String, _ icon: String, _ items: [Snippet]) -> ShortcutSection {
+        .init(title: title, icon: icon, rows: items.map {
+            .init(name: $0.name, keys: $0.trigger, detail: $0.expanded().replacingOccurrences(of: "\t", with: " ⇥ "))
+        })
+    }
+
     static func sections(formKeys: Set<String>) -> [ShortcutSection] {
-        func group(_ title: String, _ icon: String, _ items: [Snippet]) -> ShortcutSection {
-            .init(title: title, icon: icon, rows: items.map {
-                .init(name: $0.name, keys: $0.trigger, detail: $0.expanded().replacingOccurrences(of: "\t", with: " ⇥ "))
-            })
-        }
         return [
-            group("Date & time", "calendar", dates),
+            dateSection,
             .init(title: "Form fills", icon: "lock.fill", rows: formLabels.compactMap { key, name in
                 formKeys.contains(key) ? .init(name: name, keys: key, detail: "") : nil
             }),

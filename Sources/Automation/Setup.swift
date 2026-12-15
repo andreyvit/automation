@@ -4,19 +4,26 @@ import ServiceManagement
 import SwiftUI
 
 final class Setup: ObservableObject {
+    static let microphoneChanged = Notification.Name("Automation.microphoneChanged")
     @Published var trusted = AXIsProcessTrusted()
     @Published var listening = false
     @Published var login = SMAppService.mainApp.status
     @Published var microphone = AVCaptureDevice.authorizationStatus(for: .audio)
-    @Published var aqua = false
     @Published var error: String?
+    @Published private(set) var boardVisible = false
+    private var visibilityObserver: NSObjectProtocol?
     private var window: NSWindow?
+
+    private func updateVisibility() {
+        boardVisible = window?.isVisible == true && window?.occlusionState.contains(.visible) == true
+    }
 
     private var previousApp: NSRunningApplication?
 
     func toggleBoard() {
         if let window, window.isKeyWindow {
             window.orderOut(nil)
+            updateVisibility()
             if let previousApp, !previousApp.isTerminated { previousApp.activate() }
             self.previousApp = nil
         } else {
@@ -28,7 +35,7 @@ final class Setup: ObservableObject {
         if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != getpid() {
             previousApp = front
         }
-        if window?.isVisible != true {
+        if window == nil {
             let host = NSHostingController(rootView: SetupView(state: self))
             host.sizingOptions = []
             host.safeAreaRegions = []
@@ -48,9 +55,13 @@ final class Setup: ObservableObject {
             panel.isReleasedWhenClosed = false
             panel.center()
             window = panel
+            visibilityObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification, object: panel, queue: .main
+            ) { [weak self] _ in self?.updateVisibility() }
         }
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
+        updateVisibility()
     }
 
     func setLogin(_ enabled: Bool) {
@@ -98,7 +109,10 @@ private struct SetupView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ShortcutView()
+            ShortcutView(boardVisible: state.boardVisible)
+                .onReceive(NotificationCenter.default.publisher(for: Setup.microphoneChanged)) { _ in
+                    state.microphone = AVCaptureDevice.authorizationStatus(for: .audio)
+                }
             if !state.trusted {
                 HStack(spacing: 10) {
                     Image(systemName: "lock.fill").foregroundStyle(.orange)
@@ -181,7 +195,9 @@ private struct SetupView: View {
             if state.microphone != .authorized {
                 Button("Allow microphone", systemImage: "mic") {
                     if state.microphone == .notDetermined {
-                        AVCaptureDevice.requestAccess(for: .audio) { _ in }
+                        AVCaptureDevice.requestAccess(for: .audio) { _ in
+                            DispatchQueue.main.async { state.microphone = AVCaptureDevice.authorizationStatus(for: .audio) }
+                        }
                     } else {
                         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!)
                     }
@@ -189,10 +205,9 @@ private struct SetupView: View {
                 .buttonStyle(.plain).foregroundStyle(Atlas.blue)
             } else {
                 ViewThatFits {
-                    Label(state.aqua ? "Aqua Voice active" : "Mic allowed", systemImage: "mic").fixedSize()
+                    Label("Mic allowed", systemImage: "mic").fixedSize()
                     Image(systemName: "mic")
                 }
-                    .help("Automation yields dictation keys while Aqua Voice is open.")
             }
             if state.trusted {
                 HStack(spacing: 6) {

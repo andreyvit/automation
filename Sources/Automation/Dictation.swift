@@ -142,7 +142,10 @@ final class Dictation {
         case .authorized: break
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .audio) { ok in
-                DispatchQueue.main.async { self.hud.message(ok ? "Ready · press Dictate" : "Mic access denied", error: !ok) }
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(name: Setup.microphoneChanged, object: nil)
+                    self.hud.message(ok ? "Ready · press Dictate" : "Mic access denied", error: !ok)
+                }
             }
             return
         default: return hud.message("Allow mic in Settings", error: true)

@@ -9,7 +9,7 @@ final class SkillSync {
     private let fm = FileManager.default
     private let queue = DispatchQueue(label: "Automation.skills", qos: .utility)
     private let log = Logger(subsystem: "com.andreyvit.Automation", category: "Skills")
-    private var stream: FSEventStreamRef?
+    private var stream: FileEvents?
     private var watched = Set<String>()
     private var interests = Set<String>()
     private var pending = false
@@ -21,16 +21,7 @@ final class SkillSync {
     }
 
     func start() { queue.async { self.update() } }
-    func stop() { queue.sync { close() } }
-
-    private func close() {
-        if let stream {
-            FSEventStreamStop(stream)
-            FSEventStreamInvalidate(stream)
-            FSEventStreamRelease(stream)
-            self.stream = nil
-        }
-    }
+    func stop() { queue.sync { stream = nil } }
 
     private func link(_ url: URL) -> String? {
         try? fm.destinationOfSymbolicLink(atPath: url.path)
@@ -146,7 +137,6 @@ final class SkillSync {
     }
 
     private func changed(_ path: String, flags: FSEventStreamEventFlags) {
-        guard flags & UInt32(kFSEventStreamEventFlagHistoryDone) == 0 else { return }
         let reset = flags & UInt32(kFSEventStreamEventFlagRootChanged | kFSEventStreamEventFlagMustScanSubDirs) != 0
         guard !pending, reset || interests.contains(where: {
             path == $0 || path.hasPrefix($0 + "/") || $0.hasPrefix(path + "/")
@@ -159,33 +149,11 @@ final class SkillSync {
         }
     }
 
-    private final class Owner {
-        weak var value: SkillSync?
-        init(_ value: SkillSync) { self.value = value }
-    }
-
     private func watch(since: FSEventStreamEventId) {
-        let owner = Owner(self)
-        var context = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(owner).toOpaque(),
-            retain: { _ = Unmanaged<Owner>.fromOpaque($0!).retain(); return $0 },
-            release: { Unmanaged<Owner>.fromOpaque($0!).release() }, copyDescription: nil)
-        let flags = UInt32(kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagWatchRoot)
-        let next = withExtendedLifetime(owner) {
-            FSEventStreamCreate(nil, { _, info, count, paths, flags, _ in
-                guard let sync = Unmanaged<Owner>.fromOpaque(info!).takeUnretainedValue().value else { return }
-                let names = paths.assumingMemoryBound(to: UnsafePointer<CChar>.self)
-                for i in 0..<count { sync.changed(String(cString: names[i]), flags: flags[i]) }
-            }, &context, Array(watched) as CFArray, since, 0.15, flags)
-        }
-        guard let next else { log.error("Cannot create skill watcher"); return }
-        FSEventStreamSetDispatchQueue(next, queue)
-        guard FSEventStreamStart(next) else {
-            FSEventStreamInvalidate(next)
-            FSEventStreamRelease(next)
-            log.error("Cannot start skill watcher")
-            return
-        }
-        close()
-        stream = next
+        if let next = FileEvents(paths: Array(watched), since: since, queue: queue, handler: { [weak self] in
+            self?.changed($0, flags: $1)
+        }) {
+            stream = next
+        } else { log.error("Cannot start skill watcher") }
     }
 }

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct VoiceHistoryView: View {
     let search: String
+    let boardVisible: Bool
     @State private var entries: [VoiceHistoryEntry]?
     @State private var revision = 0
     @State private var folderError = false
@@ -80,13 +81,14 @@ struct VoiceHistoryView: View {
                                                    startPoint: .topLeading, endPoint: .center)))
                 .overlay(shape.strokeBorder(.white.opacity(0.11)))
         }
-        .task(id: revision) {
+        .task(id: boardVisible ? revision : nil) {
+            guard boardVisible else { return }
             let recent = await Task.detached(priority: .utility) { VoiceArchive().recent(limit: 100) }.value
             guard !Task.isCancelled else { return }
             entries = recent
         }
         .onReceive(NotificationCenter.default.publisher(for: .voiceArchiveChanged)) { _ in
-            revision += 1
+            if boardVisible { revision += 1 }
         }
     }
 }
