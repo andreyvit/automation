@@ -32,6 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let dictationKey = DictationKey()
     private let panels = Panels()
     private let pedals = Pedals()
+    private let skills = SkillSync()
     private let t3 = T3Controller()
     private let queue = DispatchQueue(label: "Automation.T3", qos: .userInitiated)
     private let log = Logger(subsystem: "com.andreyvit.Automation", category: "Commands")
@@ -57,6 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panels.start { [weak self] image, index in self?.deck.setImage(image, at: index) }
         deck.start()
         pedals.start()
+        skills.start()
         log.notice("Started. Accessibility \(self.setup.trusted), keyboard \(self.setup.listening)")
     }
 

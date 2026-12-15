@@ -271,3 +271,25 @@ TalkingDuck.
 - Check device and command results with
   `log stream --predicate 'subsystem == "com.andreyvit.Automation"'`.
 - See `DeckProtocol.swift` for the protocol references and hardware revision.
+
+## Global agent skills
+
+Automation links each immediate child directory of `~/env/skills/` that contains
+`SKILL.md` into both `~/.agents/skills/` and `~/.claude/skills/`. A skill can
+itself be a symlink. To add an extra collection, symlink its directory into
+`~/env/skills.d/`. Relative targets work. Broken links are skipped until their
+targets appear. Discovery stops after one level.
+
+The primary folder wins name collisions. Extra collections follow in ascending
+link-name order. Console logs collisions under subsystem `com.andreyvit.Automation`,
+category `Skills`. Existing equivalent links stay in place. Only same-name links
+pointing directly through the absolute `~/env/skills/<name>` or
+`~/env/skills.d/<collection>/<name>` paths are managed. Removing a collection
+cleans up those links even after a restart. Unrelated entries, hidden names
+and Claude's `synced` folder are left alone.
+
+Automation reconciles at launch on a background queue. Native FSEvents then
+reports changes to the source directories and resolved targets. Missing
+directories are watched through their nearest existing ancestor. There is no
+scheduled scan. Destination-only edits are checked at the next source event
+or app launch. Agent apps may cache their own skill lists.
