@@ -85,8 +85,15 @@ enum T3Command {
     static func destination(_ command: String, choices: [String], current: Int) throws -> Int {
         guard choices.indices.contains(current) else { throw T3Error("No selected T3 option.") }
         switch command {
-        case "less", "slower": return max(0, current - 1)
-        case "more", "faster": return min(choices.count - 1, current + 1)
+        case "less", "more":
+            // Grok can list Extra High first. Keep the physical direction consistent.
+            let levels = ["Low": 0, "Medium": 1, "High": 2, "Extra High": 3, "XHigh": 3, "Extra": 3]
+            let ranks = choices.compactMap { levels[$0] }
+            let descending = (ranks.first ?? 0) > (ranks.last ?? 0)
+            let step = (command == "more") != descending ? 1 : -1
+            return min(choices.count - 1, max(0, current + step))
+        case "slower": return max(0, current - 1)
+        case "faster": return min(choices.count - 1, current + 1)
         case "toggle": return current == 0 ? choices.count - 1 : 0
         default:
             let names = command == "xhigh" ? ["Extra High", "Extra", "XHigh"] : [command.capitalized]

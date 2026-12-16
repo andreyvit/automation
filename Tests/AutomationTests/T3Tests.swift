@@ -38,6 +38,19 @@ final class T3Tests: XCTestCase {
         XCTAssertThrowsError(try T3Command.destination("low", choices: ["High", "Max"], current: 0))
     }
 
+    func testGrokEffortDirection() throws {
+        let grok = ["Extra High", "High Default", "Medium", "Low"].map(T3Command.optionName)
+        for levels in [grok, Array(grok.reversed())] {
+            for (index, level) in grok.enumerated() {
+                let current = try XCTUnwrap(levels.firstIndex(of: level))
+                let more = try T3Command.destination("more", choices: levels, current: current)
+                let less = try T3Command.destination("less", choices: levels, current: current)
+                XCTAssertEqual(levels[more], grok[max(0, index - 1)])
+                XCTAssertEqual(levels[less], grok[min(3, index + 1)])
+            }
+        }
+    }
+
     func testTriggerDetails() {
         let speed = ["Standard", "Fast", "Ultrafast"]
         let effort = ["Low", "Medium", "High", "Extra High", "Max"]
