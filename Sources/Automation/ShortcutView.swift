@@ -1,7 +1,8 @@
 import SwiftUI
 
 enum AtlasTopic: String, CaseIterable {
-    case all = "All", apps = "Apps", ai = "AI", controls = "Controls", snippets = "Snippets", voice = "Voice"
+    case all = "All", apps = "Apps", ai = "AI", controls = "Controls", snippets = "Snippets",
+         dictation = "Dictation", recordings = "Recordings"
 
     var shortcut: KeyEquivalent {
         switch self {
@@ -10,7 +11,8 @@ enum AtlasTopic: String, CaseIterable {
         case .ai: "3"
         case .controls: "4"
         case .snippets: "5"
-        case .voice: "6"
+        case .dictation: "6"
+        case .recordings: "7"
         }
     }
 }
@@ -19,7 +21,8 @@ extension ShortcutSection {
     var topic: AtlasTopic {
         switch title {
         case "App switching": .apps
-        case "Voice": .voice
+        case "Dictation": .dictation
+        case "Recording": .recordings
         case "AI model", "AI effort", "AI speed": .ai
         case "Date & time", "Form fills", "AI coding", "Commit messages", "Symbols": .snippets
         default: .controls
@@ -34,10 +37,13 @@ private struct DateFrame: PreferenceKey {
 
 struct ShortcutView: View {
     let boardVisible: Bool
+    let meetings: MeetingStore
+    @Binding var topic: AtlasTopic
     @State private var dateVisible = false
     @State private var sections = ShortcutCatalog.sections
+    // Set when snippets or installed apps change while hidden; the next show rebuilds once.
+    @State private var stale = false
     @State private var search = ""
-    @State private var topic = AtlasTopic.all
     @FocusState private var searching: Bool
 
     private var matches: [ShortcutSection] {
@@ -48,7 +54,7 @@ struct ShortcutView: View {
         return sections.compactMap { section in
             let rows = section.rows.filter { row in
                 let detail = section.title == "Form fills" ? "" : row.detail
-                let text = [section.title, section.title == "Voice" ? "dictation speech push-to-talk PTT" : "", row.name, row.keys, detail].joined(separator: " ")
+                let text = [section.title, section.title == "Dictation" ? "voice speech push-to-talk PTT" : "", row.name, row.keys, detail].joined(separator: " ")
                 return words.allSatisfy { word in
                     if section.topic == .snippets && word.hasPrefix(";") {
                         return row.keys.hasPrefix(word)
@@ -72,9 +78,10 @@ struct ShortcutView: View {
             HStack(spacing: 14) {
                 brand
                 Spacer(minLength: 0)
-                filters(results)
+                // Tabs and search claim width first; the brand name gives way at narrow widths.
+                filters(results).layoutPriority(1)
                 Spacer(minLength: 0)
-                searchField
+                searchField.layoutPriority(1)
             }
             .padding(.leading, 84)
             .padding(.trailing, 16)
@@ -82,7 +89,10 @@ struct ShortcutView: View {
             Divider()
             GeometryReader { geometry in
                 Group {
-                    if topic == .voice {
+                    if topic == .recordings {
+                        RecordingsView(meetings: meetings, search: search, boardVisible: boardVisible)
+                            .padding(14)
+                    } else if topic == .dictation {
                         HStack(alignment: .top, spacing: 12) {
                             if let shortcuts = visible.first {
                                 AtlasCard(section: shortcuts, lanes: 1)
@@ -131,16 +141,24 @@ struct ShortcutView: View {
             }
         }
         .onChange(of: boardVisible) { _, visible in
-            if visible { sections = ShortcutCatalog.sections }
+            if visible && stale { rebuild() }
         }
-        .onReceive(NotificationCenter.default.publisher(for: Snippets.changed)) { _ in
-            if boardVisible { sections = ShortcutCatalog.sections }
-        }
+        .onReceive(NotificationCenter.default.publisher(for: Snippets.changed)) { _ in invalidate() }
+        .onReceive(NotificationCenter.default.publisher(for: AppLookupCache.changed)) { _ in invalidate() }
         .onExitCommand {
             if !search.isEmpty { search = "" }
             else if topic != .all { topic = .all }
             else { NSApp.keyWindow?.performClose(nil) }
         }
+    }
+
+    private func invalidate() {
+        if boardVisible { rebuild() } else { stale = true }
+    }
+
+    private func rebuild() {
+        sections = ShortcutCatalog.sections
+        stale = false
     }
 
     private var brand: some View {
@@ -162,6 +180,14 @@ struct ShortcutView: View {
     }
 
     private func filters(_ results: [ShortcutSection]) -> some View {
+        // Seven tabs with counts overflow at the 870 px minimum width; drop counts before truncating names.
+        ViewThatFits(in: .horizontal) {
+            filterBar(results, counts: true)
+            filterBar(results, counts: false)
+        }
+    }
+
+    private func filterBar(_ results: [ShortcutSection], counts: Bool) -> some View {
         HStack(spacing: 2) {
             ForEach(AtlasTopic.allCases, id: \.self) { item in
                 let count = results.filter { item == .all || item == $0.topic }
@@ -171,11 +197,13 @@ struct ShortcutView: View {
                 } label: {
                     HStack(spacing: 5) {
                         Text(item.rawValue).font(.system(size: 12.5, weight: .semibold))
-                        Text("\(count)").monospacedDigit().font(.system(size: 11, weight: .medium))
-                            .opacity(topic == item ? 0.9 : 0.72)
+                        if counts {
+                            Text("\(count)").monospacedDigit().font(.system(size: 11, weight: .medium))
+                                .opacity(topic == item ? 0.9 : 0.72)
+                        }
                     }
                     .foregroundStyle(topic == item ? Atlas.blue : Atlas.secondary)
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, counts ? 10 : 9)
                     .frame(height: 27)
                     .background(topic == item ? Atlas.blue.opacity(0.16) : .clear, in: Capsule())
                     .contentShape(Capsule())
@@ -192,17 +220,33 @@ struct ShortcutView: View {
         .overlay(Capsule().strokeBorder(.white.opacity(0.065)))
     }
 
+    private var searchPlaceholder: String {
+        switch topic {
+        case .dictation: "Search dictations"
+        case .recordings: "Search recordings"
+        default: "Search shortcuts"
+        }
+    }
+
+    private var searchHelp: String {
+        switch topic {
+        case .dictation: "Find dictations or shortcuts"
+        case .recordings: "Find recordings"
+        default: "Find shortcuts"
+        }
+    }
+
     private var searchField: some View {
         HStack(spacing: 7) {
             Button {
                 searching = true
                 NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)
             } label: {
-                Label(topic == .voice ? "Find dictations or shortcuts" : "Find shortcuts", systemImage: "magnifyingglass").labelStyle(.iconOnly)
+                Label(searchHelp, systemImage: "magnifyingglass").labelStyle(.iconOnly)
             }
             .keyboardShortcut("f")
             .buttonStyle(.plain)
-            TextField(topic == .voice ? "Search voice" : "Search shortcuts", text: $search)
+            TextField(searchPlaceholder, text: $search)
                 .textFieldStyle(.plain)
                 .focused($searching)
                 .foregroundStyle(Atlas.ink)
@@ -238,7 +282,7 @@ private struct AtlasBoard: View {
             let primary = [
                 ["App switching"],
                 ["AI model", "AI effort", "AI speed", "Workflowy"],
-                ["Voice", "AJAZZ", "Foot pedals"],
+                ["Dictation", "Recording", "AJAZZ", "Foot pedals"],
                 ["Date & time", "AI coding"],
             ]
             let titles = primary.prefix(count).flatMap { $0 }

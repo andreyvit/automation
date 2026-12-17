@@ -30,7 +30,8 @@ struct AtlasCard: View {
         case "AI effort": Color(red: 0.88, green: 0.62, blue: 1)
         case "AI speed": .yellow
         case "AJAZZ": Atlas.apricot
-        case "Voice": Color(red: 0.42, green: 1, blue: 0.79)
+        case "Dictation": Color(red: 0.42, green: 1, blue: 0.79)
+        case "Recording": Color(red: 1, green: 0.45, blue: 0.43)
         case "Apple Music": Atlas.rose
         case "Workflowy": Color(red: 0.58, green: 0.76, blue: 1)
         case "Foot pedals": Color(red: 0.72, green: 0.85, blue: 0.52)
@@ -110,16 +111,6 @@ private struct AtlasLine: View {
     let accent: Color
     @State private var hovered = false
 
-    private static let icons: [String: NSImage] = {
-        var result: [String: NSImage] = [:]
-        for app in AppShortcut.all {
-            if let id = app.identifier, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
-                result[app.name] = NSWorkspace.shared.icon(forFile: url.path)
-            }
-        }
-        return result
-    }()
-
     private var height: CGFloat {
         switch section.title {
         case "App switching": 24.5
@@ -181,7 +172,7 @@ private struct AtlasLine: View {
     @ViewBuilder private var command: some View {
         switch section.title {
         case "App switching":
-            if let icon = Self.icons[row.name] {
+            if let icon = row.icon {
                 Image(nsImage: icon).resizable().frame(width: 21, height: 21)
             } else {
                 Image(systemName: "app.dashed").foregroundStyle(Atlas.secondary).frame(width: 21)

@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import OSLog
 import ServiceManagement
 import SwiftUI
 
@@ -11,8 +12,23 @@ final class Setup: ObservableObject {
     @Published var microphone = AVCaptureDevice.authorizationStatus(for: .audio)
     @Published var error: String?
     @Published private(set) var boardVisible = false
+    @Published var topic = AtlasTopic.all
+    let meetings: MeetingStore
     private var visibilityObserver: NSObjectProtocol?
     private var window: NSWindow?
+    private let log = Logger(subsystem: "com.andreyvit.Automation", category: "Window")
+
+    /// Setup is created on the main thread at launch.
+    init(meetings: MeetingStore? = nil) {
+        self.meetings = meetings ?? MainActor.assumeIsolated { MeetingStore() }
+        warmUp()
+    }
+
+    /// Resolve app URLs and icons in the background so the first open never waits on LaunchServices.
+    /// Safe to call again: passes coalesce.
+    func warmUp() {
+        AppLookupCache.shared.refresh()
+    }
 
     private func updateVisibility() {
         boardVisible = window?.isVisible == true && window?.occlusionState.contains(.visible) == true
@@ -31,7 +47,15 @@ final class Setup: ObservableObject {
         }
     }
 
+    /// Open the main window straight on the Recordings tab, e.g. from the meeting status menu.
+    func openRecordings() {
+        topic = .recordings
+        show()
+    }
+
     func show() {
+        let start = DispatchTime.now()
+        let created = window == nil
         if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != getpid() {
             previousApp = front
         }
@@ -62,6 +86,13 @@ final class Setup: ObservableObject {
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
         updateVisibility()
+        // Pick up apps installed or removed while hidden. Posts a change only if something moved.
+        AppLookupCache.shared.refresh()
+        // The first SwiftUI layout lands at the end of this run loop turn.
+        DispatchQueue.main.async { [log] in
+            let ms = (DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000
+            log.notice("Board shown in \(ms) ms (\(created ? "first open" : "reopen", privacy: .public))")
+        }
     }
 
     func setLogin(_ enabled: Bool) {
@@ -109,7 +140,7 @@ private struct SetupView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ShortcutView(boardVisible: state.boardVisible)
+            ShortcutView(boardVisible: state.boardVisible, meetings: state.meetings, topic: $state.topic)
                 .onReceive(NotificationCenter.default.publisher(for: Setup.microphoneChanged)) { _ in
                     state.microphone = AVCaptureDevice.authorizationStatus(for: .audio)
                 }
@@ -184,7 +215,7 @@ private struct SetupView: View {
                 Label("Polished · " + polishProvider.rawValue + (comparePolish ? " + all" : ""), systemImage: "sparkles")
             }
             .menuStyle(.borderlessButton).fixedSize()
-            .help("Insert " + polishProvider.rawValue + (comparePolish ? " and compare both in Voice history" : "") + ". Function keeps the raw transcript.")
+            .help("Insert " + polishProvider.rawValue + (comparePolish ? " and compare both in Dictation history" : "") + ". Function keeps the raw transcript.")
             Spacer(minLength: 4)
             Button(action: state.toggleBoard) {
                 Label("⌃⌥⌘/", systemImage: "rectangle.on.rectangle")
