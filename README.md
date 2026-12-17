@@ -20,8 +20,9 @@ and supply your own identity with `SIGN_IDENTITY="..." ./build.sh install`.
 For a disposable build use `SIGN_IDENTITY=- ./build.sh`.
 
 Allow Automation in System Settings → Privacy & Security → Accessibility.
-Choose Open at Login if desired. Reopen Automation from Applications to see
-all shortcuts by topic, search by action, check permissions, change the login setting, or quit. There is no Dock or menu bar icon.
+Choose Open at Login if desired. Click the menu bar bolt icon or reopen Automation
+from Applications to show or hide the window, check permissions, change the login
+setting, or quit. There is no Dock icon.
 
 Stop any other dock driver and disable overlapping keyboard macros first.
 The app opens the vendor HID interface (0300:3002, usage page FFA0). It
@@ -30,8 +31,8 @@ leaves the keyboard interface alone.
 ## Shortcut reference
 
 Control-Option-Command-/ shows or hides Automation from any app.
-Cmd-1 through Cmd-5 select All, Apps, AI, Controls and Snippets. Find Voice
-under Controls. Cmd-F focuses search. Try an app name, a trigger like
+Cmd-1 through Cmd-7 select All, Apps, AI, Controls, Snippets, Dictation, and
+Recordings. Cmd-F focuses search. Try an app name, a trigger like
 `;ccF`, or a modifier like `ctrl`. Escape clears a search, returns to All,
 then closes the window. The search box never expands snippets.
 
@@ -104,9 +105,9 @@ unified log records elapsed times for input, audio, network and insertion.
 It excludes field contents, clipboard values and transcripts. Caret movement
 is an insertion estimate, not a measurement of screen rendering.
 
-Open **Voice** (Command-6) to search the latest 100 dictations on this Mac,
+Open **Dictation** (Command-6) to search the latest 100 dictations on this Mac,
 copy a transcript, or open the archive folder. Paired transcripts highlight
-changed words. All shows the voice shortcuts without private history.
+changed words. All shows the dictation shortcuts without private history.
 
 Recording stops at 9:55 to leave five seconds before the providers’ ten-minute
 limit. The centered meter counts down from 15 seconds in amber and turns red
@@ -144,6 +145,32 @@ and dictionary hints to all four services, which can each bill for usage.
 Automation pastes the selected result as soon as it arrives. If it returns
 no text, another successful result can be used. The archive groups results
 under one timestamp. Raw and polished comparison settings are independent.
+
+## Meeting recordings
+
+Press **Control-Option-Command-R** to start a meeting recording and
+**Control-Option-Command-S** to stop (non-toggle shortcuts to prevent accidents).
+Dictation keeps working while a meeting recording is active.
+
+- **Two-track capture:** Microphone (`VoiceMicrophone.preferred`) and all system
+  audio (macOS 14.2+ Core Audio Process Tap, `NSAudioCaptureUsageDescription`,
+  no Screen Recording permission needed) stage crash-safe 16 kHz mono Int16 PCM
+  under `~/Library/Application Support/Automation/Live/<id>/` and finalize into
+  verified lossless FLAC files under
+  `~/Transient/MeetingRecordings/YYYY/YYYY-MM-DD-HHmmss/` alongside `metadata.json`.
+- **Status icons:** The permanent menu bar icon toggles the main window on click.
+  A second dynamic meeting status icon appears only when a meeting is detected
+  (`Not recording`), recording (`Nm` red dot), proposing stop 15 s after a
+  detected meeting ends (`Stop? Nm`, never auto-stopping), or processing.
+- **Transcription & T3 MCP:** On stop, Automation runs parallel ElevenLabs
+  Scribe v3 batch requests (`no_verbatim=true`; mic labeled `Andrey`, remote
+  diarized as `Remote 1/2/…`) to produce `transcript.md`, then launches a new
+  T3 Code thread (`Meeting YYYY-MM-DD`, Gemini 4 Neon high) via T3's local
+  Streamable HTTP MCP endpoint (`OAuth2 PKCE`, Keychain bearer) to run the
+  LifeBase `ingest-meeting` skill.
+- **Recordings tab (Command-7):** Browse the latest 100 recordings directly from
+  disk (`Summary`, `Files` with Reveal/Open, and `Transcript`), trigger retries,
+  or connect to T3 MCP.
 
 ## Music and Workflowy
 

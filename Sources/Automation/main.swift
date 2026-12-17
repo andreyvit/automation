@@ -28,6 +28,8 @@ enum Action: Equatable {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let setup = Setup()
+    private lazy var meetings = MainActor.assumeIsolated { MeetingCoordinator(store: setup.meetings) }
+    private var statusBar: StatusBarController?
     private let keyboard = Keyboard()
     private let dictationKey = DictationKey()
     private let panels = Panels()
@@ -52,8 +54,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         _ = VoiceRules.handlers
         keyboard.toggleBoard = { [weak self] in self?.setup.toggleBoard() }
+        keyboard.startRecording = { [weak self] in
+            MainActor.assumeIsolated { self?.meetings.startRecording(trigger: .manual) }
+        }
+        keyboard.stopRecording = { [weak self] in
+            MainActor.assumeIsolated { self?.meetings.stopRecording() }
+        }
         keyboard.send = { [weak self] in self?.send($0) }
         keyboard.tapFailed = { [weak self] in self?.refresh() }
+        MainActor.assumeIsolated {
+            statusBar = StatusBarController(setup: setup, meetings: setup.meetings)
+            meetings.start { [weak self] in self?.setup.openRecordings() }
+        }
         configuration.start()
         dictationKey.start()
         observeLifecycle()
@@ -130,7 +142,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        MainActor.assumeIsolated { meetings.confirmTerminate(sender) }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        MainActor.assumeIsolated { meetings.stop() }
         dictationKey.stop()
         panels.stop()
         deck.stop()
