@@ -2,14 +2,13 @@ import AppKit
 import Carbon.HIToolbox
 
 /// Capture on the main thread before recording. Never activate or refocus an app.
-struct VoiceTarget {
+struct VoiceTarget: PasteboardTarget {
     let bundleID: String
     let name: String
     private let terminal: Bool
     private let app: NSRunningApplication
     private let window: AXUIElement
     private let focus: AXUIElement?
-    private static var pasting = false
 
     // Copies kept by the dictation session and the paste callback share one record.
     private final class History {
@@ -103,7 +102,7 @@ struct VoiceTarget {
         return (value as! AXUIElement)
     }
 
-    private func current() -> Bool {
+    func isStillCurrent() -> Bool {
         guard !app.isTerminated, let now = VoiceTarget(manualPaste: manualPaste), now.app == app,
               CFEqual(window, now.window) else { return false }
         switch (focus, now.focus) {
@@ -165,7 +164,7 @@ struct VoiceTarget {
         }
     }
 
-    private func post(_ code: Int, flags: CGEventFlags = []) -> Bool {
+    func postKey(_ code: Int, flags: CGEventFlags = []) -> Bool {
         guard let source = CGEventSource(stateID: .privateState),
               let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(code), keyDown: true),
               let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(code), keyDown: false),
@@ -180,8 +179,9 @@ struct VoiceTarget {
 
     func enter() {
         precondition(Thread.isMainThread)
-        guard !manualPaste, !Self.pasting, current() else { return }
-        _ = post(kVK_Return)
+        let clipboard = PasteboardCoordinator.shared
+        guard !manualPaste, !clipboard.isBusy, clipboard.isPickerBlockingAutoPaste?() != true, isStillCurrent() else { return }
+        _ = postKey(kVK_Return)
     }
 
     /// Success means the requested events were posted. macOS provides no insertion receipt.
@@ -200,93 +200,53 @@ struct VoiceTarget {
                        completion: @escaping (Bool) -> Void) {
         precondition(Thread.isMainThread)
         timing?.mark("checking focus")
-        guard !(manualPaste && send), !Self.pasting, !originalText.isEmpty, current() else { return completion(false) }
-        Self.pasting = true
-        func finish(_ success: Bool) {
-            Self.pasting = false
-            completion(success)
-        }
-
-        timing?.mark("snapshot clipboard")
-        let board = NSPasteboard.general
-        let original = board.changeCount
-        guard let saved = Self.snapshot(board) else { return finish(false) }
-        timing?.mark("clipboard saved")
-        let cursor = previous == nil ? selection() : nil
-        let start = send ? nil : cursor?.location
+        guard !(manualPaste && send), !originalText.isEmpty else { return completion(false) }
+        var start: Int?
         var join = previous == nil ? VoiceJoin() : history.join
-        if !terminal, let cursor, cursor.length == 0, cursor.location > 0 {
-            let count = min(cursor.location, 32)
-            let range = NSRange(location: cursor.location - count, length: count)
-            if let before = text(in: range, selected: false), before.utf16.count == count {
-                join = VoiceJoin(before: before)
-            }
-        }
-        let text = join.apply(originalText, protected: previous == nil ? protected : history.protected)
-        timing?.mark(text == originalText ? "join unchanged" : "join adjusted")
-        guard current(), board.changeCount == original else { return finish(false) }
-        let transient = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
-        let owned = board.declareTypes([.string, transient], owner: nil)
-        func restore() {
-            guard board.changeCount == owned else { return }
-            board.clearContents()
-            if !saved.isEmpty { board.writeObjects(saved) }
-        }
-        func postPaste() -> Bool {
-            board.changeCount == owned && post(kVK_ANSI_V, flags: .maskCommand)
-        }
-        guard board.setData(Data(), forType: transient), board.setString(text, forType: .string),
-              board.changeCount == owned else {
-            restore()
-            return finish(false)
-        }
-        let posted = previous?.replace(current: current, selection: selection, read: self.text(in:selected:),
-                                       select: select, paste: postPaste) ?? postPaste()
-        guard posted else {
-            restore()
-            return finish(false)
-        }
-        timing?.mark("paste posted")
-        if let timing, let start, let focus {
-            let expected = start + text.utf16.count
-            // A moved caret is a proxy for insertion, not a screen repaint timestamp.
-            func checkCaret(_ attempt: Int) {
-                guard let value = try? Self.attribute(focus, kAXSelectedTextRangeAttribute),
-                      let range = Self.range(value) else { return }
-                if range.location == expected && range.length == 0 {
-                    timing.mark("caret advanced")
-                } else if attempt < 3 {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(30 << attempt)) {
-                        checkCaret(attempt + 1)
-                    }
+        func prepare() -> String {
+            let cursor = previous == nil ? selection() : nil
+            start = send ? nil : cursor?.location
+            if !terminal, let cursor, cursor.length == 0, cursor.location > 0 {
+                let count = min(cursor.location, 32)
+                let range = NSRange(location: cursor.location - count, length: count)
+                if let before = text(in: range, selected: false), before.utf16.count == count {
+                    join = VoiceJoin(before: before)
                 }
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(20)) { checkCaret(0) }
+            let text = join.apply(originalText, protected: previous == nil ? protected : history.protected)
+            timing?.mark(text == originalText ? "join unchanged" : "join adjusted")
+            return text
         }
-        history.join = join
-        history.protected = protected
-        history.last = start.flatMap { VoiceInsertion(text, at: $0) }
-        // Give Electron and terminal event loops time to read the pasteboard.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-            let success = !send || (current() && board.changeCount == owned && post(kVK_Return))
-            restore()
-            finish(success)
+        func insert(_ text: String, postPaste: () -> Bool) -> Bool {
+            let posted = previous?.replace(current: isStillCurrent, selection: selection, read: self.text(in:selected:),
+                                           select: select, paste: postPaste) ?? postPaste()
+            guard posted else { return false }
+            timing?.mark("paste posted")
+            if let timing, let start { trackCaret(at: start + text.utf16.count, timing: timing) }
+            history.join = join
+            history.protected = protected
+            history.last = start.flatMap { VoiceInsertion(text, at: $0) }
+            return true
         }
+        PasteboardCoordinator.shared.pasteTransient(into: self, send: send, timing: timing, prepare: prepare,
+                                                    insert: insert, completion: completion)
     }
 
-    // Materialize lazy representations while their original owner still serves them.
-    private static func snapshot(_ board: NSPasteboard) -> [NSPasteboardItem]? {
-        guard let items = board.pasteboardItems else { return board.types?.isEmpty == true ? [] : nil }
-        var copies: [NSPasteboardItem] = []
-        for item in items {
-            let copy = NSPasteboardItem()
-            guard !item.types.isEmpty else { return nil }
-            for type in item.types {
-                guard let data = item.data(forType: type), copy.setData(data, forType: type) else { return nil }
+    private func trackCaret(at expected: Int, timing: VoiceTiming) {
+        guard let focus else { return }
+        // A moved caret is a proxy for insertion, not a screen repaint timestamp.
+        func checkCaret(_ attempt: Int) {
+            guard let value = try? Self.attribute(focus, kAXSelectedTextRangeAttribute),
+                  let range = Self.range(value) else { return }
+            if range.location == expected && range.length == 0 {
+                timing.mark("caret advanced")
+            } else if attempt < 3 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(30 << attempt)) {
+                    checkCaret(attempt + 1)
+                }
             }
-            copies.append(copy)
         }
-        return copies
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(20)) { checkCaret(0) }
     }
 }
 

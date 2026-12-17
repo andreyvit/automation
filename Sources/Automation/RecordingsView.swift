@@ -785,9 +785,7 @@ private struct TextFileView: View {
                 Spacer()
                 Button(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc") {
                     guard let text else { return }
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(text.raw, forType: .string)
-                    copied = true
+                    copied = PasteboardCoordinator.shared.copyPlainText(text.raw)
                 }
                 .controlSize(.small)
                 .disabled(text == nil)

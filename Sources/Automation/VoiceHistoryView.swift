@@ -215,9 +215,7 @@ private struct TranscriptCell: View {
                 Spacer(minLength: 0)
                 if !text.isEmpty {
                     Button {
-                        let board = NSPasteboard.general
-                        board.clearContents()
-                        copied = board.setString(text, forType: .string)
+                        copied = PasteboardCoordinator.shared.copyPlainText(text)
                     } label: {
                         Image(systemName: copied ? "checkmark" : "doc.on.doc")
                             .frame(width: 24, height: 20)
