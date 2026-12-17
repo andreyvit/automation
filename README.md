@@ -116,7 +116,10 @@ Escape immediately hides the panel. The providers finish and Automation appends
 the raw text and any polished result to `~/Personal/Dictation/YYYY/<hostname>-YYYYMMDD.txt`.
 Entries use `[HH:mm]` in local time. These are private plain text files with no automatic deletion. After a
 restart, Paste Last recovers raw text from the log. If the app loses focus
-or cannot verify the field, paste manually. Undo cleanup requires the
+or cannot verify the field, use ⌃⌘V. Paste Last and Paste Last Raw work even
+when the app exposes no text field. They still check the front window,
+secure input and any known focused control, and never press Return.
+Undo cleanup requires the
 original text and a field that supports Accessibility selection. If it
 cannot verify the text, use Paste Last Raw instead.
 

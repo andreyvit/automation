@@ -2,6 +2,21 @@ import XCTest
 @testable import Automation
 
 final class VoiceTargetTests: XCTestCase {
+    func testOnlyExplicitPasteMayUseAnUnrecognizedControl() {
+        for manual in [false, true] {
+            func accepts(_ role: String, secure: Bool = false, enabled: Bool = true, editable: Bool = false) -> Bool {
+                VoiceTarget.acceptsFocus(role: role, editable: editable, terminal: false,
+                                         manualPaste: manual, secure: secure, enabled: enabled)
+            }
+            XCTAssertEqual(accepts("AXGroup"), manual)
+            XCTAssertEqual(accepts("AXButton"), manual)
+            XCTAssertTrue(accepts("AXTextArea"))
+            XCTAssertTrue(accepts("AXWebArea", editable: true))
+            XCTAssertFalse(accepts("AXTextField", secure: true))
+            XCTAssertFalse(accepts("AXTextArea", enabled: false))
+        }
+    }
+
     private let insertion = VoiceInsertion("Hello", at: 3)!
     private let caret = NSRange(location: 8, length: 0)
 

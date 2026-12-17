@@ -19,7 +19,39 @@ struct VoiceTarget {
     }
     private let history = History()
 
-    init?() {
+    // Electron may expose only the window until an accessibility client opts in.
+    private static var preparedEditor: NSRunningApplication?
+
+    static func prepareEditor(_ app: NSRunningApplication) {
+        guard app.bundleIdentifier == "com.anysphere.sand", preparedEditor != app,
+              AXIsProcessTrusted() else { return }
+        preparedEditor = app
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard !app.isTerminated else { return }
+            let ax = AXUIElementCreateApplication(app.processIdentifier)
+            AXUIElementSetMessagingTimeout(ax, 0.1)
+            if AXUIElementSetAttributeValue(ax, "AXManualAccessibility" as CFString, kCFBooleanTrue) != .success {
+                DispatchQueue.main.async {
+                    if preparedEditor == app { preparedEditor = nil }
+                }
+            }
+        }
+    }
+
+    private let manualPaste: Bool
+
+    static func acceptsFocus(role: String, editable: @autoclosure () throws -> Bool, terminal: Bool, manualPaste: Bool,
+                             secure: Bool, enabled: Bool) rethrows -> Bool {
+        guard !secure, enabled else { return false }
+        if manualPaste { return true }
+        switch role {
+        case "AXTextField", "AXTextArea", "AXComboBox", "AXSearchField": return true
+        case "AXGroup", "AXWindow", "AXUnknown", "AXScrollArea", "AXWebArea": return try terminal || editable()
+        default: return false
+        }
+    }
+
+    init?(manualPaste: Bool = false) {
         precondition(Thread.isMainThread)
         guard !IsSecureEventInputEnabled(), AXIsProcessTrusted(),
               let app = NSWorkspace.shared.frontmostApplication,
@@ -35,15 +67,13 @@ struct VoiceTarget {
             if let focus {
                 guard AXUIElementSetMessagingTimeout(focus, 0.03) == .success,
                       let role = try Self.attribute(focus, kAXRoleAttribute) as? String,
-                      try Self.attribute(focus, kAXSubroleAttribute) as? String != kAXSecureTextFieldSubrole,
-                      try Self.attribute(focus, kAXEnabledAttribute) as? Bool != false else { return nil }
-                switch role {
-                case "AXTextField", "AXTextArea", "AXComboBox", "AXSearchField": break
-                case "AXGroup", "AXWindow", "AXUnknown", "AXScrollArea", "AXWebArea":
-                    guard try terminal || Self.attribute(focus, "AXEditable") as? Bool == true else { return nil }
-                default: return nil
-                }
-            } else if !terminal { return nil }
+                      try Self.acceptsFocus(role: role, editable: Self.attribute(focus, "AXEditable") as? Bool == true,
+                                            terminal: terminal, manualPaste: manualPaste,
+                                            secure: Self.attribute(focus, kAXSubroleAttribute) as? String == kAXSecureTextFieldSubrole,
+                                            enabled: Self.attribute(focus, kAXEnabledAttribute) as? Bool != false)
+                else { return nil }
+            } else if !terminal && !manualPaste { return nil }
+            self.manualPaste = manualPaste
             guard !app.isTerminated, app == NSWorkspace.shared.frontmostApplication,
                   !IsSecureEventInputEnabled() else { return nil }
             self.terminal = terminal
@@ -74,7 +104,7 @@ struct VoiceTarget {
     }
 
     private func current() -> Bool {
-        guard !app.isTerminated, let now = VoiceTarget(), now.app == app,
+        guard !app.isTerminated, let now = VoiceTarget(manualPaste: manualPaste), now.app == app,
               CFEqual(window, now.window) else { return false }
         switch (focus, now.focus) {
         case (nil, nil): return true
@@ -150,7 +180,7 @@ struct VoiceTarget {
 
     func enter() {
         precondition(Thread.isMainThread)
-        guard !Self.pasting, current() else { return }
+        guard !manualPaste, !Self.pasting, current() else { return }
         _ = post(kVK_Return)
     }
 
@@ -170,7 +200,7 @@ struct VoiceTarget {
                        completion: @escaping (Bool) -> Void) {
         precondition(Thread.isMainThread)
         timing?.mark("checking focus")
-        guard !Self.pasting, !originalText.isEmpty, current() else { return completion(false) }
+        guard !(manualPaste && send), !Self.pasting, !originalText.isEmpty, current() else { return completion(false) }
         Self.pasting = true
         func finish(_ success: Bool) {
             Self.pasting = false

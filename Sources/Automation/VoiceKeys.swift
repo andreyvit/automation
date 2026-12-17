@@ -83,8 +83,28 @@ final class VoiceKeys {
     }
     private(set) var available = false
 
+    private var activation: NSObjectProtocol?
+
+    deinit {
+        if let activation { NSWorkspace.shared.notificationCenter.removeObserver(activation) }
+    }
+
     func refresh(key: URL = VoiceProvider.function.keyURL()) {
         available = FileManager.default.isReadableFile(atPath: key.path)
+        let workspace = NSWorkspace.shared
+        if available, activation == nil {
+            activation = workspace.notificationCenter.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+            ) { note in
+                if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+                    VoiceTarget.prepareEditor(app)
+                }
+            }
+        } else if !available, let activation {
+            workspace.notificationCenter.removeObserver(activation)
+            self.activation = nil
+        }
+        if available, let app = workspace.frontmostApplication { VoiceTarget.prepareEditor(app) }
     }
 
     func reset() {

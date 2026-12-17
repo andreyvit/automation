@@ -79,13 +79,13 @@ final class Dictation {
         case .paste, .pasteRaw:
             if let current {
                 if key == .paste && current.finished != nil {
-                    current.target = VoiceTarget()
+                    current.target = VoiceTarget(manualPaste: true)
                     current.send = false
                     current.cancelled = false
                 }
                 return
             }
-            guard let target = VoiceTarget() else { return hud.message("Focus a text field", error: true) }
+            guard let target = VoiceTarget(manualPaste: true) else { return hud.message("Cannot paste here", error: true) }
             if let last {
                 if key == .pasteRaw {
                     guard let raw = try? last.raw?.get(), !raw.isEmpty else {
