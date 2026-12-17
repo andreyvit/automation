@@ -27,7 +27,7 @@ enum Action: Equatable {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private let setup = Setup()
+    private let setup = MainActor.assumeIsolated { Setup() }
     private lazy var meetings = MainActor.assumeIsolated { MeetingCoordinator(store: setup.meetings) }
     private var statusBar: StatusBarController?
     private let keyboard = Keyboard()
@@ -35,6 +35,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let panels = Panels()
     private let pedals = Pedals()
     private let skills = SkillSync()
+    private var clipboardMonitor: ClipboardMonitor?
+    private var pasteStack: PasteStackController?
     private lazy var configuration = ConfigurationEvents { [weak self] snippets, key in
         if snippets { Snippets.refresh() }
         if key { self?.refreshVoiceKeys() }
@@ -53,7 +55,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         _ = VoiceRules.handlers
-        keyboard.toggleBoard = { [weak self] in self?.setup.toggleBoard() }
+        keyboard.toggleBoard = { [weak self] in MainActor.assumeIsolated { self?.setup.toggleBoard() } }
+        // The event tap runs on the main run loop.
+        keyboard.isUnifiedWindowKey = { [weak self] in MainActor.assumeIsolated { self?.setup.isPanelKey == true } }
         keyboard.startRecording = { [weak self] in
             MainActor.assumeIsolated { self?.meetings.startRecording(trigger: .manual) }
         }
@@ -63,16 +67,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         keyboard.send = { [weak self] in self?.send($0) }
         keyboard.tapFailed = { [weak self] in self?.refresh() }
         MainActor.assumeIsolated {
+            startClipboard()
             statusBar = StatusBarController(setup: setup, meetings: setup.meetings)
-            meetings.start { [weak self] in self?.setup.openRecordings() }
+            meetings.start { [weak self] in MainActor.assumeIsolated { self?.setup.openRecordings() } }
         }
         configuration.start()
         dictationKey.start()
         observeLifecycle()
         refresh()
-        if !setup.trusted || !UserDefaults.standard.bool(forKey: "onboarded") {
-            setup.show()
-            UserDefaults.standard.set(true, forKey: "onboarded")
+        MainActor.assumeIsolated {
+            if !setup.trusted || !UserDefaults.standard.bool(forKey: "onboarded") {
+                setup.show()
+                UserDefaults.standard.set(true, forKey: "onboarded")
+            }
         }
         deck.connectionChanged = { [weak self] connected in
             guard let self else { return }
@@ -86,6 +93,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         log.notice("Started. Accessibility \(self.setup.trusted), keyboard \(self.setup.listening), voice shortcuts \(self.keyboard.voiceKeys.available)")
     }
 
+    /// Clipboard history is optional: if its database cannot open, everything else still runs.
+    @MainActor private func startClipboard() {
+        let store: ClipboardStore
+        do {
+            store = try ClipboardStore()
+        } catch {
+            log.error("Clipboard history off: \(String(describing: error), privacy: .public)")
+            setup.error = "Clipboard history is off: \(error)"
+            return
+        }
+        let monitor = ClipboardMonitor(store: store)
+        let stack = PasteStackController(store: store, monitor: monitor)
+        monitor.onExternalCopyCaptured = { [weak stack] _ in stack?.handleExternalCopy() }
+        monitor.onClipDeleted = { [weak stack] hash in stack?.handleClipDeleted(hash) }
+        PasteboardCoordinator.shared.isPickerBlockingAutoPaste = { [weak setup] in setup?.isPanelKey == true }
+        setup.attachClipboard(store: store, monitor: monitor, pasteStack: stack)
+        keyboard.openClipboard = { [weak self] in MainActor.assumeIsolated { self?.setup.openClipboard() } }
+        keyboard.pastePrevious = { [weak stack] in MainActor.assumeIsolated { stack?.pastePreviousItem() } }
+        keyboard.onCopyKeystroke = { [weak monitor] in MainActor.assumeIsolated { monitor?.handleCopyKeystroke() } }
+        keyboard.onPasteKeystroke = { [weak stack] in MainActor.assumeIsolated { stack?.observeUserPasteKeystroke() } }
+        monitor.start()
+        clipboardMonitor = monitor
+        pasteStack = stack
+    }
+
     private func observeLifecycle() {
         let workspace = NSWorkspace.shared.notificationCenter
         for event in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification,
@@ -97,18 +129,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 self?.refresh()
                 if event == NSWorkspace.didWakeNotification { self?.dictationKey.reconnect() }
+                MainActor.assumeIsolated { self?.clipboardMonitor?.refreshAccessStatus() }
             }
         }
     }
 
-    func applicationDidBecomeActive(_ notification: Notification) { refresh() }
+    func applicationDidBecomeActive(_ notification: Notification) {
+        refresh()
+        MainActor.assumeIsolated { clipboardMonitor?.refreshAccessStatus() }
+    }
 
     private func refreshVoiceKeys() {
         keyboard.voiceKeys.refresh()
-        dictationKey.refresh(enabled: setup.listening && keyboard.voiceKeys.available)
+        let listening = MainActor.assumeIsolated { setup.listening }
+        dictationKey.refresh(enabled: listening && keyboard.voiceKeys.available)
     }
 
     private func refresh() {
+        MainActor.assumeIsolated { refreshSetup() }
+    }
+
+    @MainActor private func refreshSetup() {
         let mic = AVCaptureDevice.authorizationStatus(for: .audio)
         if setup.microphone != mic { setup.microphone = mic }
         let trusted = AXIsProcessTrusted()
@@ -138,7 +179,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        setup.show()
+        MainActor.assumeIsolated { setup.show() }
         return true
     }
 
@@ -147,7 +188,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        MainActor.assumeIsolated { meetings.stop() }
+        MainActor.assumeIsolated {
+            meetings.stop()
+            clipboardMonitor?.stop()
+            pasteStack?.dismiss()
+        }
         dictationKey.stop()
         panels.stop()
         deck.stop()

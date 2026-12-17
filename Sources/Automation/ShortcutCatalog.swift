@@ -111,9 +111,9 @@ final class AppLookupCache {
 
 enum ShortcutCatalog {
     private static let keyNames = [
-        0:"A", 1:"S", 3:"F", 4:"H", 5:"G", 6:"Z", 7:"X", 11:"B", 12:"Q", 13:"W",
+        0:"A", 1:"S", 3:"F", 4:"H", 5:"G", 6:"Z", 7:"X", 9:"V", 11:"B", 12:"Q", 13:"W",
         14:"E", 15:"R", 31:"O", 32:"U", 34:"I", 35:"P", 37:"L", 38:"J", 40:"K",
-        43:",", 45:"N", 46:"M", 47:".", 49:"Space"
+        43:",", 44:"/", 45:"N", 46:"M", 47:".", 49:"Space"
     ]
 
     /// Apple's modifier order: ⌃⌥⇧⌘.
@@ -133,10 +133,20 @@ enum ShortcutCatalog {
     }
 
     /// Derive the label from the live binding so the board never drifts from `Keyboard`.
-    private static func recording(_ name: String, _ matches: (Int, CGEventFlags) -> Bool) -> ShortcutRow {
-        let flags: CGEventFlags = [.maskControl, .maskAlternate, .maskCommand]
+    private static func binding(_ name: String, _ flags: CGEventFlags, _ matches: (Int, CGEventFlags) -> Bool,
+                                detail: String = "") -> ShortcutRow {
         let code = keyNames.keys.first { matches($0, flags) }
-        return ShortcutRow(name: name, keys: code.map { chord($0, flags) } ?? "?", detail: "")
+        return ShortcutRow(name: name, keys: code.map { chord($0, flags) } ?? "?", detail: detail)
+    }
+
+    private static func recording(_ name: String, _ matches: (Int, CGEventFlags) -> Bool) -> ShortcutRow {
+        binding(name, [.maskControl, .maskAlternate, .maskCommand], matches)
+    }
+
+    static var clipboardKeys: String { binding("", .maskControl, Keyboard.opensClipboard).keys }
+    static var pastePreviousKeys: String { binding("", [.maskControl, .maskShift], Keyboard.pastesPrevious).keys }
+    static var toggleBoardKeys: String {
+        binding("", [.maskControl, .maskAlternate, .maskCommand], Keyboard.togglesBoard).keys
     }
 
     static var startRecordingKeys: String { recording("", Keyboard.startsRecording).keys }
@@ -183,6 +193,11 @@ enum ShortcutCatalog {
                 .init(name: "Next track", keys: "Right button", detail: "")
             ])
         ] + AppCommands.sections + [
+            .init(title: "Clipboard", icon: "doc.on.clipboard", rows: [
+                binding("Clipboard history", .maskControl, Keyboard.opensClipboard),
+                binding("Paste previous item", [.maskControl, .maskShift], Keyboard.pastesPrevious),
+                binding("Show or hide Automation", [.maskControl, .maskAlternate, .maskCommand], Keyboard.togglesBoard)
+            ]),
             .init(title: "Dictation", icon: "waveform", rows: [
                 .init(name: "Tap to toggle · hold to talk", keys: "F5", detail: "Mic · Mouse 5"),
                 .init(name: "Tap to toggle · hold to talk", keys: "⇧F5", detail: ""),

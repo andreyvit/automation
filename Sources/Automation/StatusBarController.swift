@@ -202,7 +202,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 .withSymbolConfiguration(config)
             image?.isTemplate = true
             button.image = image
-            button.toolTip = "Automation — click to show or hide (⌃⌥⌘/)"
+            button.toolTip = "Automation — click to show or hide (⌃⌥⌘/) · Clipboard ⌃V"
             button.target = self
             button.action = #selector(mainClicked(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -229,7 +229,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         if event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true {
             let menu = NSMenu()
             menu.autoenablesItems = false
-            menu.addItem(item(setup.boardVisible ? "Hide Automation" : "Show Automation", #selector(toggleBoard)))
+            menu.addItem(item(setup.boardVisible ? "Hide Automation" : "Show Automation", #selector(toggleBoard),
+                              hint: ("/", [.control, .option, .command])))
+            menu.addItem(item("Clipboard History", #selector(openClipboard), hint: ("v", .control)))
             menu.addItem(item(MeetingMenuAction.openRecordings.title, #selector(openRecordings)))
             menu.addItem(.separator())
             menu.addItem(item("Quit Automation", #selector(quit)))
@@ -239,13 +241,17 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
     }
 
-    private func item(_ title: String, _ action: Selector) -> NSMenuItem {
-        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+    /// `hint` only shows the global shortcut; `Keyboard` does the real work.
+    private func item(_ title: String, _ action: Selector,
+                      hint: (key: String, modifiers: NSEvent.ModifierFlags)? = nil) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: hint?.key ?? "")
+        if let hint { item.keyEquivalentModifierMask = hint.modifiers }
         item.target = self
         return item
     }
 
     @objc private func toggleBoard() { setup.toggleBoard() }
+    @objc private func openClipboard() { setup.openClipboard() }
     @objc private func openRecordings() { setup.openRecordings() }
     @objc private func quit() { NSApp.terminate(nil) }
 

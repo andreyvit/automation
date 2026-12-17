@@ -25,11 +25,12 @@ final class RecordingsUITests: XCTestCase {
         XCTAssertEqual(ShortcutCatalog.chord(38, .maskAlternate), "⌥J")
     }
 
-    func testSevenTabs() {
+    func testFiveTabs() {
         XCTAssertEqual(AtlasTopic.allCases.map(\.rawValue),
-                       ["All", "Apps", "AI", "Controls", "Snippets", "Dictation", "Recordings"])
-        XCTAssertEqual(AtlasTopic.allCases.map { String($0.shortcut.character) }, ["1", "2", "3", "4", "5", "6", "7"])
-        XCTAssertEqual(AtlasTopic.recordings.shortcut, "7")
+                       ["Controls", "Snippets", "Dictation", "Recordings", "Clipboard"])
+        XCTAssertEqual(AtlasTopic.allCases.map { String($0.shortcut.character) }, ["1", "2", "3", "4", "5"])
+        XCTAssertEqual(AtlasTopic.recordings.shortcut, "4")
+        XCTAssertEqual(AtlasTopic.recordings.letterShortcut, "R")
     }
 
     // MARK: App lookup cache

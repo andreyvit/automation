@@ -1,29 +1,67 @@
 import SwiftUI
 
 enum AtlasTopic: String, CaseIterable {
-    case all = "All", apps = "Apps", ai = "AI", controls = "Controls", snippets = "Snippets",
-         dictation = "Dictation", recordings = "Recordings"
+    case controls = "Controls"
+    case snippets = "Snippets"
+    case dictation = "Dictation"
+    case recordings = "Recordings"
+    case clipboard = "Clipboard"
 
-    var shortcut: KeyEquivalent {
+    /// Letter shown on the tab: ⌘K, ⌘S, ⌘D, ⌘R, ⌘B.
+    var letterShortcut: String {
         switch self {
-        case .all: "1"
-        case .apps: "2"
-        case .ai: "3"
-        case .controls: "4"
-        case .snippets: "5"
-        case .dictation: "6"
-        case .recordings: "7"
+        case .controls: "K"
+        case .snippets: "S"
+        case .dictation: "D"
+        case .recordings: "R"
+        case .clipboard: "B"
+        }
+    }
+
+    /// Silent ⌘1–⌘5 alias for people with a number row.
+    var shortcut: KeyEquivalent {
+        KeyEquivalent(Character(String((Self.allCases.firstIndex(of: self) ?? 0) + 1)))
+    }
+
+    var icon: String {
+        switch self {
+        case .controls: "command"
+        case .snippets: "text.quote"
+        case .dictation: "waveform"
+        case .recordings: "record.circle"
+        case .clipboard: "doc.on.clipboard"
+        }
+    }
+
+    /// Matches ⌘ plus a hardware key, so the shortcuts work on any keyboard layout.
+    init?(commandKeyCode code: UInt16) {
+        switch code {
+        case 40, 18: self = .controls // K, 1
+        case 1, 19: self = .snippets // S, 2
+        case 2, 20: self = .dictation // D, 3
+        case 15, 21: self = .recordings // R, 4
+        case 11, 23: self = .clipboard // B, 5
+        default: return nil
+        }
+    }
+
+    /// Whether this tab lists the card. The Recording shortcuts live on Controls.
+    func shows(_ section: ShortcutSection) -> Bool {
+        switch self {
+        case .controls: section.topic == .controls || section.topic == .recordings
+        case .snippets: section.topic == .snippets
+        case .dictation: section.topic == .dictation
+        case .recordings, .clipboard: false
         }
     }
 }
 
 extension ShortcutSection {
+    /// The card's home topic.
     var topic: AtlasTopic {
         switch title {
-        case "App switching": .apps
         case "Dictation": .dictation
         case "Recording": .recordings
-        case "AI model", "AI effort", "AI speed": .ai
         case "Date & time", "Form fills", "AI coding", "Commit messages", "Symbols": .snippets
         default: .controls
         }
@@ -36,15 +74,15 @@ private struct DateFrame: PreferenceKey {
 }
 
 struct ShortcutView: View {
-    let boardVisible: Bool
-    let meetings: MeetingStore
-    @Binding var topic: AtlasTopic
+    @ObservedObject var state: Setup
     @State private var dateVisible = false
     @State private var sections = ShortcutCatalog.sections
     // Set when snippets or installed apps change while hidden; the next show rebuilds once.
     @State private var stale = false
-    @State private var search = ""
     @FocusState private var searching: Bool
+
+    private var topic: AtlasTopic { state.topic }
+    private var search: String { state.search }
 
     private var matches: [ShortcutSection] {
         let aliases = ["cmd": "⌘", "command": "⌘", "alt": "⌥", "option": "⌥",
@@ -72,66 +110,19 @@ struct ShortcutView: View {
     }
 
     var body: some View {
-        let results = matches
-        let visible = results.filter { topic == .all || $0.topic == topic }
         VStack(spacing: 0) {
-            HStack(spacing: 14) {
-                brand
-                Spacer(minLength: 0)
-                // Tabs and search claim width first; the brand name gives way at narrow widths.
-                filters(results).layoutPriority(1)
-                Spacer(minLength: 0)
-                searchField.layoutPriority(1)
-            }
-            .padding(.leading, 84)
-            .padding(.trailing, 16)
-            .frame(height: 56)
-            Divider()
-            GeometryReader { geometry in
-                Group {
-                    if topic == .recordings {
-                        RecordingsView(meetings: meetings, search: search, boardVisible: boardVisible)
-                            .padding(14)
-                    } else if topic == .dictation {
-                        HStack(alignment: .top, spacing: 12) {
-                            if let shortcuts = visible.first {
-                                AtlasCard(section: shortcuts, lanes: 1)
-                                    .frame(width: 340)
-                            }
-                            VoiceHistoryView(search: search, boardVisible: boardVisible)
-                        }
-                        .padding(14)
-                    } else if visible.isEmpty {
-                        ContentUnavailableView {
-                            Label("No matching shortcuts", systemImage: "magnifyingglass")
-                        } actions: {
-                            Button("Show all shortcuts") {
-                                topic = .all
-                                search = ""
-                            }
-                        }
-                    } else {
-                        ScrollView {
-                            AtlasBoard(sections: visible, topic: topic, filtering: !search.isEmpty,
-                                       count: geometry.size.width >= 1130 ? 4 : 3)
-                                .padding(14)
-                        }
-                        .coordinateSpace(name: "boardViewport")
-                        .id([topic.rawValue, search])
-                    }
+            header
+            Rectangle().fill(.white.opacity(0.07)).frame(height: 1)
+            content
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background {
+                    RadialGradient(colors: [Atlas.blue.opacity(0.065), .clear],
+                                   center: .topLeading, startRadius: 0, endRadius: 680)
+                        .background(Color.black.opacity(0.17))
                 }
-                .onPreferenceChange(DateFrame.self) { frame in
-                    dateVisible = !frame.isEmpty && CGRect(origin: .zero, size: geometry.size).intersects(frame)
-                }
-            }
-            .background {
-                RadialGradient(colors: [Atlas.blue.opacity(0.065), .clear],
-                               center: .topLeading, startRadius: 0, endRadius: 680)
-                    .background(Color.black.opacity(0.17))
-            }
         }
-        .task(id: boardVisible && dateVisible) {
-            guard boardVisible && dateVisible else { return }
+        .task(id: state.boardVisible && dateVisible) {
+            guard state.boardVisible && dateVisible else { return }
             while !Task.isCancelled {
                 if let index = sections.firstIndex(where: { $0.title == "Date & time" }) {
                     sections[index] = Snippets.dateSection
@@ -140,20 +131,17 @@ struct ShortcutView: View {
                 do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
             }
         }
-        .onChange(of: boardVisible) { _, visible in
+        .onChange(of: state.boardVisible) { _, visible in
             if visible && stale { rebuild() }
         }
+        .onChange(of: state.searchFocusRequest) { _, _ in searching = true }
+        .onAppear { searching = true }
         .onReceive(NotificationCenter.default.publisher(for: Snippets.changed)) { _ in invalidate() }
         .onReceive(NotificationCenter.default.publisher(for: AppLookupCache.changed)) { _ in invalidate() }
-        .onExitCommand {
-            if !search.isEmpty { search = "" }
-            else if topic != .all { topic = .all }
-            else { NSApp.keyWindow?.performClose(nil) }
-        }
     }
 
     private func invalidate() {
-        if boardVisible { rebuild() } else { stale = true }
+        if state.boardVisible { rebuild() } else { stale = true }
     }
 
     private func rebuild() {
@@ -161,57 +149,81 @@ struct ShortcutView: View {
         stale = false
     }
 
-    private var brand: some View {
-        HStack(spacing: 9) {
-            Image(systemName: "bolt.fill")
-                .font(.system(size: 17, weight: .heavy))
-                .foregroundStyle(Color(red: 0.05, green: 0.13, blue: 0.23))
-                .frame(width: 29, height: 29)
-                .background(LinearGradient(colors: [.mint, Atlas.blue], startPoint: .topLeading,
-                                           endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.white.opacity(0.28)))
-                .shadow(color: Atlas.blue.opacity(0.2), radius: 8, y: 2)
+    // MARK: Header
+
+    private var header: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(searching ? Atlas.ink.opacity(0.85) : Atlas.secondary)
                 .accessibilityHidden(true)
-            ViewThatFits(in: .horizontal) {
-                Text("Automation").font(.system(size: 17, weight: .bold)).fixedSize()
-                Color.clear.frame(width: 0, height: 1)
+            TextField("Search", text: $state.search)
+                .textFieldStyle(.plain)
+                .font(.system(size: 16))
+                .foregroundStyle(Atlas.ink)
+                .focused($searching)
+                .frame(minWidth: 110)
+            if !search.isEmpty {
+                Button {
+                    state.search = ""
+                    searching = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill").font(.system(size: 13))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Atlas.secondary)
+                .help("Clear search")
+                .accessibilityLabel("Clear search")
             }
+            if topic == .clipboard, let model = state.clipboard {
+                ClipboardLayoutBadge(model: model)
+            }
+            tabs.layoutPriority(1)
         }
+        .padding(.leading, 18)
+        .padding(.trailing, 10)
+        .frame(height: 48)
     }
 
-    private func filters(_ results: [ShortcutSection]) -> some View {
-        // Seven tabs with counts overflow at the 870 px minimum width; drop counts before truncating names.
+    private var tabs: some View {
+        // Shortcut hints go first, then names; icons alone at the narrowest Clipboard width.
         ViewThatFits(in: .horizontal) {
-            filterBar(results, counts: true)
-            filterBar(results, counts: false)
+            tabBar(names: true, keys: true)
+            tabBar(names: true, keys: false)
+            tabBar(names: false, keys: true)
+            tabBar(names: false, keys: false)
         }
     }
 
-    private func filterBar(_ results: [ShortcutSection], counts: Bool) -> some View {
+    private func tabBar(names: Bool, keys: Bool) -> some View {
         HStack(spacing: 2) {
             ForEach(AtlasTopic.allCases, id: \.self) { item in
-                let count = results.filter { item == .all || item == $0.topic }
-                    .reduce(0) { $0 + $1.rows.count }
+                let selected = topic == item
                 Button {
-                    topic = item
+                    state.topic = item
                 } label: {
                     HStack(spacing: 5) {
-                        Text(item.rawValue).font(.system(size: 12.5, weight: .semibold))
-                        if counts {
-                            Text("\(count)").monospacedDigit().font(.system(size: 11, weight: .medium))
-                                .opacity(topic == item ? 0.9 : 0.72)
+                        if names {
+                            Text(item.rawValue).font(.system(size: 12, weight: .semibold))
+                        } else {
+                            Image(systemName: item.icon).font(.system(size: 12, weight: .semibold))
+                        }
+                        if keys {
+                            Text("⌘" + item.letterShortcut)
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .opacity(selected ? 0.75 : 0.55)
                         }
                     }
-                    .foregroundStyle(topic == item ? Atlas.blue : Atlas.secondary)
-                    .padding(.horizontal, counts ? 10 : 9)
-                    .frame(height: 27)
-                    .background(topic == item ? Atlas.blue.opacity(0.16) : .clear, in: Capsule())
+                    .foregroundStyle(selected ? Atlas.blue : Atlas.secondary)
+                    .padding(.horizontal, names ? 9 : 8)
+                    .frame(height: 26)
+                    .background(selected ? Atlas.blue.opacity(0.16) : .clear, in: Capsule())
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .keyboardShortcut(item.shortcut)
-                .accessibilityAddTraits(topic == item ? .isSelected : [])
-                .help("\(item.rawValue)  ⌘\(String(item.shortcut.character))")
+                .accessibilityLabel(item.rawValue)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .help("\(item.rawValue)  ⌘\(item.letterShortcut)")
             }
         }
         .fixedSize()
@@ -220,93 +232,123 @@ struct ShortcutView: View {
         .overlay(Capsule().strokeBorder(.white.opacity(0.065)))
     }
 
-    private var searchPlaceholder: String {
-        switch topic {
-        case .dictation: "Search dictations"
-        case .recordings: "Search recordings"
-        default: "Search shortcuts"
-        }
-    }
+    // MARK: Content
 
-    private var searchHelp: String {
+    @ViewBuilder private var content: some View {
         switch topic {
-        case .dictation: "Find dictations or shortcuts"
-        case .recordings: "Find recordings"
-        default: "Find shortcuts"
-        }
-    }
-
-    private var searchField: some View {
-        HStack(spacing: 7) {
-            Button {
-                searching = true
-                NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)
-            } label: {
-                Label(searchHelp, systemImage: "magnifyingglass").labelStyle(.iconOnly)
-            }
-            .keyboardShortcut("f")
-            .buttonStyle(.plain)
-            TextField(searchPlaceholder, text: $search)
-                .textFieldStyle(.plain)
-                .focused($searching)
-                .foregroundStyle(Atlas.ink)
-                .font(.system(size: 13))
-            if !search.isEmpty {
-                Button("Clear search", systemImage: "xmark.circle.fill") {
-                    search = ""
-                    searching = true
-                }
-                .labelStyle(.iconOnly).buttonStyle(.plain)
+        case .clipboard:
+            if let model = state.clipboard, let monitor = state.clipboardMonitor {
+                ClipboardView(model: model, monitor: monitor, enableHistory: { state.enableClipboardHistory() })
             } else {
-                Text("⌘F").font(.system(size: 11, weight: .medium)).accessibilityHidden(true)
+                ContentUnavailableView("Clipboard history is unavailable", systemImage: "doc.on.clipboard",
+                                       description: Text(state.error ?? "The clipboard database could not open."))
+            }
+        case .recordings:
+            RecordingsView(meetings: state.meetings, search: search, boardVisible: state.boardVisible)
+                .padding(14)
+        case .dictation:
+            dictation
+        case .controls, .snippets:
+            board
+        }
+    }
+
+    private var dictation: some View {
+        HStack(alignment: .top, spacing: 12) {
+            ScrollView(.vertical) {
+                VStack(spacing: 12) {
+                    if let shortcuts = matches.first(where: { $0.topic == .dictation }) {
+                        AtlasCard(section: shortcuts, lanes: 1)
+                    }
+                    DictationSettingsCard()
+                }
+            }
+            .scrollIndicators(.never)
+            .frame(width: 340)
+            VoiceHistoryView(search: search, boardVisible: state.boardVisible)
+        }
+        .padding(14)
+    }
+
+    private var board: some View {
+        let visible = matches.filter { topic.shows($0) }
+        return GeometryReader { geometry in
+            Group {
+                if visible.isEmpty {
+                    ContentUnavailableView {
+                        Label("No matching shortcuts", systemImage: "magnifyingglass")
+                    } actions: {
+                        Button("Clear search") { state.search = "" }
+                    }
+                } else {
+                    ScrollView {
+                        AtlasBoard(sections: visible, topic: topic, filtering: !search.isEmpty,
+                                   wide: geometry.size.width >= 1080)
+                            .padding(14)
+                    }
+                    .coordinateSpace(name: "boardViewport")
+                    .id([topic.rawValue, search])
+                }
+            }
+            .onPreferenceChange(DateFrame.self) { frame in
+                dateVisible = !frame.isEmpty && CGRect(origin: .zero, size: geometry.size).intersects(frame)
             }
         }
-        .foregroundStyle(Atlas.secondary)
-        .padding(.horizontal, 10)
-        .frame(minWidth: 142, idealWidth: 218, maxWidth: 238, minHeight: 31)
-        .background(.black.opacity(0.22), in: RoundedRectangle(cornerRadius: 9))
-        .overlay(RoundedRectangle(cornerRadius: 9)
-            .strokeBorder(searching ? Atlas.blue.opacity(0.76) : .white.opacity(0.12)))
     }
 }
+
+// MARK: - Board
 
 private struct AtlasBoard: View {
     let sections: [ShortcutSection]
     let topic: AtlasTopic
     let filtering: Bool
-    let count: Int
+    let wide: Bool
+
+    private var count: Int { wide ? 4 : 3 }
+
+    private func named(_ titles: [String]) -> [ShortcutSection] {
+        titles.compactMap { title in sections.first { $0.title == title } }
+    }
 
     var body: some View {
-        if topic == .all && !filtering {
-            // Keep related controls together and align the break before the longer snippet tables.
-            let primary = [
-                ["App switching"],
-                ["AI model", "AI effort", "AI speed", "Workflowy"],
-                ["Dictation", "Recording", "AJAZZ", "Foot pedals"],
-                ["Date & time", "AI coding"],
-            ]
-            let titles = primary.prefix(count).flatMap { $0 }
-            VStack(spacing: 16) {
-                columns(primary.prefix(count).map { names in
-                    names.compactMap { title in sections.first { $0.title == title } }
-                })
-                let rest = sections.filter { !titles.contains($0.title) }
-                if rest.count > count {
-                    columns([Array(rest.dropLast(2))] + rest.suffix(2).map { [$0] })
-                } else if !rest.isEmpty {
-                    columns(rest.map { [$0] }, wide: rest.count == 2)
-                }
-            }
-        } else if topic == .apps, let apps = sections.first {
-            AtlasCard(section: apps, lanes: min(count, max(1, (apps.rows.count + 6) / 7)))
-                .frame(maxWidth: apps.rows.count < 8 ? 440 : .infinity)
+        if topic == .controls && !filtering {
+            controls
         } else {
-            columns(distributed)
+            columns(distributed(sections, into: count))
         }
     }
 
-    private var distributed: [[ShortcutSection]] {
-        var groups = Array(repeating: [ShortcutSection](), count: min(count, sections.count))
+    /// Apps across the top, everyday keys, then AI, then the hardware at the bottom.
+    private var controls: some View {
+        let apps = named(["App switching"])
+        let keys = named(["Clipboard", "Workflowy", "Apple Music", "Recording"])
+        let ai = named(["AI model", "AI effort", "AI speed"])
+        let hardware = named(["Foot pedals", "AJAZZ"])
+        let placed = Set((apps + keys + ai + hardware).map(\.title))
+        let rest = sections.filter { !placed.contains($0.title) }
+        return VStack(spacing: 12) {
+            ForEach(apps, id: \.title) { section in
+                AtlasCard(section: section, lanes: min(count, max(1, (section.rows.count + 6) / 7)))
+            }
+            if !keys.isEmpty {
+                columns(distributed(keys, into: wide ? 4 : 2))
+            }
+            if !ai.isEmpty {
+                columns(ai.map { [$0] })
+            }
+            if !hardware.isEmpty {
+                columns(hardware.map { [$0] })
+            }
+            if !rest.isEmpty {
+                columns(distributed(rest, into: count))
+            }
+        }
+    }
+
+    /// Fill columns tallest card first, always into the shortest column.
+    private func distributed(_ sections: [ShortcutSection], into count: Int) -> [[ShortcutSection]] {
+        var groups = Array(repeating: [ShortcutSection](), count: max(1, min(count, sections.count)))
         var heights = Array(repeating: 0, count: groups.count)
         for section in sections.sorted(by: { $0.rows.count > $1.rows.count }) {
             guard let index = heights.indices.min(by: { heights[$0] < heights[$1] }) else { break }
@@ -316,12 +358,12 @@ private struct AtlasBoard: View {
         return groups
     }
 
-    private func columns(_ groups: [[ShortcutSection]], wide: Bool = false) -> some View {
+    private func columns(_ groups: [[ShortcutSection]]) -> some View {
         HStack(alignment: .top, spacing: 12) {
             ForEach(groups.indices, id: \.self) { index in
                 VStack(spacing: 12) {
                     ForEach(groups[index], id: \.title) { section in
-                        AtlasCard(section: section, lanes: wide ? 2 : 1)
+                        AtlasCard(section: section, lanes: 1)
                             .background {
                                 if section.title == "Date & time" {
                                     GeometryReader { proxy in
@@ -335,6 +377,118 @@ private struct AtlasBoard: View {
                 .frame(maxWidth: .infinity)
             }
         }
-        .frame(maxWidth: groups.count == 1 ? 440 : groups.count == 2 && !wide ? 860 : .infinity)
+        .frame(maxWidth: groups.count == 1 ? 440 : .infinity)
+    }
+}
+
+// MARK: - Dictation settings
+
+/// The Raw, Transcript and Polished choices, styled like the shortcut cards.
+private struct DictationSettingsCard: View {
+    @AppStorage("RawProvider") private var rawProvider = "Function"
+    @AppStorage("TranscriptMode") private var transcriptMode = TranscriptMode.selected()
+    @AppStorage("PolishProvider") private var polishProvider = PolishProvider.function
+    @AppStorage("ComparePolish") private var comparePolish = false
+    @AppStorage("CompareMessengerRaw") private var compareMessengerRaw = false
+    @AppStorage("CompareRaw") private var compareRaw = false
+
+    private let accent = Color(red: 0.42, green: 1, blue: 0.79)
+
+    private var selectedModel: String {
+        (VoiceProvider(rawValue: rawProvider) ?? .elevenLabs).modelName
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(accent)
+                    .frame(width: 24, height: 24)
+                    .background(accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+                Text("Dictation settings").font(.system(size: 14, weight: .semibold))
+                Spacer(minLength: 2)
+            }
+            .frame(height: 39)
+            .padding(.horizontal, 12)
+            .accessibilityAddTraits(.isHeader)
+
+            VStack(spacing: 2) {
+                setting("Raw", icon: "waveform",
+                        help: "Insert " + selectedModel + (compareRaw ? " and compare all raw providers" : " only")) {
+                    Menu {
+                        Picker("Insert raw text from", selection: $rawProvider) {
+                            ForEach(VoiceProvider.allCases, id: \.rawValue) { provider in
+                                Text(provider.modelName).tag(provider.rawValue)
+                            }
+                        }.pickerStyle(.inline)
+                        Divider()
+                        Toggle("Run all for comparison", isOn: $compareRaw)
+                        Divider()
+                        Toggle("Compare Function and Aqua in Russian-enabled chats", isOn: $compareMessengerRaw)
+                    } label: {
+                        Text(selectedModel + (compareRaw ? " + all" : ""))
+                    }
+                }
+                setting("Transcript", icon: "captions.bubble", help: "Live transcript when Zoom is the primary provider") {
+                    Menu {
+                        Picker("Transcript", selection: $transcriptMode) {
+                            ForEach(TranscriptMode.allCases, id: \.self) { mode in
+                                Text(mode.rawValue).tag(mode)
+                            }
+                        }.pickerStyle(.inline)
+                    } label: {
+                        Text(transcriptMode.rawValue)
+                    }
+                }
+                setting("Polished", icon: "sparkles",
+                        help: "Insert " + polishProvider.rawValue + (comparePolish ? " and compare both in Dictation history" : "") + ". Function keeps the raw transcript.") {
+                    Menu {
+                        Picker("Insert polished text from", selection: $polishProvider) {
+                            ForEach(PolishProvider.allCases, id: \.self) { provider in
+                                Text(provider.rawValue).tag(provider)
+                            }
+                        }.pickerStyle(.inline)
+                        Divider()
+                        Toggle("Run all for comparison", isOn: $comparePolish)
+                    } label: {
+                        Text(polishProvider.rawValue + (comparePolish ? " + all" : ""))
+                    }
+                }
+            }
+            .padding(.horizontal, 6)
+        }
+        .padding(.bottom, 8)
+        .foregroundStyle(Atlas.ink)
+        .background {
+            shape.fill(Color(red: 0.138, green: 0.142, blue: 0.158))
+                .overlay(shape.fill(LinearGradient(colors: [accent.opacity(0.065), .clear],
+                                                   startPoint: .topLeading, endPoint: .init(x: 0.75, y: 0.52))))
+                .overlay(shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.15), .white.opacity(0.065)],
+                                                          startPoint: .top, endPoint: .bottom)))
+                .shadow(color: .black.opacity(0.17), radius: 4, y: 2)
+        }
+    }
+
+    private func setting<Control: View>(_ name: String, icon: String, help: String,
+                                        @ViewBuilder control: () -> Control) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(Atlas.secondary)
+                .frame(width: 18)
+            Text(name).font(.system(size: 12.5, weight: .medium))
+            Spacer(minLength: 6)
+            control()
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Atlas.blue)
+        }
+        .frame(height: 30)
+        .padding(.horizontal, 7)
+        .background(.black.opacity(0.13), in: RoundedRectangle(cornerRadius: 7))
+        .help(help)
     }
 }

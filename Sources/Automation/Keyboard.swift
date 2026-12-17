@@ -22,6 +22,16 @@ final class Keyboard {
         key == 44 && modifiers(flags) == [.maskControl, .maskAlternate, .maskCommand]
     }
 
+    /// ⌃V: Clipboard history.
+    static func opensClipboard(_ key: Int, _ flags: CGEventFlags) -> Bool {
+        key == 9 && modifiers(flags) == .maskControl
+    }
+
+    /// ⌃⇧V: paste the previous clip without opening anything.
+    static func pastesPrevious(_ key: Int, _ flags: CGEventFlags) -> Bool {
+        key == 9 && modifiers(flags) == [.maskControl, .maskShift]
+    }
+
     static func startsRecording(_ key: Int, _ flags: CGEventFlags) -> Bool {
         key == 15 && modifiers(flags) == [.maskControl, .maskAlternate, .maskCommand]
     }
@@ -31,6 +41,15 @@ final class Keyboard {
     }
 
     var toggleBoard: () -> Void = {}
+    var openClipboard: () -> Void = {}
+    var pastePrevious: () -> Void = {}
+    /// True while Automation's own window has the keyboard. It is non-activating, so the app underneath
+    /// still looks frontmost and would otherwise get snippets and app shortcuts typed into the window.
+    var isUnifiedWindowKey: () -> Bool = { false }
+    /// ⌘C or ⌘X anywhere: the clipboard is about to change.
+    var onCopyKeystroke: () -> Void = {}
+    /// ⌘V in another app: a Paste Stack moves to its next clip.
+    var onPasteKeystroke: () -> Void = {}
     var startRecording: () -> Void = {}
     var stopRecording: () -> Void = {}
     let voiceKeys = VoiceKeys()
@@ -73,26 +92,34 @@ final class Keyboard {
         let key = Int(event.getIntegerValueField(.keyboardEventKeycode))
         if type == .keyUp { return held.remove(key) != nil }
         guard type == .keyDown else { expansion.reset(); return false }
-        if Self.togglesBoard(key, event.flags) {
+        let repeating = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        let globals: [((Int, CGEventFlags) -> Bool, () -> Void)] = [
+            (Self.togglesBoard, toggleBoard), (Self.opensClipboard, openClipboard),
+            (Self.pastesPrevious, pastePrevious), (Self.startsRecording, startRecording),
+            (Self.stopsRecording, stopRecording),
+        ]
+        for (matches, action) in globals where matches(key, event.flags) {
             expansion.reset()
-            if held.insert(key).inserted && event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
-                DispatchQueue.main.async { [toggleBoard] in toggleBoard() }
+            if held.insert(key).inserted && !repeating {
+                DispatchQueue.main.async(execute: action)
             }
             return true
         }
-        if Self.startsRecording(key, event.flags) {
-            expansion.reset()
-            if held.insert(key).inserted && event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
-                DispatchQueue.main.async { [startRecording] in startRecording() }
+        let unifiedWindowKey = isUnifiedWindowKey()
+        // Watch, never swallow: the app still gets its ⌘C, ⌘X and ⌘V.
+        if Self.modifiers(event.flags) == .maskCommand && !repeating && (key == 8 || key == 7 || key == 9) {
+            if key == 9 {
+                if !unifiedWindowKey { DispatchQueue.main.async { [onPasteKeystroke] in onPasteKeystroke() } }
+            } else {
+                DispatchQueue.main.async { [onCopyKeystroke] in onCopyKeystroke() }
             }
-            return true
+            expansion.reset()
+            return false
         }
-        if Self.stopsRecording(key, event.flags) {
+        // Typing in Automation's window must not expand snippets or reach T3 Code underneath.
+        if unifiedWindowKey {
             expansion.reset()
-            if held.insert(key).inserted && event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
-                DispatchQueue.main.async { [stopRecording] in stopRecording() }
-            }
-            return true
+            return false
         }
         if expansion.handle(event, proxy: proxy) ||
             appCommands.handle(key: key, flags: event.flags, repeating: event.getIntegerValueField(.keyboardEventAutorepeat) != 0) {

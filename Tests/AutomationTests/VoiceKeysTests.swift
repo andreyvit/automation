@@ -39,7 +39,8 @@ final class VoiceKeysTests: XCTestCase {
         let cards = ShortcutCatalog.sections.filter { $0.topic == .dictation }
         XCTAssertEqual(cards.map(\.title), ["Dictation"])
         XCTAssertEqual(AtlasTopic.dictation.rawValue, "Dictation")
-        XCTAssertEqual(AtlasTopic.dictation.shortcut, "6")
+        XCTAssertEqual(AtlasTopic.dictation.letterShortcut, "D")
+        XCTAssertEqual(AtlasTopic.dictation.shortcut, "3")
         XCTAssertEqual(cards.first?.rows.count, 8)
         XCTAssertEqual(cards.first?.rows.first { $0.keys == "F5" }?.detail, "Mic · Mouse 5")
         XCTAssertEqual(cards.first?.rows.first { $0.name == "Send" }?.detail, "Mouse 4 · ⌘F5")
