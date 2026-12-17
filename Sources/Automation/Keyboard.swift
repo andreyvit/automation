@@ -22,7 +22,17 @@ final class Keyboard {
         key == 44 && modifiers(flags) == [.maskControl, .maskAlternate, .maskCommand]
     }
 
+    static func startsRecording(_ key: Int, _ flags: CGEventFlags) -> Bool {
+        key == 15 && modifiers(flags) == [.maskControl, .maskAlternate, .maskCommand]
+    }
+
+    static func stopsRecording(_ key: Int, _ flags: CGEventFlags) -> Bool {
+        key == 1 && modifiers(flags) == [.maskControl, .maskAlternate, .maskCommand]
+    }
+
     var toggleBoard: () -> Void = {}
+    var startRecording: () -> Void = {}
+    var stopRecording: () -> Void = {}
     let voiceKeys = VoiceKeys()
     private let expansion = Expansion()
     var tapFailed: (() -> Void)?
@@ -67,6 +77,20 @@ final class Keyboard {
             expansion.reset()
             if held.insert(key).inserted && event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
                 DispatchQueue.main.async { [toggleBoard] in toggleBoard() }
+            }
+            return true
+        }
+        if Self.startsRecording(key, event.flags) {
+            expansion.reset()
+            if held.insert(key).inserted && event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+                DispatchQueue.main.async { [startRecording] in startRecording() }
+            }
+            return true
+        }
+        if Self.stopsRecording(key, event.flags) {
+            expansion.reset()
+            if held.insert(key).inserted && event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+                DispatchQueue.main.async { [stopRecording] in stopRecording() }
             }
             return true
         }
