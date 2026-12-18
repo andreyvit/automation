@@ -86,12 +86,13 @@ Use native T3 cron tasks for scheduled work. Their results stay in T3.
 
 ## Test and switch
 
-1. Before enabling a real route, verify the service account's T3 session
-   against the installed build. Test text, direct OGG/Opus transcription
-   (including long and mixed-language notes), a photo, an album, a switch
-   during preparation and a reply to the old route. Confirm no output from
-   unrelated runs. Check failure notices with a disposable provider. Test
-   a restart only in an isolated environment.
+1. Confirm that t3-skiros.service serves T3 on 127.0.0.1:3773. Use two
+   throwaway chats, Live=false and empty Hooks. Verify both IDs in T3
+   before starting. The `-check` command checks the T3 connection but
+   skips destination lookup, Telegram and Scribe.
+   Send made-up text to Chief, switch with /therapy and send a short voice
+   note and a photo. Reply to the earlier Chief answer. Check both chats
+   in T3 and confirm /where still reports Therapy.
 2. After separate approval, disable the old Chief schedules and retire the
    old chats. Keep their history on Acrux. Start fresh Chief and Therapy
    chats in the Skiros Me project and recreate the four Chief schedules there.
