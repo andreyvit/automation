@@ -8,8 +8,6 @@ let package = Package(
         .library(name: "AutomationMobileCore", targets: ["AutomationMobileCore"]),
     ],
     targets: [
-        .executableTarget(name: "Automation"),
-        .testTarget(name: "AutomationTests", dependencies: ["Automation"]),
         .target(name: "AutomationMobileCore"),
         .testTarget(name: "AutomationMobileCoreTests", dependencies: ["AutomationMobileCore"]),
     ]
