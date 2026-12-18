@@ -101,7 +101,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 		return
 	}
-	id, valid := authenticate(req, body, route.Secret)
+	id, signedAt, valid := authenticate(req, body, route.Secret)
 	if !valid {
 		w.WriteHeader(401)
 		return
@@ -110,8 +110,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(400)
 		return
 	}
-	if err := h.reserve(name, id); err != nil {
-		if errors.Is(err, errReplay) {
+	if err := h.reserve(name, id, signedAt); err != nil {
+		if errors.Is(err, errExpired) {
+			w.WriteHeader(401)
+		} else if errors.Is(err, errReplay) {
 			w.WriteHeader(409)
 		} else {
 			w.WriteHeader(503)
@@ -142,10 +144,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	w.WriteHeader(202)
 }
 
-func authenticate(req *http.Request, body []byte, secret string) (string, bool) {
+func authenticate(req *http.Request, body []byte, secret string) (string, int64, bool) {
 	for _, k := range []string{"X-Hook-Timestamp", "X-Hook-ID", "X-Hook-Signature"} {
 		if len(req.Header.Values(k)) != 1 {
-			return "", false
+			return "", 0, false
 		}
 	}
 	ts := req.Header.Get("X-Hook-Timestamp")
@@ -153,16 +155,16 @@ func authenticate(req *http.Request, body []byte, secret string) (string, bool) 
 	seconds, err := strconv.ParseInt(ts, 10, 64)
 	now := time.Now()
 	if err != nil || seconds < now.Add(-skew).Unix() || seconds > now.Add(skew).Unix() || !segment.MatchString(id) {
-		return "", false
+		return "", 0, false
 	}
 	sig, err := hex.DecodeString(req.Header.Get("X-Hook-Signature"))
 	if err != nil {
-		return "", false
+		return "", 0, false
 	}
 	mac := hmac.New(sha256.New, []byte(secret))
 	fmt.Fprintf(mac, "POST\n%s\n%s\n%s\n", req.URL.Path, ts, id)
 	mac.Write(body)
-	return id, hmac.Equal(mac.Sum(nil), sig)
+	return id, seconds, hmac.Equal(mac.Sum(nil), sig)
 }
 
 func validFields(body []byte, fields map[string]string) bool {
@@ -192,11 +194,12 @@ func validFields(body []byte, fields map[string]string) bool {
 	return true
 }
 
+var errExpired = errors.New("expired hook")
 var errReplay = errors.New("replayed hook")
 
 // Reserve before sending. Even an interrupted POST may have started a task.
 // Expire on traffic only, after the entire timestamp acceptance window.
-func (h *handler) reserve(name, id string) error {
+func (h *handler) reserve(name, id string, signedAt int64) error {
 	key := sha256.Sum256([]byte(name + "/" + id))
 	return h.db.Update(func(tx *bbolt.Tx) error {
 		seen, err := tx.CreateBucketIfNotExists([]byte("hooks.seen"))
@@ -208,6 +211,11 @@ func (h *handler) reserve(name, id string) error {
 			return err
 		}
 		now := time.Now()
+		// Revalidate after acquiring the write lock, before evicting any
+		// receipt. A request waiting for fsync may have aged out.
+		if signedAt < now.Add(-skew).Unix() || signedAt > now.Add(skew).Unix() {
+			return errExpired
+		}
 		c := expiry.Cursor()
 		for k, _ := c.First(); k != nil && binary.BigEndian.Uint64(k) < uint64(now.Unix()); k, _ = c.First() {
 			if err := seen.Delete(k[8:]); err != nil {

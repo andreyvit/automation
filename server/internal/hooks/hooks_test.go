@@ -183,7 +183,7 @@ func TestReplayExpiryAndRouteIsolation(t *testing.T) {
 	db := openDB(t, filepath.Join(t.TempDir(), "db"))
 	h := &handler{db: db}
 	for _, name := range []string{"build", "other"} {
-		if err := h.reserve(name, "same"); err != nil {
+		if err := h.reserve(name, "same", time.Now().Unix()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -204,10 +204,15 @@ func TestReplayExpiryAndRouteIsolation(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.reserve("build", "same"); err != nil {
+	// A request that was valid before waiting on the writer lock cannot
+	// reuse the expired reservation once it too has expired.
+	if err := h.reserve("build", "same", time.Now().Add(-skew-time.Second).Unix()); err != errExpired {
+		t.Fatalf("expired signature replay accepted: %v", err)
+	}
+	if err := h.reserve("build", "same", time.Now().Unix()); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.reserve("other", "same"); err != errReplay {
+	if err := h.reserve("other", "same", time.Now().Unix()); err != errReplay {
 		t.Fatalf("other route lost protection: %v", err)
 	}
 }
