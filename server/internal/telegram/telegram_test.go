@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -180,4 +181,28 @@ func TestRetryRejectedChunkOnly(t *testing.T) {
 	if strings.Join(requests, ",") != "first,second,second,uncertain" {
 		t.Fatal(requests)
 	}
+}
+
+func TestSendRetryClassification(t *testing.T) {
+	for _, code := range []int{500, 502, 503, 504} {
+		c := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(code)
+			fmt.Fprintf(w, `{"ok":false,"error_code":%d}`, code)
+		})
+		_, err := c.sendOnce(t.Context(), 1, "chunk")
+		var retry *retryable
+		if err == nil || errors.As(err, &retry) != (code == 500 || code == 503) {
+			t.Fatalf("HTTP %d: %v", code, err)
+		}
+	}
+	c := New("test-token", "")
+	c.http.Transport = &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+		return nil, &net.OpError{Op: "dial", Err: errors.New("private")}
+	}}
+	_, err := c.sendOnce(t.Context(), 1, "chunk")
+	var retry *retryable
+	if !errors.As(err, &retry) {
+		t.Fatal("failed dial should retry")
+	}
+	checkSafe(t, err)
 }

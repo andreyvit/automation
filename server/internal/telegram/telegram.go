@@ -198,6 +198,10 @@ func (c *Client) request(ctx context.Context, op, url, contentType string, body 
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		safe := fmt.Errorf("%s: HTTP %d", op, resp.StatusCode)
+		// A gateway can emit Telegram-shaped JSON after the upstream accepted the send.
+		if resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout {
+			return nil, safe
+		}
 		if op == "telegram sendMessage" && (resp.StatusCode == 429 || resp.StatusCode >= 500) {
 			var response struct {
 				OK         *bool
