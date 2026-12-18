@@ -129,6 +129,9 @@ func (c Config) route(tx *bolt.Tx, u *telegram.Update) (string, string, error) {
 func (c Config) intake(db *bolt.DB, batch []telegram.Update, now time.Time) (int64, error) {
 	var next int64
 	err := db.Update(func(tx *bolt.Tx) error {
+		if now.IsZero() {
+			now = time.Now()
+		}
 		b := tx.Bucket(state)
 		q := tx.Bucket(jobs)
 		groups := tx.Bucket(albums)
@@ -154,7 +157,8 @@ func (c Config) intake(db *bolt.DB, batch []telegram.Update, now time.Time) (int
 					if now.Before(first.After) {
 						// Never dispatch part of an album if a later caption
 						// or reply casts doubt on its original destination.
-						if u.Unsupported || u.PhotoID == "" || strings.HasPrefix(strings.TrimSpace(u.Text), "/") || u.ReplyTo != 0 || len(first.Updates) >= 10 {
+						conflict := u.ReplyTo != 0 && u.ReplyTo != first.Updates[0].ReplyTo
+						if u.Unsupported || u.PhotoID == "" || strings.HasPrefix(strings.TrimSpace(u.Text), "/") || conflict || len(first.Updates) >= 10 {
 							first = job{Notice: "Ambiguous album. Switch destination first and resend."}
 						} else {
 							first.Updates = append(first.Updates, u)

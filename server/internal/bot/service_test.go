@@ -272,3 +272,41 @@ func TestAlbumClaimRechecksDelayedIntake(t *testing.T) {
 		t.Fatal("sent stale group")
 	}
 }
+
+func TestAlbumReplyIDs(t *testing.T) {
+	for _, reply := range []int64{0, 42, 43} {
+		s, _ := fixture(t)
+		if err := s.Notify(t.Context(), "therapy", "earlier"); err != nil {
+			t.Fatal(err)
+		}
+		a := update(1, "")
+		a.ReplyTo = 42
+		a.PhotoID = "first"
+		a.Album = "album"
+		b := a
+		b.ID = 2
+		b.PhotoID = "second"
+		b.ReplyTo = reply
+		if _, err := s.intake(s.db, []telegram.Update{a, b}, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		j := read(t, s, 1)
+		if reply == 43 {
+			if j.Notice == "" || len(j.Updates) != 0 {
+				t.Fatal("mismatched quotes accepted")
+			}
+		} else if j.Route != "therapy" || len(j.Updates) != 2 {
+			t.Fatal("matching quote rejected")
+		}
+	}
+}
+func TestReconnectOutageBudget(t *testing.T) {
+	var r reconnect
+	now := time.Now()
+	if r.next(now, now) != time.Second || r.next(now, now.Add(45*time.Second)) <= 0 || r.next(now.Add(89*time.Second), now.Add(91*time.Second)) > 0 {
+		t.Fatal("wrong outage window")
+	}
+	if r.next(now, now.Add(time.Hour)) != time.Second {
+		t.Fatal("healthy stream did not reset backoff")
+	}
+}

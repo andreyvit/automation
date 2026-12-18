@@ -62,19 +62,23 @@ func (s *Service) poll(ctx context.Context, wake chan struct{}) error {
 	for ctx.Err() == nil {
 		updates, err := s.tg.Poll(ctx, n)
 		if err != nil {
-			s.offline.Store(true)
+			if !s.offline.Swap(true) {
+				log.Printf("Telegram polling failed: %v", err)
+			}
 			if !pause(ctx, delay) {
 				break
 			}
 			delay = min(30*time.Second, 2*delay)
 			continue
 		}
-		s.offline.Store(false)
+		if s.offline.Swap(false) {
+			log.Print("Telegram polling resumed")
+		}
 		delay = time.Second
 		if len(updates) == 0 {
 			continue
 		}
-		n, err = s.intake(s.db, updates, time.Now())
+		n, err = s.intake(s.db, updates, time.Time{})
 		if err != nil {
 			return err
 		}
@@ -196,6 +200,23 @@ func permanentFailure(err error) string {
 	return ""
 }
 
+// A long healthy subscription starts a new outage budget. Never put a
+// deadline on a healthy run just because it reconnected earlier.
+type reconnect struct {
+	until time.Time
+	delay time.Duration
+}
+
+func (r *reconnect) next(start, now time.Time) time.Duration {
+	if r.until.IsZero() || now.Sub(start) >= time.Minute {
+		r.until = now.Add(90 * time.Second)
+		r.delay = time.Second
+	}
+	delay := min(r.delay, r.until.Sub(now))
+	r.delay = min(15*time.Second, 2*r.delay)
+	return delay
+}
+
 func (s *Service) process(ctx context.Context, id int64, j job) error {
 	if !j.After.IsZero() {
 		// An intake transaction may have extended or rejected the album since
@@ -230,15 +251,21 @@ func (s *Service) process(ctx context.Context, id int64, j job) error {
 	if j.Run != "" {
 		var result bridge.Result
 		var err error
-		for _, delay := range []time.Duration{0, time.Second, 3 * time.Second, 10 * time.Second, 30 * time.Second} {
-			if delay > 0 && !pause(ctx, delay) {
-				return ctx.Err()
-			}
+		var outage reconnect
+		for {
+			start := time.Now()
 			result, err = s.t3.Wait(ctx, s.Routes[j.Route], j.Run)
+			if err == nil || ctx.Err() != nil {
+				break
+			}
 			if reason := permanentFailure(err); reason != "" {
 				return s.problem(ctx, id, j.Route, reason)
 			}
-			if err == nil {
+			delay := outage.next(start, time.Now())
+			if delay == time.Second {
+				log.Print("T3 result stream disconnected, reconnecting")
+			}
+			if delay <= 0 || !pause(ctx, delay) {
 				break
 			}
 		}
@@ -266,6 +293,7 @@ func (s *Service) process(ctx context.Context, id int64, j job) error {
 			return ctx.Err()
 		}
 		if err != nil {
+			log.Printf("Telegram media preparation failed: %v", err)
 			return s.problem(ctx, id, j.Route, "Could not prepare message. Please resend.")
 		}
 		msg.ID = s.messageID(id)
@@ -287,6 +315,9 @@ func (s *Service) process(ctx context.Context, id int64, j job) error {
 		if err == nil && run != "" {
 			return s.store(id, job{Route: j.Route, Run: run})
 		}
+		if delay == time.Second && ctx.Err() == nil {
+			log.Print("T3 submission unconfirmed, retrying")
+		}
 		if !pause(send, delay) {
 			break
 		}
@@ -299,6 +330,7 @@ func (s *Service) process(ctx context.Context, id int64, j job) error {
 
 func (s *Service) problem(ctx context.Context, id int64, route, text string) error {
 	s.failures.Add(1)
+	log.Print(text) // fixed diagnostic only, never the submitted message
 	return s.send(ctx, id, route, text)
 }
 
