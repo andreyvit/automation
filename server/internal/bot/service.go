@@ -62,6 +62,9 @@ func (s *Service) poll(ctx context.Context, wake chan struct{}) error {
 	for ctx.Err() == nil {
 		updates, err := s.tg.Poll(ctx, n)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			if !s.offline.Swap(true) {
 				log.Printf("Telegram polling failed: %v", err)
 			}

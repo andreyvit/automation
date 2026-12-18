@@ -310,3 +310,18 @@ func TestReconnectOutageBudget(t *testing.T) {
 		t.Fatal("healthy stream did not reset backoff")
 	}
 }
+
+func TestShutdownDoesNotReportOutage(t *testing.T) {
+	s, f := fixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	wake := make(chan struct{}, 1)
+	go func() { done <- s.poll(ctx, wake) }()
+	f.in <- []telegram.Update{update(1, "test")}
+	receive(t, wake)
+	cancel()
+	if err := receive(t, done); !errors.Is(err, context.Canceled) || s.offline.Load() {
+		t.Fatalf("shutdown: %v, offline=%v", err, s.offline.Load())
+	}
+}
