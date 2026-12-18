@@ -84,7 +84,7 @@ Use native T3 cron tasks for scheduled work. Their results stay in T3.
   stays down. Check T3 and the status counter. If the original run is outside
   the recent history window, the bot retrieves its status and links to T3.
 
-## Rehearsal and cutover
+## Test and switch
 
 1. Before enabling a real route, verify the service account's T3 session
    against the installed build. Test text, direct OGG/Opus transcription
@@ -92,22 +92,10 @@ Use native T3 cron tasks for scheduled work. Their results stay in T3.
    during preparation and a reply to the old route. Confirm no output from
    unrelated runs. Check failure notices with a disposable provider. Test
    a restart only in an isolated environment.
-2. Inventory each assistant's model, instructions, skills, MCP access and
-   paths. Measure dispatch latency on a long thread because each submission reads the run list twice. Record pass or fail for each actual dependency, including calendar,
-   contacts, iCloud exports and any Mac delegation. Check Git sync on main
-   from each writer. A checkout alone doesn't supply Mac-only data.
-3. Move a disposable conversation both ways first. Check context, missing
-   attachments, checkout location and the immediate continuation turn.
-   Use a harmless continuation. Returning creates another import with a
-   new ID. Rehearse replacing schedules and verify a single firing.
-4. Obtain separate approval with the gaps, return plan and current schedule
-   inventory. Until then leave original conversations and schedules alone.
-   After approval, move one conversation at a time during a quiet window.
-   Verify each in T3, restore the intended project checkout, replace schedules
-   between firings and update saved references, including audit and mobile
-   links. Stop on any failure. A moved source becomes read-only.
-5. Keep the bot on disposable destinations until both moves are verified.
-   Pause chat use, confirm no pending jobs, stop the service, update the two
+2. After separate approval, disable the old Chief schedules and retire the
+   old chats. Keep their history on Acrux. Start fresh Chief and Therapy
+   chats in the Skiros Me project and recreate the four Chief schedules there.
+3. Pause chat use, confirm no pending jobs, stop the service, update the two
    IDs and set Live to true. Run `-rebind` with the same data directory
    to keep the Telegram offset and webhook receipts while clearing old reply
    mappings and resetting to /chief. Never delete state to bypass the check.
