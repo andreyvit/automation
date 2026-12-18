@@ -1,0 +1,48 @@
+name: AutomationMobile
+
+options:
+  bundleIdPrefix: com.andreyvit
+  deploymentTarget:
+    iOS: "26.0"
+  createIntermediateGroups: true
+  groupSortPosition: top
+
+packages:
+  Automation:
+    path: ..
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    CODE_SIGN_STYLE: Automatic
+
+targets:
+  AutomationMobile:
+    type: application
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: App
+        excludes:
+          - Info.plist
+    dependencies:
+      - package: Automation
+        product: AutomationMobileCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.andreyvit.AutomationMobile
+        INFOPLIST_FILE: App/Info.plist
+        TARGETED_DEVICE_FAMILY: "1"
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS: YES
+
+schemes:
+  AutomationMobile:
+    build:
+      targets:
+        AutomationMobile: all
+    run:
+      config: Debug
+    test:
+      config: Debug
