@@ -1,5 +1,7 @@
 import AVFoundation
 import AppKit
+import Contacts
+import EventKit
 import OSLog
 import ServiceManagement
 import SwiftUI
@@ -15,6 +17,10 @@ final class Setup: ObservableObject {
     @Published var listening = false
     @Published var login = SMAppService.mainApp.status
     @Published var microphone = AVCaptureDevice.authorizationStatus(for: .audio)
+    @Published var calendarsAccess = EKEventStore.authorizationStatus(for: .event)
+    @Published var remindersAccess = EKEventStore.authorizationStatus(for: .reminder)
+    @Published var contactsAccess = CNContactStore.authorizationStatus(for: .contacts)
+    @Published var mcpStatus = "Starting…"
     @Published var error: String?
     @Published private(set) var boardVisible = false
     @Published var topic = AtlasTopic.controls {
@@ -402,6 +408,48 @@ final class Setup: ObservableObject {
         _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
     }
+
+    func refreshMCPPermissions() {
+        let cal = EKEventStore.authorizationStatus(for: .event)
+        if calendarsAccess != cal { calendarsAccess = cal }
+        let rem = EKEventStore.authorizationStatus(for: .reminder)
+        if remindersAccess != rem { remindersAccess = rem }
+        let con = CNContactStore.authorizationStatus(for: .contacts)
+        if contactsAccess != con { contactsAccess = con }
+    }
+
+    func requestCalendars() {
+        if calendarsAccess == .notDetermined {
+            Task {
+                _ = try? await EKEventStore().requestFullAccessToEvents()
+                refreshMCPPermissions()
+            }
+        } else {
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars")!)
+        }
+    }
+
+    func requestReminders() {
+        if remindersAccess == .notDetermined {
+            Task {
+                _ = try? await EKEventStore().requestFullAccessToReminders()
+                refreshMCPPermissions()
+            }
+        } else {
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Reminders")!)
+        }
+    }
+
+    func requestContacts() {
+        if contactsAccess == .notDetermined {
+            Task {
+                _ = try? await CNContactStore().requestAccess(for: .contacts)
+                refreshMCPPermissions()
+            }
+        } else {
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Contacts")!)
+        }
+    }
 }
 
 /// Clipboard is a compact overlay; the other tabs are a roomy workspace. Each remembers its own size.
@@ -596,6 +644,27 @@ private struct AtlasMoreMenu: View {
                     ClipboardMenuItems(state: state, monitor: monitor, model: model)
                 } else {
                     Text("Clipboard history unavailable")
+                }
+            }
+            Section("MCP Server") {
+                Text(state.mcpStatus)
+                if state.calendarsAccess == .fullAccess {
+                    Text("Calendars: full access")
+                } else {
+                    Button("Calendars: \(MCPEventKitProvider.statusDescription(state.calendarsAccess)) — Allow…",
+                           action: state.requestCalendars)
+                }
+                if state.remindersAccess == .fullAccess {
+                    Text("Reminders: full access")
+                } else {
+                    Button("Reminders: \(MCPEventKitProvider.statusDescription(state.remindersAccess)) — Allow…",
+                           action: state.requestReminders)
+                }
+                if state.contactsAccess == .authorized {
+                    Text("Contacts: allowed")
+                } else {
+                    Button("Contacts: \(MCPContactsProvider.statusDescription(state.contactsAccess)) — Allow…",
+                           action: state.requestContacts)
                 }
             }
             Divider()

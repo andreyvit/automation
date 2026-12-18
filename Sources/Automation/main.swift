@@ -1,5 +1,7 @@
 import AVFoundation
 import AppKit
+import Contacts
+import EventKit
 import OSLog
 import ServiceManagement
 
@@ -37,6 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let skills = SkillSync()
     private var clipboardMonitor: ClipboardMonitor?
     private var pasteStack: PasteStackController?
+    private var mcpServer: MCPHTTPServer?
     private lazy var configuration = ConfigurationEvents { [weak self] snippets, key in
         if snippets { Snippets.refresh() }
         if key { self?.refreshVoiceKeys() }
@@ -68,6 +71,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         keyboard.tapFailed = { [weak self] in self?.refresh() }
         MainActor.assumeIsolated {
             startClipboard()
+            startMCPServer()
             statusBar = StatusBarController(setup: setup, meetings: setup.meetings)
             meetings.start { [weak self] in MainActor.assumeIsolated { self?.setup.openRecordings() } }
         }
@@ -118,6 +122,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pasteStack = stack
     }
 
+    @MainActor private func startMCPServer() {
+        do {
+            let config = try MCPServerConfig.load()
+            let router = MCPRouter(providers: [
+                MCPEventKitProvider(),
+                MCPContactsProvider(),
+            ])
+            let server = MCPHTTPServer(config: config, router: router)
+            try server.start()
+            mcpServer = server
+            let endpoints = server.boundEndpoints.map { "\($0.address):\($0.port)" }.joined(separator: ", ")
+            setup.mcpStatus = "Listening on \(endpoints) (\(config.machine.name))"
+        } catch {
+            log.error("MCP server off: \(String(describing: error), privacy: .public)")
+            setup.mcpStatus = "Off: \(error.localizedDescription)"
+        }
+    }
+
     private func observeLifecycle() {
         let workspace = NSWorkspace.shared.notificationCenter
         for event in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification,
@@ -159,6 +181,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshVoiceKeys()
         let login = SMAppService.mainApp.status
         if login != setup.login { setup.login = login }
+        setup.refreshMCPPermissions()
     }
 
     private func send(_ command: String) {
@@ -193,11 +216,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             clipboardMonitor?.stop()
             pasteStack?.dismiss()
         }
+        mcpServer?.stop()
         dictationKey.stop()
         panels.stop()
         deck.stop()
     }
 }
+
+MCPStdioBridge.runIfRequested()
 
 let app = NSApplication.shared
 let delegate = AppDelegate()

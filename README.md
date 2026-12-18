@@ -365,6 +365,15 @@ TalkingDuck.
   `log stream --predicate 'subsystem == "com.andreyvit.Automation"'`.
 - See `DeckProtocol.swift` for the protocol references and hardware revision.
 
+## Native MCP server
+
+Automation runs an embedded pure-Swift Streamable HTTP MCP server on port `43127` for Apple Calendar, Apple Reminders (`EventKit`), and Apple Contacts (`Contacts`) with zero AppleScript and zero subprocesses:
+
+- **Endpoints:** `/mcp` (all tools), `/apple-events` (`calendar_calendars`, `calendar_events`, `reminders_lists`, `reminders_tasks`, `reminders_subtasks`), `/apple-contacts` (8 `contacts_*` tools), and `GET /health`.
+- **Auth:** Every endpoint requires `Authorization: Bearer <token>` (constant-time compare; `401` otherwise). The token lives at `~/.local/state/automation-mcp/token` (mode `0600`) and is auto-generated on first launch.
+- **Per-machine binding:** The hidden `UserDefaults` key `machine` is seeded once from the Mac's local hostname (`defaults write com.andreyvit.Automation machine flame`). `acrux` binds `127.0.0.1` only; `flame` binds `127.0.0.1` and Tailscale `100.107.51.26`. Wildcard binds (`0.0.0.0` / `::`) are rejected.
+- **Local stdio relay:** Local stdio MCP clients can run `/Applications/Automation.app/Contents/MacOS/Automation --mcp-stdio <mcp|apple-events|apple-contacts>`, which reads the `0600` token file and forwards JSON-RPC directly to `127.0.0.1:43127`.
+
 ## Global agent skills
 
 Automation links each immediate child directory of `~/env/skills/` that contains
