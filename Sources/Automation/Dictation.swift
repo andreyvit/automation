@@ -252,7 +252,7 @@ final class Dictation {
         let captureTarget = {
             guard self.current === s, NSWorkspace.shared.frontmostApplication == app else { return }
             s.target = VoiceTarget()
-            if s.target?.bundleID != app?.bundleIdentifier { s.target = nil }
+            if let target = s.target, !target.isOverlay, target.bundleID != app?.bundleIdentifier { s.target = nil }
         }
         if commandHeld { DispatchQueue.main.async(execute: captureTarget) }
         else { captureTarget() }

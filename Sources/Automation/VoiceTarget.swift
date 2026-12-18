@@ -1,14 +1,17 @@
 import AppKit
 import Carbon.HIToolbox
+import OSLog
 
 /// Capture on the main thread before recording. Never activate or refocus an app.
 struct VoiceTarget: PasteboardTarget {
     let bundleID: String
     let name: String
+    let isOverlay: Bool
     private let terminal: Bool
     private let app: NSRunningApplication
     private let window: AXUIElement
     private let focus: AXUIElement?
+    private static let log = Logger(subsystem: "com.andreyvit.Automation", category: "Voice")
 
     // Copies kept by the dictation session and the paste callback share one record.
     private final class History {
@@ -18,21 +21,28 @@ struct VoiceTarget: PasteboardTarget {
     }
     private let history = History()
 
-    // Electron may expose only the window until an accessibility client opts in.
-    private static var preparedEditor: NSRunningApplication?
+    // Electron/Chromium apps (T3 Code, Grok Bot, Slack, Claude, etc.) may omit
+    // kAXFocusedUIElementAttribute until an accessibility client sets AXManualAccessibility.
+    private static var preparedPIDs = Set<pid_t>()
 
     static func prepareEditor(_ app: NSRunningApplication) {
-        guard app.bundleIdentifier == "com.anysphere.sand", preparedEditor != app,
+        precondition(Thread.isMainThread)
+        let pid = app.processIdentifier
+        guard pid != getpid(), !app.isTerminated, !preparedPIDs.contains(pid),
               AXIsProcessTrusted() else { return }
-        preparedEditor = app
+        if preparedPIDs.count > 64 {
+            let live = Set(NSWorkspace.shared.runningApplications.map(\.processIdentifier))
+            preparedPIDs.formIntersection(live)
+        }
+        preparedPIDs.insert(pid)
         DispatchQueue.global(qos: .userInitiated).async {
             guard !app.isTerminated else { return }
-            let ax = AXUIElementCreateApplication(app.processIdentifier)
-            AXUIElementSetMessagingTimeout(ax, 0.1)
-            if AXUIElementSetAttributeValue(ax, "AXManualAccessibility" as CFString, kCFBooleanTrue) != .success {
-                DispatchQueue.main.async {
-                    if preparedEditor == app { preparedEditor = nil }
-                }
+            let ax = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(ax, 0.15)
+            let err = AXUIElementSetAttributeValue(ax, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            // Keep unsupported native apps marked so we don't repeat the probe; retry transient failures.
+            if err != .success && err != .attributeUnsupported && err != .notImplemented {
+                DispatchQueue.main.async { preparedPIDs.remove(pid) }
             }
         }
     }
@@ -50,29 +60,104 @@ struct VoiceTarget: PasteboardTarget {
         }
     }
 
+    private static let terminalBundles: Set<String> = [
+        "com.apple.Terminal", "com.googlecode.iterm2", "com.cmuxterm.app",
+        "com.mitchellh.ghostty", "net.kovidgoyal.kitty", "org.alacritty"
+    ]
+
     init?(manualPaste: Bool = false) {
         precondition(Thread.isMainThread)
-        guard !IsSecureEventInputEnabled(), AXIsProcessTrusted(),
-              let app = NSWorkspace.shared.frontmostApplication,
-              app.processIdentifier != getpid(), let id = app.bundleIdentifier else { return nil }
+        guard !IsSecureEventInputEnabled() else {
+            Self.log.notice("VoiceTarget skipped: secureInput")
+            return nil
+        }
+        guard AXIsProcessTrusted() else {
+            Self.log.notice("VoiceTarget skipped: untrusted")
+            return nil
+        }
+
+        // First check SystemWide focus so non-activating overlays like Spotlight are targeted
+        // even though NSWorkspace.shared.frontmostApplication still points at the app behind them.
+        let systemWide = AXUIElementCreateSystemWide()
+        _ = AXUIElementSetMessagingTimeout(systemWide, 0.05)
+        let front = NSWorkspace.shared.frontmostApplication
+        if let sysFocus = try? Self.element(systemWide, kAXFocusedUIElementAttribute) {
+            var sysPID: pid_t = 0
+            if AXUIElementGetPid(sysFocus, &sysPID) == .success, sysPID != 0 {
+                if sysPID == getpid() { return nil }
+                if sysPID != front?.processIdentifier,
+                   let overlayApp = NSRunningApplication(processIdentifier: sysPID),
+                   let id = overlayApp.bundleIdentifier {
+                    let overlayAX = AXUIElementCreateApplication(sysPID)
+                    guard AXUIElementSetMessagingTimeout(overlayAX, 0.08) == .success,
+                          AXUIElementSetMessagingTimeout(sysFocus, 0.08) == .success else { return nil }
+                    do {
+                        let role = try Self.attribute(sysFocus, kAXRoleAttribute) as? String ?? ""
+                        let terminal = Self.terminalBundles.contains(id)
+                        guard try Self.acceptsFocus(
+                            role: role,
+                            editable: Self.attribute(sysFocus, "AXEditable") as? Bool == true,
+                            terminal: terminal, manualPaste: manualPaste,
+                            secure: Self.attribute(sysFocus, kAXSubroleAttribute) as? String == kAXSecureTextFieldSubrole,
+                            enabled: Self.attribute(sysFocus, kAXEnabledAttribute) as? Bool != false
+                        ) else {
+                            Self.log.notice("VoiceTarget overlay rejected role=\(role, privacy: .public) app=\(id, privacy: .public)")
+                            return nil
+                        }
+                        let window = try Self.element(sysFocus, kAXWindowAttribute)
+                            ?? Self.element(overlayAX, kAXFocusedWindowAttribute)
+                            ?? sysFocus
+                        guard !overlayApp.isTerminated, !IsSecureEventInputEnabled() else { return nil }
+                        self.manualPaste = manualPaste
+                        self.isOverlay = true
+                        self.terminal = terminal
+                        self.app = overlayApp
+                        bundleID = id
+                        name = overlayApp.localizedName ?? id
+                        self.window = window
+                        self.focus = sysFocus
+                        return
+                    } catch {
+                        Self.log.notice("VoiceTarget overlay AX failed app=\(id, privacy: .public)")
+                        return nil
+                    }
+                }
+            }
+        }
+
+        guard let app = front, app.processIdentifier != getpid(),
+              let id = app.bundleIdentifier else { return nil }
         let ax = AXUIElementCreateApplication(app.processIdentifier)
-        guard AXUIElementSetMessagingTimeout(ax, 0.03) == .success else { return nil }
+        guard AXUIElementSetMessagingTimeout(ax, 0.08) == .success else { return nil }
         do {
-            guard let window = try Self.element(ax, kAXFocusedWindowAttribute) else { return nil }
+            guard let window = try Self.element(ax, kAXFocusedWindowAttribute) else {
+                Self.log.notice("VoiceTarget skipped: noWindow app=\(id, privacy: .public)")
+                return nil
+            }
             let focus = try Self.element(ax, kAXFocusedUIElementAttribute)
             // Some terminal surfaces expose only a window or a custom view.
-            let terminal = ["com.apple.Terminal", "com.googlecode.iterm2", "com.cmuxterm.app",
-                            "com.mitchellh.ghostty", "net.kovidgoyal.kitty", "org.alacritty"].contains(id)
+            let terminal = Self.terminalBundles.contains(id)
             if let focus {
-                guard AXUIElementSetMessagingTimeout(focus, 0.03) == .success,
-                      let role = try Self.attribute(focus, kAXRoleAttribute) as? String,
-                      try Self.acceptsFocus(role: role, editable: Self.attribute(focus, "AXEditable") as? Bool == true,
+                guard AXUIElementSetMessagingTimeout(focus, 0.08) == .success,
+                      let role = try Self.attribute(focus, kAXRoleAttribute) as? String else {
+                    Self.log.notice("VoiceTarget skipped: noRole app=\(id, privacy: .public)")
+                    return nil
+                }
+                guard try Self.acceptsFocus(role: role, editable: Self.attribute(focus, "AXEditable") as? Bool == true,
                                             terminal: terminal, manualPaste: manualPaste,
                                             secure: Self.attribute(focus, kAXSubroleAttribute) as? String == kAXSecureTextFieldSubrole,
                                             enabled: Self.attribute(focus, kAXEnabledAttribute) as? Bool != false)
-                else { return nil }
-            } else if !terminal && !manualPaste { return nil }
+                else {
+                    Self.log.notice("VoiceTarget rejected role=\(role, privacy: .public) app=\(id, privacy: .public)")
+                    return nil
+                }
+            } else if !terminal && !manualPaste {
+                Self.prepareEditor(app)
+                Self.log.notice("VoiceTarget skipped: noFocus app=\(id, privacy: .public)")
+                return nil
+            }
             self.manualPaste = manualPaste
+            self.isOverlay = false
             guard !app.isTerminated, app == NSWorkspace.shared.frontmostApplication,
                   !IsSecureEventInputEnabled() else { return nil }
             self.terminal = terminal
@@ -81,7 +166,10 @@ struct VoiceTarget: PasteboardTarget {
             name = app.localizedName ?? id
             self.window = window
             self.focus = focus
-        } catch { return nil }
+        } catch {
+            Self.log.notice("VoiceTarget AX error app=\(id, privacy: .public)")
+            return nil
+        }
     }
 
     private enum Failure: Error { case inaccessible }
@@ -169,7 +257,7 @@ struct VoiceTarget: PasteboardTarget {
               let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(code), keyDown: true),
               let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(code), keyDown: false),
               !IsSecureEventInputEnabled(), !app.isTerminated,
-              app == NSWorkspace.shared.frontmostApplication else { return false }
+              isOverlay || app == NSWorkspace.shared.frontmostApplication else { return false }
         for event in [down, up] {
             event.flags = flags
             event.postToPid(app.processIdentifier)
