@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/andreyvit/automation/server/internal/bridge"
+	"github.com/andreyvit/automation/server/internal/t3"
 	"github.com/andreyvit/automation/server/internal/telegram"
 	bolt "go.etcd.io/bbolt"
 )
@@ -181,6 +182,20 @@ func (s *Service) store(id int64, j job) error {
 	return s.db.Update(func(tx *bolt.Tx) error { return save(tx.Bucket(jobs), key(id), j) })
 }
 
+// Never copy backend error strings to Telegram. A protocol failure can
+// occur after commit, so the user must check before sending again.
+func permanentFailure(err error) string {
+	switch {
+	case errors.Is(err, t3.ErrAuth):
+		return "T3 authentication failed. Check pairing and thread history."
+	case errors.Is(err, t3.ErrProtocol):
+		return "Unexpected T3 response. Check version and thread history."
+	case errors.Is(err, t3.ErrRejected):
+		return "T3 rejected a request. Check the destination and thread history."
+	}
+	return ""
+}
+
 func (s *Service) process(ctx context.Context, id int64, j job) error {
 	if j.Sending {
 		// Telegram has no idempotency key. Don't replay an uncertain reply.
@@ -198,6 +213,9 @@ func (s *Service) process(ctx context.Context, id int64, j job) error {
 				return ctx.Err()
 			}
 			result, err = s.t3.Wait(ctx, s.Routes[j.Route], j.Run)
+			if reason := permanentFailure(err); reason != "" {
+				return s.problem(ctx, id, j.Route, reason)
+			}
 			if err == nil {
 				break
 			}
@@ -241,6 +259,9 @@ func (s *Service) process(ctx context.Context, id int64, j job) error {
 	defer cancel()
 	for delay := time.Second; send.Err() == nil; delay = min(delay*2, 15*time.Second) {
 		run, err := s.t3.Submit(send, *j.Ready)
+		if reason := permanentFailure(err); reason != "" {
+			return s.problem(ctx, id, j.Route, reason)
+		}
 		if err == nil && run != "" {
 			return s.store(id, job{Route: j.Route, Run: run})
 		}
@@ -279,6 +300,9 @@ func (s *Service) send(ctx context.Context, id int64, route, text string) error 
 
 func (s *Service) Notify(ctx context.Context, route, text string) error {
 	label := route
+	if label == "" {
+		label = "server"
+	}
 	if !s.Live {
 		label = "TEST " + label
 	}

@@ -55,7 +55,9 @@ func save(b *bolt.Bucket, k []byte, j job) error {
 	return b.Put(k, data)
 }
 
-func (c Config) init(db *bolt.DB) error {
+func (c Config) init(db *bolt.DB) error { return db.Update(c.bind) }
+
+func (c Config) bind(tx *bolt.Tx) error {
 	if c.Owner <= 0 || c.Routes["chief"] == "" || c.Routes["therapy"] == "" {
 		return errors.New("owner, chief and therapy required")
 	}
@@ -66,21 +68,19 @@ func (c Config) init(db *bolt.DB) error {
 		}
 		seen[id] = true
 	}
-	return db.Update(func(tx *bolt.Tx) error {
-		for _, name := range [][]byte{state, jobs, replies, albums} {
-			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
-				return err
-			}
+	for _, name := range [][]byte{state, jobs, replies, albums} {
+		if _, err := tx.CreateBucketIfNotExists(name); err != nil {
+			return err
 		}
-		// Changing test/live destinations must never redirect old work or quoted replies.
-		b := tx.Bucket(state)
-		config, _ := json.Marshal(c)
-		previous := b.Get([]byte("binding"))
-		if previous != nil && string(previous) != string(config) {
-			return errors.New("route binding changed: drain and use a fresh state file")
-		}
-		return b.Put([]byte("binding"), config)
-	})
+	}
+	// Changing test/live destinations must never redirect old work or quoted replies.
+	b := tx.Bucket(state)
+	config, _ := json.Marshal(c)
+	previous := b.Get([]byte("binding"))
+	if previous != nil && string(previous) != string(config) {
+		return errors.New("route binding changed: drain and explicitly rebind")
+	}
+	return b.Put([]byte("binding"), config)
 }
 
 func (c Config) route(tx *bolt.Tx, u *telegram.Update) (string, string, error) {
@@ -190,4 +190,32 @@ func (c Config) intake(db *bolt.DB, batch []telegram.Update, now time.Time) (int
 
 func (c Config) messageID(id int64) string {
 	return fmt.Sprintf("tg-%d-%s", c.Owner, strconv.FormatInt(id, 10))
+}
+
+// Rebind changes destinations only while stopped and drained. Keep the Telegram
+// offset and hook replay ledger. Old replies must never point at a new thread.
+func (c Config) Rebind(db *bolt.DB) error {
+	return db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(state)
+		if b == nil {
+			return errors.New("no existing binding")
+		}
+		var old Config
+		if json.Unmarshal(b.Get([]byte("binding")), &old) != nil || old.Owner != c.Owner {
+			return errors.New("cannot change owner")
+		}
+		if k, _ := tx.Bucket(jobs).Cursor().First(); k != nil {
+			return errors.New("drain pending deliveries before rebinding")
+		}
+		if err := tx.DeleteBucket(replies); err != nil {
+			return err
+		}
+		if err := b.Delete(active); err != nil {
+			return err
+		}
+		if err := b.Delete([]byte("binding")); err != nil {
+			return err
+		}
+		return c.bind(tx)
+	})
 }

@@ -1,0 +1,22 @@
+[Unit]
+Description=Automation Telegram and private webhook bridge
+After=network-online.target t3-skiros.service
+StartLimitIntervalSec=0
+
+[Service]
+User=automation-server
+Group=automation-server
+ExecStart=/srv/automation-server/bin/automation-server
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=35
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/srv/automation-server/data
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

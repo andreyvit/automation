@@ -193,3 +193,32 @@ func TestExpiredAndAmbiguous(t *testing.T) {
 		t.Fatal("duplicate send")
 	}
 }
+
+func TestRebindDrainedOnly(t *testing.T) {
+	s, _ := fixture(t)
+	if err := s.Notify(t.Context(), "chief", "test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.intake(s.db, []telegram.Update{update(11, "/therapy")}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	c := s.Config
+	c.Live = true
+	if c.Rebind(s.db) == nil {
+		t.Fatal("rebound with pending job")
+	}
+	if err := s.remove(11); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Rebind(s.db); err != nil {
+		t.Fatal(err)
+	}
+	old := update(12, "reply")
+	old.ReplyTo = 42
+	if _, err := c.intake(s.db, []telegram.Update{update(11, "/therapy"), old, update(13, "hello")}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if read(t, s, 12).Notice == "" || read(t, s, 13).Route != "chief" || s.Status()["pending"] != 2 {
+		t.Fatal("stale state leaked")
+	}
+}
