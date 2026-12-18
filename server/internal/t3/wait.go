@@ -1,0 +1,248 @@
+package t3
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/andreyvit/automation/server/internal/bridge"
+)
+
+type run struct {
+	ID, ThreadID, UserMessageID, Status string
+	QueueHeld                           bool
+}
+
+type turnItem struct {
+	Type, ThreadID, RunID, ParentItemID, Text, Phase, Status, Delivery string
+	Streaming                                                          bool
+	Ordinal                                                            int64
+}
+
+type runtimeRequest struct{ NodeID, Status, Kind string }
+
+type projection struct {
+	Thread          struct{ ID string }
+	Runs            []run
+	Nodes           []struct{ ID, ThreadID, RunID string }
+	RuntimeRequests []runtimeRequest
+	TurnItems       []turnItem
+}
+
+func (ws *socket) projection(ctx context.Context, thread string, fields ...string) (projection, error) {
+	var p projection
+	err := ws.call(ctx, "orchestration.getThreadProjection", object{"threadId": thread, "fields": fields}, &p)
+	if err == nil && (p.Thread.ID != thread || p.Runs == nil) {
+		return projection{}, ErrProtocol
+	}
+	return p, err
+}
+
+func (r runtimeRequest) blocked() bool {
+	switch r.Kind {
+	case "user_input", "mcp-elicitation", "command", "file-read", "file-change", "permission":
+		return r.Status == "pending"
+	}
+	return false
+}
+
+func (i turnItem) blocked() bool {
+	switch i.Type {
+	case "user_input_request", "approval_request", "secret_request", "feedback_request", "handoff_request", "link_request":
+		return i.Status == "waiting"
+	}
+	return false
+}
+
+func (p projection) result(thread, id string) (bridge.Result, error) {
+	var result bridge.Result
+	if p.Thread.ID != thread {
+		return result, ErrProtocol
+	}
+	var target *run
+	for i, r := range p.Runs {
+		if r.ID == id {
+			if target != nil || r.ThreadID != thread {
+				return result, ErrProtocol
+			}
+			target = &p.Runs[i]
+		}
+	}
+	if target == nil {
+		return result, fmt.Errorf("%w: run not found in thread", ErrProtocol)
+	}
+	switch target.Status {
+	case "completed":
+		result.Status = "completed"
+	case "failed":
+		result.Status = "failed"
+	case "interrupted", "cancelled", "rolled_back":
+		result.Status = "interrupted"
+	case "preparing", "starting", "running", "waiting", "queued":
+		if target.QueueHeld {
+			result.Status = "needs_input"
+		}
+		for _, req := range p.RuntimeRequests {
+			if !req.blocked() {
+				continue
+			}
+			for _, node := range p.Nodes {
+				if node.ID == req.NodeID && node.RunID == id && node.ThreadID == thread {
+					result.Status = "needs_input"
+				}
+			}
+		}
+		for _, item := range p.TurnItems {
+			if item.ThreadID == thread && item.RunID == id && item.blocked() {
+				result.Status = "needs_input"
+			}
+		}
+	default:
+		return result, ErrProtocol
+	}
+	if result.Status == "completed" {
+		// The final answer can precede later commentary. Some providers omit
+		// phase. In that case take the latest settled top-level answer only.
+		var best turnItem
+		for _, item := range p.TurnItems {
+			if item.Type != "assistant_message" || item.ThreadID != thread || item.RunID != id || item.ParentItemID != "" ||
+				item.Streaming || item.Delivery == "async" || item.Status != "completed" || strings.TrimSpace(item.Text) == "" ||
+				(item.Phase != "" && item.Phase != "final_answer") {
+				continue
+			}
+			if (item.Phase == "final_answer" && best.Phase == "") || (item.Phase == best.Phase && item.Ordinal >= best.Ordinal) {
+				best = item
+			}
+		}
+		result.Text = best.Text
+	}
+	return result, nil
+}
+
+type streamItem struct {
+	Kind       string
+	Projection projection
+	Event      struct {
+		ThreadID, Type, RunID string
+		Payload               json.RawMessage
+	}
+}
+
+// A terminal event and the answer can be in different chunks of one commit.
+// Read the committed records when that happens. Never infer the answer from
+// the thread's latest message, or poll while work is running.
+func (item streamItem) refresh(thread, id string) (bool, error) {
+	e := item.Event
+	if e.ThreadID != thread || e.Type == "" {
+		return false, ErrProtocol
+	}
+	if e.RunID != "" && e.RunID != id {
+		return false, nil
+	}
+	switch e.Type {
+	case "run.updated", "run.created":
+		var r run
+		if json.Unmarshal(e.Payload, &r) != nil || r.ThreadID != thread || r.ID == "" {
+			return false, ErrProtocol
+		}
+		return r.ID == id && (r.QueueHeld || (r.Status != "running" && r.Status != "starting" && r.Status != "preparing" && r.Status != "queued")), nil
+	case "runtime-request.updated":
+		var r runtimeRequest
+		if json.Unmarshal(e.Payload, &r) != nil {
+			return false, ErrProtocol
+		}
+		return r.blocked(), nil
+	case "turn-item.updated":
+		var i turnItem
+		if json.Unmarshal(e.Payload, &i) != nil {
+			return false, ErrProtocol
+		}
+		return i.RunID == id && i.blocked(), nil
+	}
+	return false, nil
+}
+
+// Wait subscribes from a fresh snapshot on every call, including after a
+// restart. On a disconnect the caller can safely call Wait with the same IDs.
+// Canceling ctx tears down the socket and subscription without stopping T3.
+func (c *Client) Wait(ctx context.Context, thread, id string) (bridge.Result, error) {
+	var zero bridge.Result
+	if strings.TrimSpace(thread) == "" || id == "" {
+		return zero, ErrRejected
+	}
+	ws, err := c.connect(ctx)
+	if err != nil {
+		return zero, err
+	}
+	defer ws.CloseNow()
+	ws.subscription, err = ws.request(ctx, "orchestration.subscribeThread", object{"threadId": thread, "acceptBoundedSnapshot": true})
+	if err != nil {
+		return zero, err
+	}
+	// A socket that only sends heartbeats has not established the stream.
+	initial, stop := context.WithTimeout(ctx, 30*time.Second)
+	defer stop()
+	snapshot := false
+	for {
+		var f frame
+		if len(ws.pending) > 0 {
+			f, ws.pending = ws.pending[0], ws.pending[1:]
+		} else {
+			readCtx := ctx
+			if !snapshot {
+				readCtx = initial
+			}
+			f, err = ws.receive(readCtx, ws.subscription)
+			if err != nil {
+				return zero, err
+			}
+		}
+		if f.Tag != "Chunk" || len(f.Values) == 0 {
+			return zero, ErrProtocol
+		}
+		for _, raw := range f.Values {
+			var item streamItem
+			if json.Unmarshal(raw, &item) != nil {
+				return zero, ErrProtocol
+			}
+			var p projection
+			switch item.Kind {
+			case "snapshot":
+				stop()
+				snapshot = true
+				p = item.Projection
+			case "event":
+				if !snapshot {
+					return zero, ErrProtocol
+				}
+				need, err := item.refresh(thread, id)
+				if err != nil {
+					return zero, err
+				}
+				if !need {
+					continue
+				}
+				p, err = ws.projection(ctx, thread, "runs", "nodes", "runtimeRequests", "turnItems")
+				if err != nil {
+					return zero, err
+				}
+			default:
+				return zero, ErrProtocol
+			}
+			result, err := p.result(thread, id)
+			if err != nil {
+				return zero, err
+			}
+			if result.Status != "" {
+				// T3's v2 reader splits on the first slash and takes both IDs literally.
+				result.Link = "t3-thread://v2/" + ws.environment + "/" + thread
+				return result, nil
+			}
+		}
+		if err = ws.write(ctx, object{"_tag": "Ack", "requestId": ws.subscription}); err != nil {
+			return zero, err
+		}
+	}
+}
