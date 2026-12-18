@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"github.com/andreyvit/automation/server/internal/t3"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -65,5 +67,26 @@ func TestPrivateStatus(t *testing.T) {
 	}
 	if !firstFailure(db) || firstFailure(db) {
 		t.Fatal("alert deduplication failed")
+	}
+}
+
+func TestStartupWaitsForTransportOnly(t *testing.T) {
+	calls := 0
+	check := func(context.Context) error {
+		calls++
+		if calls == 1 {
+			return t3.ErrTransport
+		}
+		return nil
+	}
+	if err := startupCheck(t.Context(), check, false); err != nil || calls != 2 {
+		t.Fatal(err, calls)
+	}
+	calls = 0
+	if err := startupCheck(t.Context(), check, true); err != t3.ErrTransport || calls != 1 {
+		t.Fatal(err, calls)
+	}
+	if err := startupCheck(t.Context(), func(context.Context) error { return t3.ErrAuth }, false); err != t3.ErrAuth {
+		t.Fatal(err)
 	}
 }

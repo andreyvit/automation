@@ -244,9 +244,10 @@ func (s *Service) process(ctx context.Context, id int64, j job) error {
 		}
 	}
 	if j.Sending {
-		// Telegram has no idempotency key. Don't replay an uncertain reply.
+		// An interrupted send may have reached Telegram. Warn once instead
+		// of repeating private content or already delivered chunks.
 		s.failures.Add(1)
-		return s.remove(id)
+		return s.warn(ctx, id, j.Route)
 	}
 	if j.Notice != "" {
 		return s.send(ctx, id, j.Route, j.Notice)
@@ -341,6 +342,20 @@ func (s *Service) remove(id int64) error {
 	return s.db.Update(func(tx *bolt.Tx) error { return tx.Bucket(jobs).Delete(key(id)) })
 }
 
+func (s *Service) warn(ctx context.Context, id int64, route string) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	// A warning itself must not recursively generate warnings.
+	if err := s.Notify(ctx, route, "A reply may be missing or incomplete. Check T3 and /where."); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		log.Print("Telegram recovery notice could not be confirmed")
+	}
+	return s.remove(id)
+}
+
 func (s *Service) send(ctx context.Context, id int64, route, text string) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -351,6 +366,7 @@ func (s *Service) send(ctx context.Context, id int64, route, text string) error 
 	if err := s.Notify(ctx, route, text); err != nil {
 		log.Print("Telegram reply unconfirmed; suppressing automatic replay")
 		s.failures.Add(1)
+		return s.warn(ctx, id, route)
 	}
 	return s.remove(id)
 }

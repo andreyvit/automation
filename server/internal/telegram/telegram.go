@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -100,7 +102,31 @@ func (c *Client) Poll(ctx context.Context, offset int64) ([]Update, error) {
 	return out, nil
 }
 
+// Only retry a single chunk when non-delivery is known. A timeout after
+// writing the request, or a gateway error alone, proves nothing.
+type retryable struct {
+	error
+	after time.Duration
+}
+
 func (c *Client) Send(ctx context.Context, chat int64, text string) (int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	for delay := time.Second; ; delay = min(15*time.Second, delay*2) {
+		id, err := c.sendOnce(ctx, chat, text)
+		var retry *retryable
+		if !errors.As(err, &retry) {
+			return id, err
+		}
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-time.After(max(delay, retry.after)):
+		}
+	}
+}
+
+func (c *Client) sendOnce(ctx context.Context, chat int64, text string) (int64, error) {
 	var result struct {
 		ID int64 `json:"message_id"`
 	}
@@ -162,11 +188,31 @@ func (c *Client) request(ctx context.Context, op, url, contentType string, body 
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, fmt.Errorf("%s: request failed", op)
+		safe := fmt.Errorf("%s: request failed", op)
+		var dial *net.OpError
+		if errors.As(err, &dial) && dial.Op == "dial" {
+			return nil, &retryable{safe, 0}
+		}
+		return nil, safe
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s: HTTP %d", op, resp.StatusCode)
+		safe := fmt.Errorf("%s: HTTP %d", op, resp.StatusCode)
+		if op == "telegram sendMessage" && (resp.StatusCode == 429 || resp.StatusCode >= 500) {
+			var response struct {
+				OK         *bool
+				Code       int `json:"error_code"`
+				Parameters struct {
+					RetryAfter int `json:"retry_after"`
+				}
+			}
+			_ = json.NewDecoder(io.LimitReader(resp.Body, 8192)).Decode(&response)
+			if resp.StatusCode == 429 || (response.OK != nil && !*response.OK && response.Code == resp.StatusCode) {
+				seconds, _ := strconv.Atoi(resp.Header.Get("Retry-After"))
+				return nil, &retryable{safe, time.Duration(min(90, max(0, seconds, response.Parameters.RetryAfter))) * time.Second}
+			}
+		}
+		return nil, safe
 	}
 	if resp.ContentLength > limit {
 		return nil, fmt.Errorf("%s: response too large", op)

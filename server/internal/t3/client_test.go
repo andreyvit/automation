@@ -509,7 +509,11 @@ func TestFailClosed(t *testing.T) {
 			p["thread"] = object{"id": "other"}
 			w.chunk(snapshot(p))
 		}},
-		{"wrong run", ErrProtocol, func(w *wire) { w.chunk(snapshot(state(runRecord("other", "completed")))) }},
+		{"wrong run", ErrProtocol, func(w *wire) {
+			w.chunk(snapshot(state(runRecord("other", "completed"))))
+			w.expect("orchestration.getThreadProjection")
+			w.success(state(runRecord("other", "completed")))
+		}},
 		{"wrong request", ErrProtocol, func(w *wire) { w.id = "wrong"; w.chunk(snapshot(state(runRecord("run", "completed")))) }},
 		{"bad frame", ErrProtocol, func(w *wire) { w.send(object{"_tag": "Defect", "defect": "private"}) }},
 	} {
@@ -563,5 +567,20 @@ func TestRejectExternalUpload(t *testing.T) {
 	msg := bridge.Message{Thread: "thread", ID: "id", Photos: []bridge.Photo{{Name: "image.jpg", MIME: "image/jpeg", Data: []byte{1}}}}
 	if _, err := f.client.Submit(t.Context(), msg); !errors.Is(err, ErrProtocol) {
 		t.Fatal("unsafe upload target")
+	}
+}
+
+func TestRecoverRunOutsideSnapshot(t *testing.T) {
+	f := setup(t, func(w *wire) {
+		w.expect("orchestration.subscribeThread")
+		p := state(runRecord("later", "completed"))
+		p["turnItems"] = []object{answer("later", "unrelated", 1)}
+		w.chunk(snapshot(p))
+		w.expect("orchestration.getThreadProjection")
+		w.success(state(runRecord("run", "completed"), runRecord("later", "completed")))
+	})
+	r, err := f.client.Wait(t.Context(), "thread", "run")
+	if err != nil || r.Status != "completed" || r.Text != "" || !strings.HasSuffix(r.Link, "/thread") {
+		t.Fatal(r, err)
 	}
 }

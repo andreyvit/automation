@@ -51,7 +51,8 @@ Pipe a fresh local T3 pairing token to stdin from a secure source. Never
 put credentials in arguments, shell history or logs. Run `-check` to
 validate the config and connection without polling. Both commands use the
 same state lock as the service. T3 must listen on 127.0.0.1:3773.
-Check the systemd unit paths before enabling. Stop the unit to roll back a
+On startup the service allows a minute for T3 to begin accepting connections.
+Authentication and protocol failures alert immediately. Check the systemd unit paths before enabling. Stop the unit to roll back a
 first install. For upgrades, retain the previous binary and matching private
 configuration, stop the service and restore them together. Never run two
 copies against one bot.
@@ -77,8 +78,11 @@ Use native T3 cron tasks for scheduled work. Their results stay in T3.
 - The queue removes message data after acceptance or expiry. Removal is
   logical, not secure erasure of database pages. Telegram and T3 retain their
   own history. Only run references are needed while waiting for completion.
-  Outbound Telegram sends have no idempotency key. A crash or network error
-  during a send can leave a missing reply. Check T3 and the status counter.
+  Telegram retries only a rejected chunk or a failed dial for up to 90
+  seconds. A lost response or restart during a send triggers a short warning
+  instead of replaying the answer. The warning can also fail if Telegram
+  stays down. Check T3 and the status counter. If the original run is outside
+  the recent history window, the bot retrieves its status and links to T3.
 
 ## Rehearsal and cutover
 
@@ -89,7 +93,7 @@ Use native T3 cron tasks for scheduled work. Their results stay in T3.
    unrelated runs. Check failure notices with a disposable provider. Test
    a restart only in an isolated environment.
 2. Inventory each assistant's model, instructions, skills, MCP access and
-   paths. Record pass or fail for each actual dependency, including calendar,
+   paths. Measure dispatch latency on a long thread because each submission reads the run list twice. Record pass or fail for each actual dependency, including calendar,
    contacts, iCloud exports and any Mac delegation. Check Git sync on main
    from each writer. A checkout alone doesn't supply Mac-only data.
 3. Move a disposable conversation both ways first. Check context, missing

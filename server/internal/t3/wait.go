@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -213,6 +214,14 @@ func (c *Client) Wait(ctx context.Context, thread, id string) (bridge.Result, er
 				stop()
 				snapshot = true
 				p = item.Projection
+				// The bounded history can drop a finished run during downtime.
+				// Recover its status without loading unrelated conversation text.
+				if p.Thread.ID == thread && !slices.ContainsFunc(p.Runs, func(r run) bool { return r.ID == id }) {
+					p, err = ws.projection(ctx, thread, "runs")
+					if err != nil {
+						return zero, err
+					}
+				}
 			case "event":
 				if !snapshot {
 					return zero, ErrProtocol

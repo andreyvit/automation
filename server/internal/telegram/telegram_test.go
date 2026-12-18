@@ -152,3 +152,32 @@ func checkSafe(t *testing.T, err error) {
 		t.Fatalf("missing or unsafe error: %v", err)
 	}
 }
+
+func TestRetryRejectedChunkOnly(t *testing.T) {
+	var requests []string
+	c := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ Text string }
+		json.NewDecoder(r.Body).Decode(&body)
+		requests = append(requests, body.Text)
+		switch len(requests) {
+		case 2:
+			w.WriteHeader(429)
+			fmt.Fprint(w, `{"ok":false,"error_code":429,"parameters":{"retry_after":1}}`)
+		case 4:
+			w.WriteHeader(502)
+		default:
+			fmt.Fprint(w, `{"ok":true,"result":{"message_id":91}}`)
+		}
+	})
+	for _, part := range []string{"first", "second"} {
+		if _, err := c.Send(t.Context(), 1, part); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := c.Send(t.Context(), 1, "uncertain"); err == nil {
+		t.Fatal("ambiguous gateway failure retried")
+	}
+	if strings.Join(requests, ",") != "first,second,second,uncertain" {
+		t.Fatal(requests)
+	}
+}

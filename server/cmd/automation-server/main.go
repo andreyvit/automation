@@ -116,9 +116,7 @@ func run(ctx context.Context, path, data string, pair, check, rebind bool) error
 		}
 		return nil
 	}
-	deadline, cancel := context.WithTimeout(ctx, 20*time.Second)
-	err = client.Check(deadline)
-	cancel()
+	err = startupCheck(ctx, client.Check, check)
 	if err != nil {
 		if !check && ctx.Err() == nil {
 			// Suppress repeated alerts on systemd restart until a successful handshake.
@@ -195,4 +193,23 @@ func serve(parent context.Context, service *bot.Service, h http.Handler, token s
 	}
 	wg.Wait()
 	return err
+}
+
+// Systemd orders process starts, not socket readiness. Explicit checks stay fast.
+func startupCheck(ctx context.Context, check func(context.Context) error, once bool) error {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	for delay := time.Second; ; delay = min(delay*2, 10*time.Second) {
+		attempt, finish := context.WithTimeout(ctx, 20*time.Second)
+		err := check(attempt)
+		finish()
+		if once || (!errors.Is(err, t3.ErrTransport) && !errors.Is(err, context.DeadlineExceeded)) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+	}
 }

@@ -189,7 +189,7 @@ func TestExpiredAndAmbiguous(t *testing.T) {
 	if err := s.process(t.Context(), 8, job{Sending: true}); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.out) != 0 || s.Status()["pending"] != 0 {
+	if !strings.Contains(receive(t, f.out), "may be missing") || len(f.out) != 0 || s.Status()["pending"] != 0 {
 		t.Fatal("duplicate send")
 	}
 }
