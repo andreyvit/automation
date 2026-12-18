@@ -197,6 +197,28 @@ func permanentFailure(err error) string {
 }
 
 func (s *Service) process(ctx context.Context, id int64, j job) error {
+	if !j.After.IsZero() {
+		// An intake transaction may have extended or rejected the album since
+		// the scheduler read it. Claim the latest group before any I/O.
+		claimed := false
+		err := s.db.Update(func(tx *bolt.Tx) error {
+			q := tx.Bucket(jobs)
+			var current job
+			if err := json.Unmarshal(q.Get(key(id)), &current); err != nil {
+				return err
+			}
+			if current.After.IsZero() || time.Now().Before(current.After) {
+				return nil
+			}
+			current.After = time.Time{}
+			j = current
+			claimed = true
+			return save(q, key(id), j)
+		})
+		if err != nil || !claimed {
+			return err
+		}
+	}
 	if j.Sending {
 		// Telegram has no idempotency key. Don't replay an uncertain reply.
 		s.failures.Add(1)

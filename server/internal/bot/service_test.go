@@ -222,3 +222,53 @@ func TestRebindDrainedOnly(t *testing.T) {
 		t.Fatal("stale state leaked")
 	}
 }
+
+func TestAmbiguousAlbumNeverPartiallyDelivered(t *testing.T) {
+	for _, captions := range [][]string{{"", "/therapy private"}, {"/typo", ""}} {
+		s, _ := fixture(t)
+		var batch []telegram.Update
+		for i, caption := range captions {
+			u := update(int64(i+1), caption)
+			u.PhotoID = "private-photo"
+			u.Album = "group"
+			batch = append(batch, u)
+		}
+		if _, err := s.intake(s.db, batch, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.db.View(func(tx *bolt.Tx) error {
+			return tx.Bucket(jobs).ForEach(func(_, v []byte) error {
+				var j job
+				if json.Unmarshal(v, &j) != nil || j.Notice == "" || len(j.Updates) > 0 {
+					return errors.New("partial album queued")
+				}
+				return nil
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestAlbumClaimRechecksDelayedIntake(t *testing.T) {
+	s, f := fixture(t)
+	u := update(1, "")
+	u.PhotoID = "image"
+	u.Album = "group"
+	now := time.Now().Add(-2 * time.Second)
+	if _, err := s.intake(s.db, []telegram.Update{u}, now); err != nil {
+		t.Fatal(err)
+	}
+	stale := read(t, s, 1)
+	u.ID = 2
+	u.Text = "/therapy"
+	if _, err := s.intake(s.db, []telegram.Update{u}, now.Add(time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.process(t.Context(), 1, stale); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.sent) != 0 || read(t, s, 1).Notice == "" {
+		t.Fatal("sent stale group")
+	}
+}

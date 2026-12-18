@@ -151,9 +151,15 @@ func (c Config) intake(db *bolt.DB, batch []telegram.Update, now time.Time) (int
 							return err
 						}
 					}
-					if now.Before(first.After) && !u.Unsupported && u.PhotoID != "" && !strings.HasPrefix(strings.TrimSpace(u.Text), "/") && u.ReplyTo == 0 && len(first.Updates) < 10 {
-						first.Updates = append(first.Updates, u)
-						first.After = now.Add(time.Second)
+					if now.Before(first.After) {
+						// Never dispatch part of an album if a later caption
+						// or reply casts doubt on its original destination.
+						if u.Unsupported || u.PhotoID == "" || strings.HasPrefix(strings.TrimSpace(u.Text), "/") || u.ReplyTo != 0 || len(first.Updates) >= 10 {
+							first = job{Notice: "Ambiguous album. Switch destination first and resend."}
+						} else {
+							first.Updates = append(first.Updates, u)
+							first.After = now.Add(time.Second)
+						}
 						if err := save(q, old, first); err != nil {
 							return err
 						}
@@ -173,9 +179,13 @@ func (c Config) intake(db *bolt.DB, batch []telegram.Update, now time.Time) (int
 					j.Updates = []telegram.Update{u}
 					if u.Album != "" {
 						j.After = now.Add(time.Second)
-						if err := groups.Put([]byte(u.Album), k); err != nil {
-							return err
-						}
+					}
+				}
+				// Remember rejected groups too, or a later item could reach
+				// the active thread after an invalid command on item one.
+				if u.Album != "" {
+					if err := groups.Put([]byte(u.Album), k); err != nil {
+						return err
 					}
 				}
 			}
