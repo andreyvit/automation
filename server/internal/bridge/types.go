@@ -1,0 +1,27 @@
+// Package bridge defines the boundary between Telegram and T3.
+package bridge
+
+import "context"
+
+type Photo struct {
+	Name string
+	MIME string
+	Data []byte
+}
+type Message struct {
+	ID     string // stable, unique across retries
+	Thread string
+	Text   string
+	Photos []Photo
+}
+type Result struct {
+	Text   string
+	Status string // completed, failed, interrupted, needs_input
+	Link   string
+}
+
+// Client separates durable acceptance from waiting for a run to finish.
+type Client interface {
+	Submit(context.Context, Message) (runID string, err error)
+	Wait(ctx context.Context, thread, runID string) (Result, error)
+}
