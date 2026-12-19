@@ -606,4 +606,37 @@ final class MeetingPipelineTests: XCTestCase {
         try store.save(nil)
         XCTAssertNil(try store.read())
     }
+
+    func testT3CredentialFileReadRejectsSymlink() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("t3-mcp-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let real = dir.appendingPathComponent("real.json")
+        let link = dir.appendingPathComponent("link.json")
+        try T3CredentialFileStore(url: real).save(
+            T3MCPClient.Credentials(clientId: "client-id", bearer: "secret-token", expiresAt: nil)
+        )
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: real.path)
+        XCTAssertThrowsError(try T3CredentialFileStore(url: link).read()) { error in
+            guard case T3MCPClient.Failure.unavailable(let message) = error else {
+                return XCTFail("Expected unavailable, got \(error)")
+            }
+            XCTAssertTrue(message.localizedCaseInsensitiveContains("symlink"), message)
+        }
+    }
+
+    func testT3CredentialFileReadRejectsWorldReadableFile() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("t3-mcp-\(UUID().uuidString)", isDirectory: true)
+        let url = dir.appendingPathComponent("t3-mcp-credentials.json")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = T3CredentialFileStore(url: url)
+        try store.save(T3MCPClient.Credentials(clientId: "client-id", bearer: "secret-token", expiresAt: nil))
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path)
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int, 0o644)
+        XCTAssertThrowsError(try store.read()) { error in
+            guard case T3MCPClient.Failure.unavailable = error else {
+                return XCTFail("Expected unavailable, got \(error)")
+            }
+        }
+    }
 }

@@ -291,9 +291,43 @@ struct T3CredentialFileStore: T3MCPClient.CredentialStore {
     }
 
     func read() throws -> T3MCPClient.Credentials? {
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else {
+            let code = errno
+            if code == ENOENT { return nil }
+            if code == ELOOP {
+                throw T3MCPClient.Failure.unavailable("Refusing to read T3 credentials via a symlink.")
+            }
+            throw T3MCPClient.Failure.unavailable("Cannot open T3 credentials (\(posix(code).localizedDescription)).")
+        }
+        defer { Darwin.close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0 else {
+            throw T3MCPClient.Failure.unavailable("Cannot stat T3 credentials (\(posix(errno).localizedDescription)).")
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw T3MCPClient.Failure.unavailable("T3 credential file is not a regular file.")
+        }
+        guard st.st_uid == geteuid() else {
+            throw T3MCPClient.Failure.unavailable("T3 credential file is owned by another user.")
+        }
+        guard (st.st_mode & 0o077) == 0 else {
+            throw T3MCPClient.Failure.unavailable("T3 credential file permissions must not be group or world accessible.")
+        }
+
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = buffer.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw T3MCPClient.Failure.unavailable("Cannot read T3 credentials (\(posix(errno).localizedDescription)).")
+            }
+            if n == 0 { break }
+            data.append(contentsOf: buffer.prefix(n))
+        }
         do {
-            let data = try Data(contentsOf: url)
             return try JSONDecoder().decode(T3MCPClient.Credentials.self, from: data)
         } catch {
             throw T3MCPClient.Failure.unavailable("Cannot read T3 credentials (\(error.localizedDescription)).")
@@ -316,38 +350,50 @@ struct T3CredentialFileStore: T3MCPClient.CredentialStore {
         let fm = FileManager.default
         let dir = url.deletingLastPathComponent()
         try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        var dirStat = stat()
+        guard lstat(dir.path, &dirStat) == 0 else { throw posix(errno) }
+        if (dirStat.st_mode & S_IFMT) == S_IFLNK {
+            throw T3MCPClient.Failure.unavailable("T3 credential directory must not be a symlink.")
+        }
+        guard (dirStat.st_mode & S_IFMT) == S_IFDIR else {
+            throw T3MCPClient.Failure.unavailable("T3 credential directory is not a directory.")
+        }
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
 
         let tmp = dir.appendingPathComponent(".t3-mcp-credentials.\(UUID().uuidString)")
-        let fd = open(tmp.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
-        guard fd >= 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
+        let fd = Darwin.open(tmp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw posix(errno) }
         var wroteAll = false
         defer {
-            close(fd)
+            Darwin.close(fd)
             if !wroteAll { unlink(tmp.path) }
         }
         try data.withUnsafeBytes { rawBuf in
             var remaining = rawBuf.count
             var ptr = rawBuf.baseAddress!
             while remaining > 0 {
-                let written = write(fd, ptr, remaining)
+                let written = Darwin.write(fd, ptr, remaining)
                 if written < 0 {
-                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    if errno == EINTR { continue }
+                    throw posix(errno)
+                }
+                if written == 0 {
+                    throw T3MCPClient.Failure.unavailable("Cannot write T3 credentials (no progress).")
                 }
                 remaining -= written
                 ptr = ptr.advanced(by: written)
             }
         }
-        guard fchmod(fd, 0o600) == 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
+        guard fchmod(fd, 0o600) == 0 else { throw posix(errno) }
         wroteAll = true
         guard rename(tmp.path, url.path) == 0 else {
             unlink(tmp.path)
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            throw posix(errno)
         }
+    }
+
+    private func posix(_ code: Int32) -> POSIXError {
+        POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
     }
 }
 

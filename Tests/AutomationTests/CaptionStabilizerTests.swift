@@ -5,7 +5,7 @@ final class CaptionStabilizerTests: XCTestCase {
     func testScenario3And4HaveNoEarlyPrefixRewritesOrSilenceFlicker() {
         XCTAssertEqual(scenario3Partials.count, 25)
         XCTAssertEqual(scenario4Partials.count, 45)
-        for (partials, silenceStart) in [(scenario3Partials, 24), (scenario4Partials, 35)] {
+        for (partials, silenceStart) in [(scenario3Partials, 22), (scenario4Partials, 35)] {
             var stabilizer = CaptionStabilizer()
             let displays = partials.map { stabilizer.update($0) }
             XCTAssertEqual(earlyPrefixRewriteCount(displays), 0)
