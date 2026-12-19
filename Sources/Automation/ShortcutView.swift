@@ -431,7 +431,7 @@ private struct DictationSettingsCard: View {
                         Text(selectedModel + (compareRaw ? " + all" : ""))
                     }
                 }
-                setting("Transcript", icon: "captions.bubble", help: "Live transcript when Zoom is the primary provider") {
+                setting("Transcript", icon: "captions.bubble", help: "Live transcript when Zoom or ElevenLabs is the primary provider") {
                     Menu {
                         Picker("Transcript", selection: $transcriptMode) {
                             ForEach(TranscriptMode.allCases, id: \.self) { mode in

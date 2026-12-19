@@ -198,7 +198,7 @@ apps. ElevenLabs Scribe v3 Live uses `no_verbatim=true` and reads
 when opening its connection. Keep any backup in your password manager up to date
 when rotating keys.
 
-The transcript menu applies to the next recording with Zoom as the primary provider.
+The transcript menu applies to the next recording with Zoom or ElevenLabs as the primary provider.
 **Split Transcript** keeps the compact waveform centered and shows just the
 text at bottom right. Both windows share the same bottom edge. **Hide Transcript** keeps just the centered waveform.
 Scroll over a full transcript to reread earlier speech. Scroll to the bottom

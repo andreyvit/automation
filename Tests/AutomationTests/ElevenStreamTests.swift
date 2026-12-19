@@ -70,8 +70,8 @@ final class ElevenStreamTests: XCTestCase {
     private let frame = Data(repeating: 3, count: 3_200)
 
     private func stream(_ sockets: [ElevenSocket], terms: [String] = [], timeout: TimeInterval = 30,
-                        completed: XCTestExpectation? = nil) -> ElevenStream {
-        ElevenStream(apiKey: "test-token", terms: terms, timeout: timeout, queue: queue,
+                        onCaption: ((String) -> Void)? = nil, completed: XCTestExpectation? = nil) -> ElevenStream {
+        ElevenStream(apiKey: "test-token", terms: terms, timeout: timeout, queue: queue, onCaption: onCaption,
                      makeSocket: { [self] request in
             requests.append(request)
             guard requests.count <= sockets.count else {
@@ -174,6 +174,29 @@ final class ElevenStreamTests: XCTestCase {
             socket.committed("")
         }
         queue.sync { XCTAssertEqual(try? results.first?.get(), "") }
+    }
+
+    func testCaptionsReplaceDraftAndPreserveCommittedSegments() {
+        let socket = ElevenSocket()
+        var captions: [String] = []
+        let stream = stream([socket], onCaption: { captions.append($0) })
+        stream.start()
+        queue.sync { socket.started() }
+        stream.append(frame)
+        queue.sync { socket.sent() }
+        queue.sync { socket.event(#"{"message_type":"partial_transcript","text":"One"}"#) }
+        queue.sync { socket.event(#"{"message_type":"partial_transcript","text":"Won"}"#) }
+        queue.sync { socket.committed("Won.") }
+        stream.append(frame)
+        queue.sync { socket.sent() }
+        queue.sync { socket.event(#"{"message_type":"partial_transcript","text":" Next"}"#) }
+        queue.sync {
+            XCTAssertEqual(captions, ["One", "Won", "Won.", "Won. Next"])
+            XCTAssertTrue(results.isEmpty)
+        }
+        stream.finish()
+        queue.sync { socket.sent(); socket.committed("Done.") }
+        queue.sync { XCTAssertEqual(try? results.first?.get(), "Won. Done.") }
     }
 
     func testAutomaticCommitsAccumulateAndOnlyFinalCompletes() {

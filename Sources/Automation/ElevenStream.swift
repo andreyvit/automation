@@ -10,6 +10,7 @@ final class ElevenStream: @unchecked Sendable {
     private let terms: [String]
     private let timeout: TimeInterval
     private let timing: VoiceTiming?
+    private let onCaption: ((String) -> Void)?
     private let makeSocket: (URLRequest) -> FunctionSocket
     private var completion: ((Result<String, Error>) -> Void)?
 
@@ -26,13 +27,15 @@ final class ElevenStream: @unchecked Sendable {
     private var watchdog: DispatchSourceTimer?
 
     convenience init(apiKey: String, terms: [String], timing: VoiceTiming? = nil,
+                     onCaption: ((String) -> Void)? = nil,
                      completion: @escaping (Result<String, Error>) -> Void) {
         self.init(apiKey: apiKey, terms: terms, timeout: 30, timing: timing,
-                  makeSocket: { Self.session.webSocketTask(with: $0) }, completion: completion)
+                  onCaption: onCaption, makeSocket: { Self.session.webSocketTask(with: $0) }, completion: completion)
     }
 
     init(apiKey: String, terms: [String], timeout: TimeInterval, timing: VoiceTiming? = nil,
          queue: DispatchQueue = DispatchQueue(label: "Automation.ElevenStream", qos: .userInitiated),
+         onCaption: ((String) -> Void)? = nil,
          makeSocket: @escaping (URLRequest) -> FunctionSocket,
          completion: @escaping (Result<String, Error>) -> Void) {
         var url = URLComponents(string: "wss://api.elevenlabs.io/v1/speech-to-text/realtime")!
@@ -47,6 +50,7 @@ final class ElevenStream: @unchecked Sendable {
         self.queue = queue
         self.timeout = timeout
         self.timing = timing
+        self.onCaption = onCaption
         self.makeSocket = makeSocket
         self.completion = completion
 
@@ -174,10 +178,16 @@ final class ElevenStream: @unchecked Sendable {
                 return complete(.success(segments.joined(separator: " ")))
             }
             // Also keep unsolicited server commits received while still streaming.
+            onCaption?(segments.joined(separator: " "))
             segmentStart = offset
             phase = .streaming
             pump()
-        case "partial_transcript", "committed_transcript_with_timestamps", "warning": break
+        case "partial_transcript":
+            guard let onCaption, phase == .streaming || phase == .segment,
+                  let text = event.text?.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
+            // Each update replaces the uncommitted tail. Only commits enter the final result.
+            onCaption((text.isEmpty ? segments : segments + [text]).joined(separator: " "))
+        case "committed_transcript_with_timestamps", "warning": break
         default: fail(.rejected)
         }
     }

@@ -153,7 +153,7 @@ final class Dictation {
         let app = NSWorkspace.shared.frontmostApplication
         let plan = VoicePlan(bundleID: app?.bundleIdentifier ?? "", name: app?.localizedName ?? "")
         let polish = plan.polish
-        let mode: TranscriptMode = plan.primary == .zoom ? .selected() : .hidden
+        let mode: TranscriptMode = [.zoom, .elevenLabs].contains(plan.primary) ? .selected() : .hidden
         let terms = plan.terms(in: VoiceProvider.configuration)
         let s = Session(plan: plan)
         s.protected = Set(terms.compactMap { $0.split(separator: " ").first?.lowercased() })
@@ -171,17 +171,17 @@ final class Dictation {
                     self.collect(s)
                 }
             }
-            if provider == .zoom {
-                var preview: ((String) -> Void)?
-                if mode != .hidden {
-                    preview = { [weak self, weak s] text in
-                        DispatchQueue.main.async {
-                            guard let self, let s, self.current === s, s.preview,
-                                  !s.cancelled, !s.discarded, s.finished == nil else { return }
-                            self.hud.caption(text)
-                        }
+            var preview: ((String) -> Void)?
+            if provider == plan.primary, mode != .hidden {
+                preview = { [weak self, weak s] text in
+                    DispatchQueue.main.async {
+                        guard let self, let s, self.current === s, s.preview,
+                              !s.cancelled, !s.discarded, s.finished == nil else { return }
+                        self.hud.caption(text)
                     }
                 }
+            }
+            if provider == .zoom {
                 s.streams.append(ZoomStream(terms: terms, timing: s.timing, onCaption: preview) { result($0) })
                 continue
             }
@@ -201,7 +201,7 @@ final class Dictation {
                 s.streams.append(AquaDictation(key: key, autoLanguage: plan.russianMessenger,
                                                timing: s.timing, mode: .raw(terms)) { result($0) })
             } else if provider == .elevenLabs {
-                s.streams.append(ElevenStream(apiKey: key, terms: terms, timing: s.timing) { result($0) })
+                s.streams.append(ElevenStream(apiKey: key, terms: terms, timing: s.timing, onCaption: preview) { result($0) })
             } else {
                 s.streams.append(FunctionStream(apiKey: key, model: "function/transcribe-1.2",
                                                 terms: terms, timing: s.timing, autoLanguage: plan.russianMessenger) { result($0) })
