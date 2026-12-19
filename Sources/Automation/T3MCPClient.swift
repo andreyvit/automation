@@ -1,8 +1,7 @@
 import AppKit
 import CryptoKit
-import LocalAuthentication
+import Darwin
 import Network
-import Security
 
 final class T3MCPClient: Sendable {
     enum Failure: LocalizedError {
@@ -35,7 +34,7 @@ final class T3MCPClient: Sendable {
 
     init(session: URLSession = URLSession(configuration: .ephemeral),
          runtimeURL: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".t3/userdata/server-runtime.json"),
-         credentials: any CredentialStore = T3Keychain(),
+         credentials: any CredentialStore = T3CredentialFileStore(),
          openBrowser: @escaping @MainActor @Sendable (URL) -> Bool = { NSWorkspace.shared.open($0) }) {
         self.session = session
         self.runtimeURL = runtimeURL
@@ -280,45 +279,75 @@ final class NoRedirects: NSObject, URLSessionTaskDelegate {
     }
 }
 
-private struct T3Keychain: T3MCPClient.CredentialStore {
-    private var query: [String: Any] {
-        let context = LAContext()
-        context.interactionNotAllowed = true
-        return [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "com.andreyvit.Automation.T3MCP",
-            kSecAttrAccount as String: "Automation",
-            kSecUseAuthenticationContext as String: context
-        ]
+struct T3CredentialFileStore: T3MCPClient.CredentialStore {
+    static let defaultURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/Automation", isDirectory: true)
+        .appendingPathComponent("t3-mcp-credentials.json")
+
+    private let url: URL
+
+    init(url: URL = T3CredentialFileStore.defaultURL) {
+        self.url = url
     }
 
     func read() throws -> T3MCPClient.Credentials? {
-        var lookup = query
-        lookup[kSecReturnData as String] = true
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(lookup as CFDictionary, &item)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = item as? Data else { throw failure(status) }
-        return try JSONDecoder().decode(T3MCPClient.Credentials.self, from: data)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        do {
+            let data = try Data(contentsOf: url)
+            return try JSONDecoder().decode(T3MCPClient.Credentials.self, from: data)
+        } catch {
+            throw T3MCPClient.Failure.unavailable("Cannot read T3 credentials (\(error.localizedDescription)).")
+        }
     }
 
     func save(_ credentials: T3MCPClient.Credentials?) throws {
-        let key = query
         guard let credentials else {
-            let status = SecItemDelete(key as CFDictionary)
-            if status != errSecSuccess && status != errSecItemNotFound { throw failure(status) }
+            do {
+                try FileManager.default.removeItem(at: url)
+            } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileNoSuchFileError {
+                return
+            }
             return
         }
-        let value = [kSecValueData as String: try JSONEncoder().encode(credentials)]
-        var status = SecItemUpdate(key as CFDictionary, value as CFDictionary)
-        if status == errSecItemNotFound {
-            status = SecItemAdd(key.merging(value) { _, new in new } as CFDictionary, nil)
-        }
-        guard status == errSecSuccess else { throw failure(status) }
+        try writeAtomically(try JSONEncoder().encode(credentials))
     }
 
-    private func failure(_ status: OSStatus) -> Error {
-        T3MCPClient.Failure.unavailable("Cannot access T3 credentials in Keychain (\(status)).")
+    private func writeAtomically(_ data: Data) throws {
+        let fm = FileManager.default
+        let dir = url.deletingLastPathComponent()
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+
+        let tmp = dir.appendingPathComponent(".t3-mcp-credentials.\(UUID().uuidString)")
+        let fd = open(tmp.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var wroteAll = false
+        defer {
+            close(fd)
+            if !wroteAll { unlink(tmp.path) }
+        }
+        try data.withUnsafeBytes { rawBuf in
+            var remaining = rawBuf.count
+            var ptr = rawBuf.baseAddress!
+            while remaining > 0 {
+                let written = write(fd, ptr, remaining)
+                if written < 0 {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                remaining -= written
+                ptr = ptr.advanced(by: written)
+            }
+        }
+        guard fchmod(fd, 0o600) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        wroteAll = true
+        guard rename(tmp.path, url.path) == 0 else {
+            unlink(tmp.path)
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 }
 

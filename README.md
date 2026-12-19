@@ -231,7 +231,7 @@ Dictation keeps working while a meeting recording is active.
   Scribe v3 batch requests (`no_verbatim=true`; mic labeled `Andrey`, remote
   diarized as `Remote 1/2/…`) to produce `transcript.md`, then launches a new
   T3 Code thread (`Meeting YYYY-MM-DD`, Gemini Neon high) via T3's local
-  Streamable HTTP MCP endpoint (`OAuth2 PKCE`, Keychain bearer) to run the
+  Streamable HTTP MCP endpoint (`OAuth2 PKCE`, `0600` credential file) to run the
   LifeBase `ingest-meeting` skill.
 - **Recordings tab (⌘R):** Browse the latest 100 recordings directly from
   disk (`Summary`, `Files` with Reveal/Open, and `Transcript`), trigger retries,

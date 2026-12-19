@@ -580,4 +580,30 @@ final class MeetingPipelineTests: XCTestCase {
         XCTAssertNotNil(try metadata().t3ClientRequestId)
         XCTAssertEqual(try String(contentsOf: transcript), "Hello")
     }
+
+    func testT3CredentialFileMissingReturnsNil() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("t3-mcp-\(UUID().uuidString).json")
+        XCTAssertNil(try T3CredentialFileStore(url: url).read())
+    }
+
+    func testT3CredentialFileSaveReadModeAndRemoval() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("t3-mcp-\(UUID().uuidString)", isDirectory: true)
+        let url = dir.appendingPathComponent("t3-mcp-credentials.json")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = T3CredentialFileStore(url: url)
+        let saved = T3MCPClient.Credentials(
+            clientId: "client-id", bearer: "secret-token",
+            expiresAt: Date(timeIntervalSinceReferenceDate: 780_000_000)
+        )
+        try store.save(saved)
+        let loaded = try XCTUnwrap(try store.read())
+        XCTAssertEqual(loaded.clientId, saved.clientId)
+        XCTAssertEqual(loaded.bearer, saved.bearer)
+        XCTAssertEqual(loaded.expiresAt, saved.expiresAt)
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int, 0o600)
+        try store.save(nil)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        try store.save(nil)
+        XCTAssertNil(try store.read())
+    }
 }
