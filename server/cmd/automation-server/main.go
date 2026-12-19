@@ -23,12 +23,14 @@ import (
 
 	"github.com/andreyvit/automation/server/internal/bot"
 	"github.com/andreyvit/automation/server/internal/hooks"
+	"github.com/andreyvit/automation/server/internal/mobile"
 	"github.com/andreyvit/automation/server/internal/t3"
 	"github.com/andreyvit/automation/server/internal/telegram"
 	bolt "go.etcd.io/bbolt"
 )
 
 type config struct {
+	Mobile                                *mobile.Bundle
 	Bot                                   bot.Config
 	TelegramToken, ScribeKey, StatusToken string
 	Hooks                                 map[string]hooks.Route
@@ -61,7 +63,17 @@ func main() {
 	pair := flag.Bool("pair", false, "read a pairing token from stdin and exit")
 	check := flag.Bool("check", false, "verify configuration and T3 session without polling Telegram")
 	rebind := flag.Bool("rebind", false, "apply changed routes to drained state and exit")
+	mint := flag.Bool("enroll-code", false, "mint one code from the running service via its private socket")
 	flag.Parse()
+	if *mint {
+		if *pair || *check || *rebind {
+			log.Fatal("select only one action")
+		}
+		if err := printCode(*data); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if (*rebind && (*pair || *check)) || (*check && *pair) {
 		log.Fatal("select only one action")
 	}
@@ -88,6 +100,13 @@ func run(ctx context.Context, path, data string, pair, check, rebind bool) error
 		return err
 	}
 	defer db.Close()
+	var phone *mobile.API
+	if c.Mobile != nil {
+		phone, err = mobile.New(db, *c.Mobile)
+		if err != nil {
+			return err
+		}
+	}
 	if rebind {
 		return c.Bot.Rebind(db)
 	}
@@ -138,7 +157,7 @@ func run(ctx context.Context, path, data string, pair, check, rebind bool) error
 	}); err != nil {
 		return err
 	}
-	return serve(ctx, service, handler, c.StatusToken)
+	return serve(ctx, service, handler, c.StatusToken, phone, data)
 }
 
 func firstFailure(db *bolt.DB) bool {
@@ -172,16 +191,39 @@ func routes(service *bot.Service, h http.Handler, token string) http.Handler {
 	return mux
 }
 
-func serve(parent context.Context, service *bot.Service, h http.Handler, token string) error {
+func serve(parent context.Context, service *bot.Service, h http.Handler, token string, phone *mobile.API, data string) error {
 	l, err := net.Listen("tcp", "127.0.0.1:3884")
 	if err != nil {
 		return err
 	}
+	defer l.Close()
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	srv := &http.Server{Handler: routes(service, h, token), ReadTimeout: 10 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: time.Minute, BaseContext: func(net.Listener) context.Context { return ctx }}
-	result := make(chan error, 2)
+	result := make(chan error, 4)
 	var wg sync.WaitGroup
+	if phone != nil {
+		listener, err := net.Listen("tcp", "127.0.0.1:3885")
+		if err != nil {
+			return err
+		}
+		defer listener.Close()
+		path := filepath.Join(data, "mint.sock")
+		// We hold the exclusive database lock in this private directory.
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		local, err := net.Listen("unix", path)
+		if err != nil {
+			return err
+		}
+		defer local.Close()
+		mobileServer := &http.Server{Handler: phone.Handler(), ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: time.Minute}
+		defer mobileServer.Close()
+		wg.Go(func() { result <- mobileServer.Serve(listener) })
+		wg.Go(func() { result <- mintLoop(local, phone) })
+		context.AfterFunc(ctx, func() { local.Close(); mobileServer.Close() })
+	}
 	wg.Go(func() { result <- srv.Serve(l) })
 	wg.Go(func() { result <- service.Run(ctx) })
 	err = <-result
@@ -212,4 +254,30 @@ func startupCheck(ctx context.Context, check func(context.Context) error, once b
 		case <-time.After(delay):
 		}
 	}
+}
+
+func mintLoop(l net.Listener, a *mobile.API) error {
+	for {
+		c, err := l.Accept()
+		if err != nil {
+			return err
+		}
+		_ = c.SetWriteDeadline(time.Now().Add(time.Second))
+		_, _ = fmt.Fprintln(c, a.Mint())
+		c.Close()
+	}
+}
+func printCode(data string) error {
+	c, err := net.DialTimeout("unix", filepath.Join(data, "mint.sock"), 3*time.Second)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	code, err := bufio.NewReader(c).ReadString('\n')
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Print(code)
+	return err
 }

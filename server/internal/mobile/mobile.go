@@ -1,0 +1,206 @@
+// Package mobile serves the private phone API behind a tailnet TLS proxy.
+package mobile
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	bolt "go.etcd.io/bbolt"
+)
+
+const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+var uuid = regexp.MustCompile("^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$")
+var devices = []byte("mobile.devices")
+
+// Bundle deliberately excludes the per-installation credential.
+type Bundle struct {
+	T3BaseURL     string       `json:"t3BaseURL"`
+	SkirosBaseURL string       `json:"skirosBaseURL"`
+	ElevenLabsKey string       `json:"elevenLabsKey"`
+	JevKey        string       `json:"jevKey"`
+	MaxWords      int          `json:"maxWords"`
+	Bots          []BotProfile `json:"bots"`
+}
+
+type BotProfile struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	ThreadID      string `json:"threadId"`
+	EnvironmentID string `json:"environmentId"`
+	VoiceID       string `json:"voiceId"`
+	AccentHex     string `json:"accentHex"`
+	TurnPolicy    string `json:"turnPolicy"`
+	Pinned        bool   `json:"pinned"`
+}
+
+type API struct {
+	db              *bolt.DB
+	bundle          Bundle
+	now             func() time.Time
+	mu              sync.Mutex
+	code            string
+	expires, locked time.Time
+	failures        int
+}
+
+func New(db *bolt.DB, b Bundle) (*API, error) {
+	for _, s := range []string{b.T3BaseURL, b.SkirosBaseURL} {
+		u, err := url.Parse(s)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.Trim(u.Path, "/") != "" {
+			return nil, errors.New("invalid mobile origin")
+		}
+	}
+	if len(b.Bots) == 0 || b.MaxWords <= 0 || b.ElevenLabsKey == "" || b.JevKey == "" {
+		return nil, errors.New("incomplete mobile config")
+	}
+	ids, threads := map[string]bool{}, map[string]bool{}
+	for _, bot := range b.Bots {
+		thread := strings.TrimSpace(bot.ThreadID)
+		if bot.ID == "" || strings.TrimSpace(bot.ID) != bot.ID || strings.Contains(bot.ID, "/") || ids[bot.ID] || thread == "" || threads[thread] || strings.TrimSpace(bot.Name) == "" || (bot.TurnPolicy != "brisk" && bot.TurnPolicy != "patient") {
+			return nil, errors.New("invalid or duplicate mobile bot")
+		}
+		ids[bot.ID], threads[thread] = true, true
+	}
+	return &API{db: db, bundle: b, now: time.Now}, nil
+}
+
+// Mint is called only from the private local socket. Restart discards any OTP.
+func (a *API) Mint() string {
+	var raw [8]byte
+	rand.Read(raw[:])
+	for i, v := range raw {
+		raw[i] = alphabet[v&31]
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.code = string(raw[:])
+	a.expires = a.now().Add(120 * time.Second)
+	a.failures = 0
+	a.locked = time.Time{}
+	return a.code[:4] + "-" + a.code[4:]
+}
+
+func reply(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func fail(w http.ResponseWriter, status int, code string) {
+	reply(w, status, map[string]any{"error": map[string]string{"code": code, "message": strings.ReplaceAll(code, "_", " ")}})
+}
+
+func (a *API) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		reply(w, 200, map[string]string{"status": "ok", "time": a.now().UTC().Format(time.RFC3339)})
+	})
+	mux.HandleFunc("POST /v1/mobile/enroll", a.enroll)
+	mux.HandleFunc("GET /v1/mobile/config", a.config)
+	return mux
+}
+
+func (a *API) enroll(w http.ResponseWriter, r *http.Request) {
+	var req struct{ Code, InstallationID, DeviceName string }
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	d.DisallowUnknownFields()
+	if len(r.Header.Values("Authorization")) != 0 || d.Decode(&req) != nil || d.Decode(new(any)) != io.EOF || !uuid.MatchString(req.InstallationID) || strings.TrimSpace(req.DeviceName) == "" {
+		fail(w, 422, "invalid_request")
+		return
+	}
+	code := strings.NewReplacer("-", "", " ", "", "\t", "", "\n", "", "\r", "").Replace(req.Code)
+	if len(code) != 8 || strings.IndexFunc(code, func(c rune) bool { return c > 127 || !strings.ContainsRune(alphabet+strings.ToLower(alphabet), c) }) >= 0 {
+		fail(w, 422, "invalid_request")
+		return
+	}
+	token, status, reason, delay := a.redeem(strings.ToUpper(code), strings.ToLower(req.InstallationID))
+	if delay > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(delay))
+	}
+	if status != 200 {
+		fail(w, status, reason)
+		return
+	}
+	reply(w, 200, map[string]string{"installationID": req.InstallationID, "skirosToken": token})
+}
+
+// Serialize consumption with token replacement. Never hold the lock during network I/O.
+func (a *API) redeem(code, id string) (string, int, string, int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := a.now()
+	if now.Before(a.locked) {
+		return "", 429, "rate_limited", int(a.locked.Sub(now).Seconds()) + 1
+	}
+	if a.code == "" || !now.Before(a.expires) {
+		return "", 401, "expired_code", 0
+	}
+	if subtle.ConstantTimeCompare([]byte(code), []byte(a.code)) != 1 {
+		a.failures++
+		if a.failures >= 5 {
+			a.code = ""
+			a.locked = now.Add(time.Minute)
+			return "", 429, "rate_limited", 60
+		}
+		return "", 401, "invalid_code", 0
+	}
+	var raw [32]byte
+	rand.Read(raw[:])
+	token := hex.EncodeToString(raw[:])
+	hash := sha256.Sum256([]byte(token))
+	err := a.db.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists(devices)
+		if err != nil {
+			return err
+		}
+		return b.Put([]byte(id), hash[:])
+	})
+	if err != nil {
+		return "", 500, "storage_error", 0
+	}
+	a.code = ""
+	return token, 200, "", 0
+}
+
+func (a *API) config(w http.ResponseWriter, r *http.Request) {
+	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || len(r.Header.Values("Authorization")) != 1 || len(token) != 64 {
+		fail(w, 401, "invalid_token")
+		return
+	}
+	hash := sha256.Sum256([]byte(token))
+	valid := 0
+	err := a.db.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket(devices)
+		if b == nil {
+			return nil
+		}
+		return b.ForEach(func(_, v []byte) error { valid |= subtle.ConstantTimeCompare(hash[:], v); return nil })
+	})
+	if err != nil {
+		fail(w, 500, "storage_error")
+		return
+	}
+	if valid != 1 {
+		fail(w, 401, "invalid_token")
+		return
+	}
+	reply(w, 200, struct {
+		Bundle
+		Token string `json:"skirosToken"`
+	}{a.bundle, token})
+}

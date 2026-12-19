@@ -101,3 +101,22 @@ Use native T3 cron tasks for scheduled work. Their results stay in T3.
    to keep the Telegram offset and webhook receipts while clearing old reply
    mappings and resetting to /chief. Never delete state to bypass the check.
    Run `-check`, start and confirm /where and both routes before private use.
+
+## Optional Mobile enrollment
+
+The private config can include a `Mobile` object containing the fields in
+[the synthetic bundle](testdata/mobile/config-response.json) **except**
+`skirosToken`. Set the two HTTPS origins, keys, word limit and bot profiles.
+Restart after editing. Omit `Mobile` to keep this listener disabled.
+
+Only proxy 127.0.0.1:3885 behind tailnet-only HTTPS on port 8444.
+Leave 3884 private for hooks and status. The phone listener currently
+serves GET /healthz, POST /v1/mobile/enroll and GET /v1/mobile/config.
+
+Run `automation-server -enroll-code` as the service user on the host.
+It contacts a Unix socket in the private data directory. Treat stdout
+as a secret. The printed code expires after 120 seconds, five failed
+guesses, one successful enrollment, a restart or a replacement code.
+Use a new code if the enrollment response is lost. After receiving a
+token, retry config downloads with that token. Re-enrolling the same
+installation replaces its previous token. Only token digests persist.

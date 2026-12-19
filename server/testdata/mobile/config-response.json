@@ -1,0 +1,40 @@
+{
+  "bots" : [
+    {
+      "accentHex" : "#3B82F6",
+      "environmentId" : "env_demo_01",
+      "id" : "planner",
+      "name" : "Planner",
+      "pinned" : true,
+      "threadId" : "thr_planner_01",
+      "turnPolicy" : "brisk",
+      "voiceId" : "voice_planner_01"
+    },
+    {
+      "accentHex" : "#10B981",
+      "environmentId" : "env_demo_01",
+      "id" : "journal",
+      "name" : "Journal",
+      "pinned" : true,
+      "threadId" : "thr_journal_01",
+      "turnPolicy" : "patient",
+      "voiceId" : "voice_journal_01"
+    },
+    {
+      "accentHex" : "#F59E0B",
+      "environmentId" : "env_demo_01",
+      "id" : "support",
+      "name" : "Support",
+      "pinned" : false,
+      "threadId" : "thr_support_01",
+      "turnPolicy" : "brisk",
+      "voiceId" : "voice_support_01"
+    }
+  ],
+  "elevenLabsKey" : "synthetic-elevenlabs-key",
+  "jevKey" : "synthetic-jev-key",
+  "maxWords" : 80,
+  "skirosBaseURL" : "https://server.example.ts.net:8444",
+  "skirosToken" : "synthetic-device-token",
+  "t3BaseURL" : "https://t3.example.ts.net"
+}

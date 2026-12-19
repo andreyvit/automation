@@ -11,3 +11,7 @@ Keep the original bytes when testing the server.
   The original capture used inst-synthetic-001. The contract requires a
   UUID in the path. The body has no installation ID. Never send the
   synthetic token to APNs.
+
+The enrollment request and expected enrollment and config responses
+come from the Mobile contract at 467c94d. The Go tests substitute the
+newly issued credential when checking both synthetic responses.
