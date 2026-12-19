@@ -23,6 +23,7 @@ final class ElevenStream: @unchecked Sendable {
     private var offset = 0
     private var segmentStart = 0
     private var segments: [String] = []
+    private var stabilizer = CaptionStabilizer()
     private var finishDeadline: DispatchTime?
     private var watchdog: DispatchSourceTimer?
 
@@ -105,6 +106,7 @@ final class ElevenStream: @unchecked Sendable {
         phase = .opening
         sending = false
         offset = 0
+        stabilizer.reset()
         let task = makeSocket(request)
         socket = task
         // Retain the stream through the deadline even if the caller releases it on stop.
@@ -173,6 +175,7 @@ final class ElevenStream: @unchecked Sendable {
                 return fail(.invalidResponse)
             }
             if !text.isEmpty { segments.append(text) }
+            stabilizer.reset()
             if phase == .final {
                 timing?.mark("eleven response")
                 return complete(.success(segments.joined(separator: " ")))
@@ -186,7 +189,8 @@ final class ElevenStream: @unchecked Sendable {
             guard let onCaption, phase == .streaming || phase == .segment,
                   let text = event.text?.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
             // Each update replaces the uncommitted tail. Only commits enter the final result.
-            onCaption((text.isEmpty ? segments : segments + [text]).joined(separator: " "))
+            let display = stabilizer.update(text)
+            onCaption((display.isEmpty ? segments : segments + [display]).joined(separator: " "))
         case "committed_transcript_with_timestamps", "warning": break
         default: fail(.rejected)
         }

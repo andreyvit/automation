@@ -186,17 +186,22 @@ final class ElevenStreamTests: XCTestCase {
         queue.sync { socket.sent() }
         queue.sync { socket.event(#"{"message_type":"partial_transcript","text":"One"}"#) }
         queue.sync { socket.event(#"{"message_type":"partial_transcript","text":"Won"}"#) }
+        queue.sync { socket.event(#"{"message_type":"partial_transcript","text":"Won"}"#) }
         queue.sync { socket.committed("Won.") }
         stream.append(frame)
         queue.sync { socket.sent() }
         queue.sync { socket.event(#"{"message_type":"partial_transcript","text":" Next"}"#) }
         queue.sync {
-            XCTAssertEqual(captions, ["One", "Won", "Won.", "Won. Next"])
+            XCTAssertEqual(captions, ["One", "One", "Won", "Won.", "Won. Next"])
             XCTAssertTrue(results.isEmpty)
         }
         stream.finish()
         queue.sync { socket.sent(); socket.committed("Done.") }
-        queue.sync { XCTAssertEqual(try? results.first?.get(), "Won. Done.") }
+        queue.sync {
+            let completed = try? results.first?.get()
+            XCTAssertEqual(completed, "Won. Done.")
+            XCTAssertEqual(completed?.utf8.map { $0 }, "Won. Done.".utf8.map { $0 })
+        }
     }
 
     func testAutomaticCommitsAccumulateAndOnlyFinalCompletes() {

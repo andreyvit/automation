@@ -51,6 +51,7 @@ final class TranscriptPanel: VoicePanel {
     private let text = NSTextView(usingTextLayoutManager: false)
     var screenFrame = CGRect.zero
     private var overflow: CGFloat = 0
+    private var maxTextHeight: CGFloat = 0
 
     override init() {
         super.init()
@@ -78,20 +79,17 @@ final class TranscriptPanel: VoicePanel {
         style.maximumLineHeight = 22
         let content = NSMutableAttributedString(string: value, attributes: [
             .font: NSFont.systemFont(ofSize: 16, weight: .medium),
-            .foregroundColor: NSColor.white.withAlphaComponent(0.94), .paragraphStyle: style
+            .foregroundColor: NSColor.white.withAlphaComponent(0.92), .paragraphStyle: style
         ])
-        if let last = value.split(whereSeparator: \.isWhitespace).last {
-            content.addAttribute(.foregroundColor, value: VoiceShell.accent,
-                                 range: NSRange(last.startIndex..<last.endIndex, in: value))
-        }
         container.containerSize = NSSize(width: CaptionPlacement.width - 32, height: .greatestFiniteMagnitude)
         text.textStorage?.setAttributedString(content)
         layout.ensureLayout(for: container)
         let h = ceil(layout.usedRect(for: container).height)
-        let target = CaptionPlacement.transcript(screen: screenFrame, textHeight: h)
+        maxTextHeight = max(maxTextHeight, h)
+        let target = CaptionPlacement.transcript(screen: screenFrame, textHeight: maxTextHeight)
         if target != frame { setFrame(target, display: false) }
         clip.frame = shell.bounds.insetBy(dx: 16, dy: 7)
-        text.frame = CGRect(x: 0, y: 0, width: clip.frame.width, height: h)
+        text.frame = CGRect(x: 0, y: 0, width: clip.frame.width, height: max(h, clip.frame.height))
         overflow = max(0, h - clip.frame.height)
         scroll(to: following ? overflow : oldY)
         if !isVisible { orderFrontRegardless() }
@@ -100,6 +98,7 @@ final class TranscriptPanel: VoicePanel {
     func clearText() {
         text.string = ""
         overflow = 0
+        maxTextHeight = 0
         clip.layer?.mask = nil
         orderOut(nil)
     }
