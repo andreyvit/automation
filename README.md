@@ -230,7 +230,7 @@ Dictation keeps working while a meeting recording is active.
 - **Transcription & T3 MCP:** On stop, Automation runs parallel ElevenLabs
   Scribe v3 batch requests (`no_verbatim=true`; mic labeled `Andrey`, remote
   diarized as `Remote 1/2/…`) to produce `transcript.md`, then launches a new
-  T3 Code thread (`Meeting YYYY-MM-DD`, Gemini 4 Neon high) via T3's local
+  T3 Code thread (`Meeting YYYY-MM-DD`, Gemini Neon high) via T3's local
   Streamable HTTP MCP endpoint (`OAuth2 PKCE`, Keychain bearer) to run the
   LifeBase `ingest-meeting` skill.
 - **Recordings tab (⌘R):** Browse the latest 100 recordings directly from
@@ -309,7 +309,7 @@ reasoning effort to T3.
 | --- | --- |
 | Ctrl-A / S | GPT-6.3 Astra / GPT-6.2 Sol |
 | Ctrl-B / O | Claude Fable 5.2 / Opus 5.5 |
-| Ctrl-E | Gemini 4 Neon |
+| Ctrl-E | Gemini Neon |
 | Ctrl-G / Ctrl-Shift-G | Grok 4.6 / Grok 4.7 with Fast enabled |
 | Ctrl-L / M / H / X | Low / Medium / High / Extra High |
 | Ctrl-, / Ctrl-. | One effort step down / up, stopping at either end |

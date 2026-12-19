@@ -9,13 +9,21 @@ enum T3Command {
     struct Model {
         let name: String
         let provider: String
+        let aliases: [String]
+
+        init(name: String, provider: String, aliases: [String] = []) {
+            self.name = name
+            self.provider = provider
+            self.aliases = aliases
+        }
 
         private func normalized(_ text: String) -> String {
             text.lowercased().split(whereSeparator: { $0.isWhitespace || $0 == "-" }).joined(separator: " ")
         }
 
         func matchesTrigger(_ label: String) -> Bool {
-            normalized(String(label.prefix { $0 != "," })) == normalized(name)
+            let trigger = normalized(String(label.prefix { $0 != "," }))
+            return ([name] + aliases).contains { trigger == normalized($0) }
         }
 
         // Two of the Grok models also appear under Cursor. Only match the
@@ -52,7 +60,7 @@ enum T3Command {
         case "sol": self = .model(Model(name: "GPT-6.2-Sol", provider: "Codex"))
         case "fable": self = .model(Model(name: "Claude Fable 5.2", provider: "Claude"))
         case "opus": self = .model(Model(name: "Claude Opus 5.5", provider: "Claude"))
-        case "neon": self = .model(Model(name: "Gemini 4 Neon", provider: "Antigravity"))
+        case "neon": self = .model(Model(name: "Gemini Neon", provider: "Antigravity", aliases: ["Gemini 4 Neon"]))
         case "grok": self = .model(Model(name: "Grok 4.6", provider: "Grok"))
         case "grok-alt": self = .model(Model(name: "Grok 4.7", provider: "Grok"))
         case "low", "medium", "high", "xhigh", "less", "more": self = .option(.effort, command)

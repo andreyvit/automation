@@ -6,7 +6,8 @@ final class T3Tests: XCTestCase {
         for (command, name, provider) in [
             ("astra", "GPT-6.3-Astra", "Codex"), ("sol", "GPT-6.2-Sol", "Codex"),
             ("opus", "Claude Opus 5.5", "Claude"), ("fable", "Claude Fable 5.2", "Claude"),
-            ("neon", "Gemini 4 Neon", "Antigravity"), ("grok", "Grok 4.6", "Grok"),
+            ("neon", "Gemini Neon", "Antigravity"), ("neon", "Gemini 4 Neon", "Antigravity"),
+            ("grok", "Grok 4.6", "Grok"),
             ("grok-alt", "Grok 4.7", "Grok"),
         ] {
             guard case .model(let model) = try T3Command(command) else { return XCTFail(command) }
