@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import OSLog
 
 protocol PasteboardTarget {
     func isStillCurrent() -> Bool
@@ -16,6 +17,7 @@ final class PasteboardCoordinator {
     private(set) var isBusy = false
 
     private let board: NSPasteboard
+    private let log = Logger(subsystem: "com.andreyvit.Automation", category: "Pasteboard")
     private var ownedGenerations: [Int] = []
 
     init(board: NSPasteboard) {
@@ -77,20 +79,29 @@ final class PasteboardCoordinator {
         func current() -> Bool {
             isPickerBlockingAutoPaste?() != true && target.isStillCurrent()
         }
-        guard !isBusy else { return completion(false) }
+        guard !isBusy else {
+            log.notice("pasteTransient skipped: busy")
+            return completion(false)
+        }
         isBusy = true
         func finish(_ success: Bool) {
             isBusy = false
             completion(success)
         }
 
-        guard current() else { return finish(false) }
+        guard current() else {
+            log.notice("pasteTransient skipped: target not current or picker active")
+            return finish(false)
+        }
         timing?.mark("snapshot clipboard")
         let original = board.changeCount
-        guard let saved = snapshot() else { return finish(false) }
+        let saved = snapshot()
         timing?.mark("clipboard saved")
         let text = prepare()
-        guard current(), preflight(original) else { return finish(false) }
+        guard current(), preflight(original) else {
+            log.notice("pasteTransient skipped: focus or clipboard changed during prepare")
+            return finish(false)
+        }
         let transient = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
         let owned = board.declareTypes([.string, transient], owner: nil)
         own(owned)
@@ -116,16 +127,30 @@ final class PasteboardCoordinator {
     }
 
     // Materialize lazy representations while their original owner still serves them.
-    private func snapshot() -> [NSPasteboardItem]? {
-        guard let items = board.pasteboardItems else { return board.types?.isEmpty == true ? [] : nil }
+    // Skip unmaterializable/nil representations (e.g. a dead or declined lazy promise such as
+    // `public.utf16-plain-text`) so a partial or stale pasteboard item never blocks dictation paste.
+    private func snapshot() -> [NSPasteboardItem] {
+        guard let items = board.pasteboardItems else { return [] }
         var copies: [NSPasteboardItem] = []
+        var skippedTypes: [String] = []
         for item in items {
             let copy = NSPasteboardItem()
-            guard !item.types.isEmpty else { return nil }
+            var copiedAny = false
             for type in item.types {
-                guard let data = item.data(forType: type), copy.setData(data, forType: type) else { return nil }
+                guard let data = item.data(forType: type) else {
+                    skippedTypes.append(type.rawValue)
+                    continue
+                }
+                if copy.setData(data, forType: type) {
+                    copiedAny = true
+                }
             }
-            copies.append(copy)
+            if copiedAny {
+                copies.append(copy)
+            }
+        }
+        if !skippedTypes.isEmpty {
+            log.notice("Clipboard snapshot skipped unmaterializable types: \(skippedTypes.joined(separator: ", "), privacy: .public)")
         }
         return copies
     }

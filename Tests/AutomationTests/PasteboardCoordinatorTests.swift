@@ -160,4 +160,59 @@ final class PasteboardCoordinatorTests: XCTestCase {
         XCTAssertFalse(board.types?.contains(transient) == true)
         XCTAssertTrue(clipboard.isOwnedGeneration(board.changeCount))
     }
+
+    private final class PartialPromiseProvider: NSObject, NSPasteboardItemDataProvider {
+        let readableText: String?
+
+        init(readableText: String?) {
+            self.readableText = readableText
+        }
+
+        func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+            if type == .string, let readableText {
+                item.setString(readableText, forType: .string)
+            }
+            // Deliberately leave `public.utf16-plain-text` unprovided (nil data), matching real-world lazy promises.
+        }
+    }
+
+    @MainActor func testDictationSucceedsWhenClipboardHasUnmaterializablePromisedType() {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let clipboard = PasteboardCoordinator(board: board)
+        let target = Target()
+        let utf16Type = NSPasteboard.PasteboardType("public.utf16-plain-text")
+
+        // Case 1: Readable UTF-8 + nil promised UTF-16 -> paste succeeds and UTF-8 is restored.
+        let provider = PartialPromiseProvider(readableText: "kept text")
+        let item = NSPasteboardItem()
+        XCTAssertTrue(item.setDataProvider(provider, forTypes: [.string, utf16Type]))
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects([item]))
+
+        let done1 = expectation(description: "pasted with partial promise")
+        clipboard.pasteTransient(into: target, send: false, prepare: { "dictated" }) { success in
+            XCTAssertTrue(success)
+            done1.fulfill()
+        }
+        XCTAssertEqual(target.keys, [kVK_ANSI_V])
+        wait(for: [done1], timeout: 2)
+        XCTAssertEqual(board.string(forType: .string), "kept text")
+
+        // Case 2: Dead promise where every advertised type returns nil -> paste still succeeds.
+        let deadProvider = PartialPromiseProvider(readableText: nil)
+        let deadItem = NSPasteboardItem()
+        XCTAssertTrue(deadItem.setDataProvider(deadProvider, forTypes: [utf16Type]))
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects([deadItem]))
+
+        target.keys.removeAll()
+        let done2 = expectation(description: "pasted with dead promise")
+        clipboard.pasteTransient(into: target, send: false, prepare: { "dictated again" }) { success in
+            XCTAssertTrue(success)
+            done2.fulfill()
+        }
+        XCTAssertEqual(target.keys, [kVK_ANSI_V])
+        wait(for: [done2], timeout: 2)
+    }
 }
