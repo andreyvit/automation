@@ -128,7 +128,7 @@ final class MCPEventKitProvider: MCPToolProvider, @unchecked Sendable {
         ),
         MCPToolDefinition(
             name: "calendar_events",
-            description: "Manages calendar events in Apple Calendar natively via EventKit. Supports reading, creating, updating, and deleting events.",
+            description: "Manages calendar events in Apple Calendar natively via EventKit (read, create, update, delete). Read responses format startDate/endDate in the event's own timeZone (wall time, which may differ from the host timezone, e.g. GMT) and include UTC startDateISO/endDateISO for timed events (omitted on all-day events); prefer startDateISO/endDateISO when converting to local time. On reads, date-only endDate (YYYY-MM-DD) is inclusive of that full day.",
             inputSchema: [
                 "type": "object",
                 "properties": [
@@ -139,8 +139,8 @@ final class MCPEventKitProvider: MCPToolProvider, @unchecked Sendable {
                     ],
                     "id": ["type": "string", "description": "Event identifier (required for update/delete; optional for read)."],
                     "title": ["type": "string", "description": "Title of the event (required for create)."],
-                    "startDate": ["type": "string", "description": "Start date/time (YYYY-MM-DD, YYYY-MM-DD HH:mm:ss, or ISO 8601)."],
-                    "endDate": ["type": "string", "description": "End date/time (YYYY-MM-DD, YYYY-MM-DD HH:mm:ss, or ISO 8601)."],
+                    "startDate": ["type": "string", "description": "Start date/time (YYYY-MM-DD, YYYY-MM-DD HH:mm:ss, or ISO 8601). Read output uses event.timeZone wall time; see startDateISO for UTC."],
+                    "endDate": ["type": "string", "description": "End date/time (YYYY-MM-DD, YYYY-MM-DD HH:mm:ss, or ISO 8601). On reads, date-only YYYY-MM-DD is inclusive of that day; output uses event.timeZone wall time (see endDateISO for UTC)."],
                     "note": ["type": "string", "description": "Notes or description for the event."],
                     "location": ["type": "string", "description": "Location for the event."],
                     "timezone": ["type": "string", "description": "IANA timezone identifier (e.g. Asia/Tbilisi, America/New_York)."],
