@@ -1,8 +1,8 @@
 # Automation Mobile ↔ Automation Server HTTP Contract
 
-Status: **Proposed for co-signing** with Automation Server (`automation/server/`).
+Status: **Agreed with Automation Server at `76a5cc6`** (server implementation & deployment pending).
 
-> **Implementation status:** `automation/server/` is **not implemented on `main` yet**. Automation Mobile M1 client requests, error handling, and conflict reconciliation have been verified against `URLProtocol` / in-memory transport stubs only; end-to-end live server verification remains pending until `automation/server/` lands.
+> **Implementation status:** Contract terms — including the 2-step Rotating OTP Enrollment (`POST /v1/mobile/enroll`) & Config Sync (`GET /v1/mobile/config`) flow — are agreed between Automation Mobile and Automation Server (`automation/server/`). Server implementation and deployment remain pending; Automation Mobile client requests, origin pinning, no-redirect enforcement, error handling, and conflict reconciliation are verified against `URLProtocol` and in-memory transport stubs until `automation/server/` lands.
 
 This contract defines the HTTP interface between **Automation Mobile** (iOS) and **Automation Server** (running on a tailnet VPS) for:
 
@@ -10,6 +10,7 @@ This contract defines the HTTP interface between **Automation Mobile** (iOS) and
 2. APNs device token registration (`PUT /v1/mobile/devices/{installationID}`)
 3. Bot-triggered urgent Time Sensitive push alerts (`POST /v1/mobile/alerts`)
 4. Daily Apple Health snapshot uploads (`PUT /v1/health/days/{YYYY-MM-DD}`)
+5. Rotating OTP device enrollment (`POST /v1/mobile/enroll`) and authenticated config sync (`GET /v1/mobile/config`)
 
 ---
 
@@ -22,14 +23,16 @@ This contract defines the HTTP interface between **Automation Mobile** (iOS) and
   - Health sample timestamps inside `data.metrics[].data[]` use the legacy `HealthAutoExport` local layout **`yyyy-MM-dd HH:mm:ss Z`** (e.g. `2026-12-18 08:30:00 -0800`) for strict backwards compatibility with LifeBase.
 - **Separate Bearer auth scopes:**
   - `Authorization: Bearer <token>` is REQUIRED (non-empty) on every authenticated route.
-  - **Device token (`mobile:device` scope):** held by the iPhone (in iOS Keychain). Authorized ONLY for:
+  - **Unauthenticated bootstrap route:** `POST /v1/mobile/enroll` MUST NOT accept or require a Bearer token; it authenticates via a single-use rotating OTP code minted locally on Automation Server (see §7).
+  - **Device token (`mobile:device` scope):** held by the iPhone (in iOS Keychain), minted per device via `POST /v1/mobile/enroll`. Authorized ONLY for:
+    - `GET /v1/mobile/config`
     - `PUT /v1/mobile/devices/{installationID}`
     - `PUT /v1/health/days/{YYYY-MM-DD}`
     - `GET /healthz`
   - **Bot alert token (`mobile:alerts` scope):** held by trusted T3 bots / alert CLI on your tailnet hosts. Authorized ONLY for:
     - `POST /v1/mobile/alerts`
     - `GET /healthz`
-  - Keeping scopes separate ensures a compromised phone token cannot forge urgent alerts and a compromised bot token cannot overwrite Health data or hijack APNs device registration.
+  - Keeping scopes separate ensures a compromised phone token cannot forge urgent alerts and a compromised bot token cannot overwrite Health data, read mobile config, or hijack APNs device registration.
 
 ### Standard Error Envelope
 
@@ -353,3 +356,148 @@ Therefore, the Automation Server and its macOS LifeBase delivery bridge MUST fol
      `safeMtime = max(queriedThrough, nextMidnight(day, phoneTimeZone), nextMidnight(day, macTimeZone))`
      and wait until wall-clock time has passed `nextMidnight(day, phoneTimeZone)` before publishing (already guaranteed by `dayComplete == true`).
    - If the phone and Mac are in different timezones during travel, `dayComplete == true` reflects the phone's local midnight (matching the sample timestamps inside the file); setting `safeMtime >= nextMidnight(day, macTimeZone)` ensures LifeBase's `appleHealthExportFreshEnough` check succeeds cleanly on the Mac once the phone's day is complete without requiring an extra fake touch, while keeping `dayComplete == false` files out of `appleHealthExportDir` prevents early finalization when the Mac's timezone is ahead of the phone's.
+
+---
+
+## 7. Rotating OTP Device Enrollment & Config Sync
+
+Automation Mobile bootstraps and refreshes its `SetupBundle` from Automation Server using a two-step flow:
+
+1. **Auth-only enrollment (`POST /v1/mobile/enroll`)** exchanges a short-lived local OTP code for a per-device `skirosToken` (`mobile:device` scope).
+2. **Config sync (`GET /v1/mobile/config`)** is the single source of truth for `SetupBundle`, called immediately after enrollment and whenever the user refreshes configuration in Settings.
+
+### 7.1 Local CLI Minting & OTP Code Format
+
+- An operator mints a fresh enrollment code locally on the Automation Server host via the Automation Server / Skiros CLI (never exposed as an unauthenticated remote mint endpoint).
+- **Format:** 8 random **Crockford base32** characters from `0123456789ABCDEFGHJKMNPQRSTVWXYZ` (strictly excluding `I`, `L`, `O`, and `U`).
+- **Display & normalization:** Displayed canonically as `XXXX-XXXX` (e.g. `A3K9-M2P7`). Clients accept case-insensitive input and ignore hyphens and whitespace before formatting to `XXXX-XXXX`, while rejecting invalid characters (`I`, `L`, `O`, `U`, symbols) and wrong lengths.
+- **Lifetime & lockout:**
+  - Expires after **120 seconds**.
+  - **Single-use:** immediately burned upon successful enrollment.
+  - **Lockout:** **5 wrong guesses** lock out / invalidate the code and trigger rate limiting.
+
+### 7.2 QR / Paste Enrollment Link Format
+
+The CLI may display a QR code and copyable deep link in the exact format:
+
+```text
+automationmobile://enroll?host=https%3A%2F%2Fserver.example.ts.net%3A8444&code=A3K9-M2P7
+```
+
+**Client link-handling rules:**
+- Scheme MUST be `automationmobile` and host MUST be `enroll` (with empty/root path and no fragment).
+- `host` and `code` MUST each appear strictly once with non-empty values; duplicate or contradictory query parameters are rejected.
+- `host` MUST be an HTTPS origin (`https://...`) with no embedded userinfo (`user:pass@`), query string, or fragment.
+- `code` MUST validate as 8 Crockford base32 characters (normalized to `XXXX-XXXX`).
+- **Mandatory user confirmation:** Incoming `automationmobile://enroll?...` links (from QR, clipboard, or `onOpenURL`) MUST NEVER auto-enroll or send stored credentials; the app MUST show the exact target host and require explicit user confirmation before sending `POST /v1/mobile/enroll`.
+- **Zero secret logging:** Neither the OTP code, full enrollment URL, `skirosToken`, nor `SetupBundle` contents may ever be logged.
+
+### 7.3 Auth-Only Enrollment — `POST /v1/mobile/enroll`
+
+Exchanges a rotating OTP code for a per-device Bearer token (`mobile:device` scope). Does **not** return `SetupBundle`.
+
+- **Transport & Security:**
+  - **HTTPS only** (plain `http://` rejected).
+  - **NO `Authorization` header** sent by client.
+  - **NO HTTP redirects:** Client refuses any `3xx` response via a no-redirect `URLSessionDelegate`.
+  - **NO automatic retry:** Client sends `POST /v1/mobile/enroll` strictly once; on ambiguous network or `5xx` failure, it surfaces the error and prompts to retry or mint a new code.
+- **Request body:**
+
+```json
+{
+  "code": "A3K9-M2P7",
+  "installationID": "550e8400-e29b-41d4-a716-446655440000",
+  "deviceName": "iPhone"
+}
+```
+
+  - `code`: canonical 8-char Crockford base32 (`XXXX-XXXX`; server also tolerates hyphens stripped).
+  - `installationID`: stable Keychain UUID matching `PUT /v1/mobile/devices/{installationID}`.
+  - `deviceName`: non-empty human-readable device name.
+
+- **Response (`200 OK`, `Cache-Control: no-store`):**
+
+```json
+{
+  "installationID": "550e8400-e29b-41d4-a716-446655440000",
+  "skirosToken": "synthetic-device-token"
+}
+```
+
+  - Client validates non-empty `skirosToken` and exact `installationID` match.
+  - Because the OTP is burned as soon as `200 OK` returns, if the immediate follow-up `GET /v1/mobile/config` transiently fails, the client may retain the newly minted `(host, skirosToken)` as pending enrollment state to allow a 1-tap retry of `GET /v1/mobile/config` without requiring a new OTP — while never overwriting an existing working `SetupBundle` until `GET /v1/mobile/config` succeeds and validates.
+
+- **Error responses (`{ "error": { "code": "...", "message": "..." } }`):**
+
+| Status | `error.code` | Meaning & Client Handling |
+|---|---|---|
+| `401 Unauthorized` | `invalid_code` | Code does not match an active enrollment OTP. Surface clearly; user re-checks or mints a new code. |
+| `401 Unauthorized` | `expired_code` | OTP exceeded its 120 s TTL or was already consumed/locked out. Prompt user to mint a fresh code. |
+| `429 Too Many Requests` | `rate_limited` | Lockout / rate limit triggered. Server SHOULD include `Retry-After: <integer seconds>`; client displays the wait duration. |
+| `422 Unprocessable Entity` | `invalid_request` | Malformed request fields (`code`, `installationID`, `deviceName`). Surface validation error. |
+
+### 7.4 Config Sync — `GET /v1/mobile/config`
+
+Single source of truth for the device's `SetupBundle`, called immediately after `POST /v1/mobile/enroll` and whenever the user triggers a config sync.
+
+- **Transport & Security:**
+  - **HTTPS only** using ONLY the saved enrolled `skirosBaseURL` and `skirosToken` (never link-supplied hosts).
+  - **Auth scope:** `mobile:device` (`Authorization: Bearer <skirosToken>`).
+  - **NO HTTP redirects:** Client refuses any `3xx` response via a no-redirect `URLSessionDelegate`.
+  - **Origin pinning:** Returned `SetupBundle.skirosBaseURL` MUST match the exact enrolled origin (`scheme + host + effectivePort`). Any bundle that omits `skirosBaseURL` or changes origin is rejected.
+  - **Preserve working config on failure:** If `GET /v1/mobile/config` fails for ANY reason (network error, `5xx`, `401 invalid_token`, redirect, origin mismatch, invalid JSON), the client MUST NOT overwrite or wipe its existing working `SetupBundle` in Keychain or memory.
+- **Response (`200 OK`, `Cache-Control: no-store`):**
+  - Raw `SetupBundle` JSON matching `SetupBundle.decodeJSON` directly (NO wrapper envelope):
+
+```json
+{
+  "t3BaseURL": "https://t3.example.ts.net",
+  "skirosBaseURL": "https://server.example.ts.net:8444",
+  "skirosToken": "synthetic-device-token",
+  "elevenLabsKey": "synthetic-elevenlabs-key",
+  "jevKey": "synthetic-jev-key",
+  "maxWords": 80,
+  "bots": [
+    {
+      "id": "planner",
+      "name": "Planner",
+      "threadId": "thr_planner_01",
+      "environmentId": "env_demo_01",
+      "voiceId": "voice_planner_01",
+      "accentHex": "#3B82F6",
+      "turnPolicy": "brisk",
+      "pinned": true
+    },
+    {
+      "id": "journal",
+      "name": "Journal",
+      "threadId": "thr_journal_01",
+      "environmentId": "env_demo_01",
+      "voiceId": "voice_journal_01",
+      "accentHex": "#10B981",
+      "turnPolicy": "patient",
+      "pinned": true
+    },
+    {
+      "id": "support",
+      "name": "Support",
+      "threadId": "thr_support_01",
+      "environmentId": "env_demo_01",
+      "voiceId": "voice_support_01",
+      "accentHex": "#F59E0B",
+      "turnPolicy": "brisk",
+      "pinned": false
+    }
+  ]
+}
+```
+
+  - Exact `skirosToken` echo: Automation Server stores only the token digest, and `GET /v1/mobile/config` echoes back the exact presented Bearer `skirosToken`. The client requires an exact match (`decoded.skirosToken == bearerToken`) and rejects missing, empty, whitespace-padded, or mismatched tokens before persistence.
+- **Error responses:**
+
+| Status | `error.code` | Meaning & Client Handling |
+|---|---|---|
+| `401 Unauthorized` | `invalid_token` | Device token was revoked or invalid. Surface **"Re-enroll with server"** in Settings while keeping the existing local `SetupBundle` intact. |
+| `403 Forbidden` | `forbidden` | Valid token lacks `mobile:device` scope. Surface config error; preserve local `SetupBundle`. |
+| `429 Too Many Requests` | `rate_limited` | Transient throttle (`Retry-After` optional). Surface error; preserve local `SetupBundle`. |
+| `5xx` / network error | — | Transient server failure. Surface error; preserve local `SetupBundle`. |

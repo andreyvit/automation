@@ -206,6 +206,20 @@ public struct URLSessionHTTPTransport: HTTPTransport {
         self.session = session
     }
 
+    /// Finishes any in-flight tasks and invalidates the underlying `URLSession`, breaking
+    /// its strong reference to any custom `URLSessionDelegate`. No-op for `URLSession.shared`.
+    public func finishTasksAndInvalidate() {
+        guard session !== URLSession.shared else { return }
+        session.finishTasksAndInvalidate()
+    }
+
+    /// Cancels any in-flight tasks and invalidates the underlying `URLSession`, breaking
+    /// its strong reference to any custom `URLSessionDelegate`. No-op for `URLSession.shared`.
+    public func invalidateAndCancel() {
+        guard session !== URLSession.shared else { return }
+        session.invalidateAndCancel()
+    }
+
     public func send(_ request: HTTPRequest) async throws -> HTTPResponse {
         var urlRequest = URLRequest(url: request.url)
         urlRequest.httpMethod = request.method

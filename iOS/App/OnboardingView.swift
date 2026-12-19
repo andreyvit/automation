@@ -57,8 +57,11 @@ struct OnboardingView: View {
     @Bindable var appState: AppState
 
     @State private var step: Int
+    @State private var enrollHostText: String
+    @State private var enrollCodeText: String = ""
+    @State private var enrollError: String?
     @State private var bundleJSONText: String = ""
-    @State private var showManualBundleEditor = false
+    @State private var showAdvancedManualBundle = false
     @State private var bundleError: String?
 
     @State private var pairingHostText: String = ""
@@ -66,8 +69,13 @@ struct OnboardingView: View {
     @State private var isPairing = false
     @State private var pairingError: String?
 
+    @State private var showEnrollQRScanner = false
     @State private var showBundleQRScanner = false
     @State private var showPairingQRScanner = false
+    @State private var isEnrollScannerLive = false
+    @State private var isBundleScannerLive = false
+    @State private var isPairingScannerLive = false
+    @State private var activeEnrollmentConfirmation: MobileEnrollInput?
 
     @State private var micGranted = false
     @State private var notificationsGranted = false
@@ -91,6 +99,11 @@ struct OnboardingView: View {
             initialStep = 3
         }
         self._step = State(initialValue: initialStep)
+        self._enrollHostText = State(
+            initialValue: appState.pendingEnrolledCredentials?.skirosBaseURL
+                ?? appState.setupBundle?.skirosBaseURL
+                ?? ""
+        )
         self._pairingHostText = State(initialValue: appState.setupBundle?.t3BaseURL ?? "")
     }
 
@@ -125,20 +138,72 @@ struct OnboardingView: View {
             }
         }
         .preferredColorScheme(.dark)
-        .sheet(isPresented: $showBundleQRScanner) {
+        .sheet(isPresented: $showEnrollQRScanner, onDismiss: {
+            isEnrollScannerLive = false
+            promotePendingEnrollmentIfReady()
+        }) {
+            QRScannerSheet(
+                title: "Scan Enrollment QR",
+                subtitle: "Point camera at the enrollment QR from your Automation Server"
+            ) { payload in
+                stageEnrollmentLink(payload)
+            }
+            .onAppear { isEnrollScannerLive = true }
+        }
+        .sheet(isPresented: $showBundleQRScanner, onDismiss: {
+            isBundleScannerLive = false
+            promotePendingEnrollmentIfReady()
+        }) {
             QRScannerSheet(
                 title: "Scan Setup Bundle",
                 subtitle: "Point camera at your setup bundle QR code"
             ) { payload in
                 importBundle(payload)
             }
+            .onAppear { isBundleScannerLive = true }
         }
-        .sheet(isPresented: $showPairingQRScanner) {
+        .sheet(isPresented: $showPairingQRScanner, onDismiss: {
+            isPairingScannerLive = false
+            promotePendingEnrollmentIfReady()
+        }) {
             QRScannerSheet(
                 title: "Scan T3 Pairing QR",
                 subtitle: "Point camera at the QR code from `t3 pair` or T3 desktop"
             ) { payload in
                 Task { await runPairing(rawInput: payload) }
+            }
+            .onAppear { isPairingScannerLive = true }
+        }
+        .onAppear {
+            promotePendingEnrollmentIfReady()
+        }
+        .onChange(of: appState.pendingEnrollmentInput) { _, incoming in
+            if incoming != nil {
+                if isAnyScannerPresented {
+                    showEnrollQRScanner = false
+                    showBundleQRScanner = false
+                    showPairingQRScanner = false
+                } else {
+                    promotePendingEnrollmentIfReady()
+                }
+            } else {
+                activeEnrollmentConfirmation = nil
+            }
+        }
+        .sheet(item: $activeEnrollmentConfirmation, onDismiss: {
+            if activeEnrollmentConfirmation == nil {
+                appState.cancelPendingEnrollmentInput()
+            }
+        }) { pendingInput in
+            EnrollmentConfirmationSheet(
+                appState: appState,
+                input: pendingInput
+            ) { bundle in
+                enrollError = nil
+                enrollHostText = bundle.skirosBaseURL
+                enrollCodeText = ""
+                pairingHostText = bundle.t3BaseURL
+                step = 2
             }
         }
         .onDisappear {
@@ -177,75 +242,196 @@ struct OnboardingView: View {
         }
     }
 
-    // MARK: - Step 1: Setup Bundle
+    // MARK: - Step 1: Enroll with Automation Server
 
     private var setupBundleStep: some View {
         VStack(alignment: .leading, spacing: 20) {
             VStack(alignment: .leading, spacing: 8) {
-                Text("Import Setup Bundle")
+                Text("Enroll with Automation Server")
                     .font(.largeTitle.bold())
                     .foregroundStyle(.white)
-                Text("Paste your setup bundle JSON from Universal Clipboard or scan its QR code. Keys are saved directly to iOS Keychain.")
+                Text("Scan the enrollment QR, paste an enrollment link, or enter your server URL and 8-character one-time code to download your setup config.")
                     .font(.body)
                     .foregroundStyle(.secondary)
             }
 
             if let bundle = appState.setupBundle {
                 verifiedCard(
-                    title: "Bundle loaded",
+                    title: "Config loaded",
                     detail: "\(bundle.t3BaseURL) · \(bundle.bots.count) bot\(bundle.bots.count == 1 ? "" : "s") configured"
                 )
             }
 
+            if let pending = appState.pendingEnrolledCredentials {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                            .foregroundStyle(.orange)
+                        Text("Device enrolled — finish downloading config")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                    }
+                    Text("Your token for \(pending.skirosBaseURL) was issued, so you don't need a new OTP code. Tap Retry to download your config.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 10) {
+                        Button {
+                            Task { await retryPendingEnrollment() }
+                        } label: {
+                            HStack {
+                                if appState.isEnrolling {
+                                    ProgressView().tint(.black)
+                                }
+                                Text(appState.isEnrolling ? "Downloading…" : "Retry Download Config")
+                                    .fontWeight(.semibold)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.white)
+                        .foregroundStyle(.black)
+                        .disabled(appState.isEnrolling)
+
+                        Button("Start Over") {
+                            appState.discardPendingEnrollment()
+                            enrollError = nil
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.white)
+                        .disabled(appState.isEnrolling)
+                    }
+                }
+                .padding(14)
+                .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+            }
+
             VStack(spacing: 12) {
                 Button {
-                    if let pasted = UIPasteboard.general.string, !pasted.isEmpty {
-                        importBundle(pasted)
-                    } else {
-                        bundleError = "Clipboard is empty."
-                    }
+                    showEnrollQRScanner = true
                 } label: {
-                    Label("Paste from Clipboard", systemImage: "doc.on.clipboard")
+                    Label("Scan Enrollment QR", systemImage: "qrcode.viewfinder")
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 14)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.white)
                 .foregroundStyle(.black)
+                .disabled(appState.isEnrolling)
 
                 Button {
-                    showBundleQRScanner = true
+                    if let pasted = UIPasteboard.general.string, !pasted.isEmpty {
+                        stageEnrollmentLink(pasted)
+                    } else {
+                        enrollError = "Clipboard is empty."
+                    }
                 } label: {
-                    Label("Scan Setup QR Code", systemImage: "qrcode.viewfinder")
+                    Label("Paste Enrollment Link", systemImage: "doc.on.clipboard")
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 14)
                 }
                 .buttonStyle(.bordered)
                 .tint(.white)
+                .disabled(appState.isEnrolling)
             }
 
-            DisclosureGroup("Paste JSON manually", isExpanded: $showManualBundleEditor) {
-                VStack(alignment: .trailing, spacing: 10) {
-                    TextEditor(text: $bundleJSONText)
-                        .font(.system(.caption, design: .monospaced))
-                        .frame(minHeight: 140)
-                        .scrollContentBackground(.hidden)
-                        .padding(10)
-                        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Manual enrollment")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
 
-                    Button("Validate & Save") {
-                        importBundle(bundleJSONText)
+                TextField("https://server.example.ts.net:8444", text: $enrollHostText)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .padding(12)
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+
+                TextField("XXXX-XXXX", text: $enrollCodeText)
+                    .font(.system(.body, design: .monospaced))
+                    .textInputAutocapitalization(.characters)
+                    .autocorrectionDisabled()
+                    .onChange(of: enrollCodeText) { _, newValue in
+                        let upper = MobileEnrollmentCode.uppercaseASCIIOnly(newValue)
+                        if upper != newValue {
+                            enrollCodeText = upper
+                        }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(bundleJSONText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .padding(12)
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+
+                Button {
+                    Task { await runManualEnrollment() }
+                } label: {
+                    HStack {
+                        if appState.isEnrolling {
+                            ProgressView().tint(.white)
+                        }
+                        Text(appState.isEnrolling ? "Enrolling…" : "Enroll & Download Config")
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
                 }
-                .padding(.top, 8)
+                .buttonStyle(.borderedProminent)
+                .disabled(
+                    appState.isEnrolling
+                        || enrollHostText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || enrollCodeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
+            }
+
+            if let activeError = enrollError ?? appState.pendingEnrollmentLinkError {
+                errorBanner(activeError)
+            }
+
+            DisclosureGroup("Advanced: Manual JSON / Setup QR", isExpanded: $showAdvancedManualBundle) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Button {
+                        if let pasted = UIPasteboard.general.string, !pasted.isEmpty {
+                            importBundle(pasted)
+                        } else {
+                            bundleError = "Clipboard is empty."
+                        }
+                    } label: {
+                        Label("Paste Setup Bundle JSON", systemImage: "doc.on.clipboard")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.white)
+
+                    Button {
+                        showBundleQRScanner = true
+                    } label: {
+                        Label("Scan Setup QR Code", systemImage: "qrcode.viewfinder")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.white)
+
+                    VStack(alignment: .trailing, spacing: 10) {
+                        TextEditor(text: $bundleJSONText)
+                            .font(.system(.caption, design: .monospaced))
+                            .frame(minHeight: 140)
+                            .scrollContentBackground(.hidden)
+                            .padding(10)
+                            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+
+                        Button("Validate & Save") {
+                            importBundle(bundleJSONText)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(bundleJSONText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+
+                    if let bundleError {
+                        errorBanner(bundleError)
+                    }
+                }
+                .padding(.top, 10)
             }
             .foregroundStyle(.secondary)
-
-            if let bundleError {
-                errorBanner(bundleError)
-            }
 
             if appState.setupBundle != nil {
                 Button {
@@ -545,10 +731,71 @@ struct OnboardingView: View {
         .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
     }
 
+    private var isAnyScannerPresented: Bool {
+        showEnrollQRScanner || showBundleQRScanner || showPairingQRScanner
+            || isEnrollScannerLive || isBundleScannerLive || isPairingScannerLive
+    }
+
+    private func promotePendingEnrollmentIfReady() {
+        guard !isAnyScannerPresented else { return }
+        if let pending = appState.pendingEnrollmentInput, activeEnrollmentConfirmation != pending {
+            activeEnrollmentConfirmation = pending
+        }
+    }
+
+    private func stageEnrollmentLink(_ raw: String) {
+        enrollError = nil
+        appState.pendingEnrollmentLinkError = nil
+        do {
+            let parsed = try MobileEnrollInput.parse(urlString: raw)
+            // Keep staged link input strictly separate from manual form fields so canceling
+            // confirmation never leaves a link-supplied OTP sitting in the manual inputs.
+            appState.pendingEnrollmentInput = parsed
+            promotePendingEnrollmentIfReady()
+        } catch {
+            enrollError = EnrollmentErrorFormatter.message(for: error)
+        }
+    }
+
+    private func runManualEnrollment() async {
+        enrollError = nil
+        appState.pendingEnrollmentLinkError = nil
+        do {
+            let bundle = try await appState.enrollWithServer(
+                host: enrollHostText,
+                code: enrollCodeText
+            )
+            enrollCodeText = ""
+            enrollHostText = bundle.skirosBaseURL
+            pairingHostText = bundle.t3BaseURL
+            step = 2
+        } catch is CancellationError {
+            return
+        } catch {
+            enrollError = EnrollmentErrorFormatter.message(for: error)
+        }
+    }
+
+    private func retryPendingEnrollment() async {
+        enrollError = nil
+        do {
+            let bundle = try await appState.retryPendingEnrollmentConfigDownload()
+            enrollCodeText = ""
+            enrollHostText = bundle.skirosBaseURL
+            pairingHostText = bundle.t3BaseURL
+            step = 2
+        } catch is CancellationError {
+            return
+        } catch {
+            enrollError = EnrollmentErrorFormatter.message(for: error)
+        }
+    }
+
     private func importBundle(_ raw: String) {
         do {
             let bundle = try appState.importSetupBundle(jsonText: raw)
             bundleError = nil
+            enrollError = nil
             pairingHostText = bundle.t3BaseURL
             step = 2
         } catch {

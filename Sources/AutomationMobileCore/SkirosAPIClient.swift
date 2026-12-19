@@ -103,17 +103,34 @@ public enum SkirosAPIError: Error, Sendable, Equatable, LocalizedError {
     case missingBearerToken
     case invalidParameter(String)
     case unauthorized(statusCode: Int, message: String?)
+    case invalidEnrollmentCode(message: String?)
+    case expiredEnrollmentCode(message: String?)
+    case rateLimited(retryAfterSeconds: Int?, message: String?)
+    case invalidDeviceToken(message: String?)
+    case redirectRejected(statusCode: Int)
+    case originMismatch(expected: String, actual: String)
     case validationFailed(message: String?)
     case serverError(statusCode: Int, message: String?)
     case invalidResponse(String)
 
-    /// Permanent client/configuration errors (`401`/`403`/`422`/missing token/insecure scheme)
+    /// Permanent client/configuration errors (`401`/`403`/`422`/missing token/insecure scheme/
+    /// invalid enrollment code/expired code/invalid device token/redirect/origin mismatch)
     /// should surface clearly to the user and must NOT be hot-retried blindly.
     public var isPermanentClientError: Bool {
         switch self {
-        case .invalidURL, .insecureScheme, .missingBearerToken, .invalidParameter, .unauthorized, .validationFailed:
+        case .invalidURL,
+             .insecureScheme,
+             .missingBearerToken,
+             .invalidParameter,
+             .unauthorized,
+             .invalidEnrollmentCode,
+             .expiredEnrollmentCode,
+             .invalidDeviceToken,
+             .redirectRejected,
+             .originMismatch,
+             .validationFailed:
             return true
-        case .serverError, .invalidResponse:
+        case .rateLimited, .serverError, .invalidResponse:
             return false
         }
     }
@@ -130,6 +147,22 @@ public enum SkirosAPIError: Error, Sendable, Equatable, LocalizedError {
             return "Invalid request parameter: \(detail)"
         case .unauthorized(let statusCode, let message):
             return "Automation Server auth failed (HTTP \(statusCode))\(message.map { ": \($0)" } ?? "")"
+        case .invalidEnrollmentCode(let message):
+            return message ?? "Invalid enrollment code. Check the 8-character code and try again."
+        case .expiredEnrollmentCode(let message):
+            return message ?? "Enrollment code expired. Mint a fresh code on your Automation Server."
+        case .rateLimited(let retryAfterSeconds, let message):
+            if let seconds = retryAfterSeconds, seconds > 0 {
+                let detail = message.map { "\($0) " } ?? ""
+                return "\(detail)Too many attempts — try again in \(seconds)s."
+            }
+            return message ?? "Too many attempts — wait a moment and mint a new enrollment code."
+        case .invalidDeviceToken(let message):
+            return message ?? "Device token is no longer valid. Re-enroll with your Automation Server."
+        case .redirectRejected(let statusCode):
+            return "Automation Server returned an unexpected HTTP \(statusCode) redirect; redirects are not allowed."
+        case .originMismatch(let expected, _):
+            return "Server config pointed to an unexpected origin (expected \(expected)). Config rejected."
         case .validationFailed(let message):
             return "Automation Server rejected payload (HTTP 422)\(message.map { ": \($0)" } ?? "")"
         case .serverError(let statusCode, let message):
@@ -137,6 +170,20 @@ public enum SkirosAPIError: Error, Sendable, Equatable, LocalizedError {
         case .invalidResponse(let detail):
             return "Invalid Automation Server response: \(detail)"
         }
+    }
+}
+
+/// Refuses all HTTP 3xx redirects so enrollment codes, bearer tokens, and config payloads
+/// are never redirected across origins or downgraded.
+private final class SkirosNoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
     }
 }
 
@@ -164,6 +211,24 @@ private struct HealthUploadACK: Decodable {
 public struct SkirosAPIClient: Sendable {
     public static let reachabilityTimeout: TimeInterval = 3.0
 
+    private static let sharedNoRedirectTransport: URLSessionHTTPTransport = makeNoRedirectHTTPTransport()
+
+    /// Builds a `URLSessionHTTPTransport` backed by an ephemeral session that refuses all HTTP 3xx redirects.
+    ///
+    /// Note: `URLSession` strongly retains its delegate until invalidated. Callers that create
+    /// an independent transport via this factory MUST call `finishTasksAndInvalidate()` or
+    /// `invalidateAndCancel()` when finished with it. Production code shares `sharedNoRedirectTransport`.
+    public static func makeNoRedirectHTTPTransport(
+        configuration: URLSessionConfiguration = .ephemeral
+    ) -> URLSessionHTTPTransport {
+        let session = URLSession(
+            configuration: configuration,
+            delegate: SkirosNoRedirectSessionDelegate(),
+            delegateQueue: nil
+        )
+        return URLSessionHTTPTransport(session: session)
+    }
+
     public let baseURL: URL
     public let bearerToken: String
     public let allowInsecureHTTPForTesting: Bool
@@ -172,7 +237,7 @@ public struct SkirosAPIClient: Sendable {
     public init(
         baseURL: URL,
         bearerToken: String,
-        http: any HTTPTransport = URLSessionHTTPTransport(),
+        http: (any HTTPTransport)? = nil,
         allowInsecureHTTPForTesting: Bool = false
     ) throws {
         guard let scheme = baseURL.scheme?.lowercased(), !scheme.isEmpty else {
@@ -189,13 +254,13 @@ public struct SkirosAPIClient: Sendable {
         self.baseURL = baseURL
         self.bearerToken = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
         self.allowInsecureHTTPForTesting = allowInsecureHTTPForTesting
-        self.http = http
+        self.http = http ?? Self.sharedNoRedirectTransport
     }
 
     public init(
         baseURLString: String,
         bearerToken: String,
-        http: any HTTPTransport = URLSessionHTTPTransport(),
+        http: (any HTTPTransport)? = nil,
         allowInsecureHTTPForTesting: Bool = false
     ) throws {
         let origin: URL
@@ -210,6 +275,233 @@ public struct SkirosAPIClient: Sendable {
             http: http,
             allowInsecureHTTPForTesting: allowInsecureHTTPForTesting
         )
+    }
+
+    // MARK: - Rotating OTP Enrollment & Config Sync
+
+    /// Auth-only rotating OTP device enrollment (`POST /v1/mobile/enroll`).
+    ///
+    /// Security invariants:
+    /// - HTTPS only (unless `allowInsecureHTTPForTesting == true`).
+    /// - Sends NO `Authorization` header.
+    /// - Uses a no-redirect transport by default and rejects any HTTP 3xx status.
+    /// - Sends strictly ONCE with NO automatic retry on ambiguous failure.
+    public static func enrollDevice(
+        baseURLString: String,
+        code: String,
+        installationID: String,
+        deviceName: String,
+        http: (any HTTPTransport)? = nil,
+        allowInsecureHTTPForTesting: Bool = false
+    ) async throws -> MobileEnrollResponse {
+        let originURL: URL
+        do {
+            originURL = try MobileEnrollInput.normalizeOrigin(
+                baseURLString,
+                requireExplicitScheme: true,
+                allowInsecureHTTP: allowInsecureHTTPForTesting
+            )
+        } catch MobileEnrollmentError.insecureHostScheme(let scheme) {
+            throw SkirosAPIError.insecureScheme(scheme)
+        } catch MobileEnrollmentError.invalidHost(let reason) {
+            throw SkirosAPIError.invalidURL(reason)
+        } catch {
+            throw SkirosAPIError.invalidURL("Malformed server URL.")
+        }
+
+        let normalizedCode: String
+        do {
+            normalizedCode = try MobileEnrollmentCode.normalize(code)
+        } catch {
+            throw SkirosAPIError.invalidParameter(error.localizedDescription)
+        }
+
+        guard !installationID.isEmpty,
+              installationID.trimmingCharacters(in: .whitespacesAndNewlines) == installationID,
+              UUID(uuidString: installationID) != nil else {
+            throw SkirosAPIError.invalidParameter("installationID must be a valid UUID with no surrounding whitespace.")
+        }
+        let trimmedDeviceName = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedDeviceName.isEmpty else {
+            throw SkirosAPIError.invalidParameter("deviceName cannot be empty.")
+        }
+
+        let url = try buildEndpointURL(baseURL: originURL, path: "/v1/mobile/enroll")
+        let payload = MobileEnrollRequest(
+            code: normalizedCode,
+            installationID: installationID,
+            deviceName: trimmedDeviceName
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let body = try encoder.encode(payload)
+
+        let transport = http ?? Self.sharedNoRedirectTransport
+        let response = try await transport.send(
+            HTTPRequest(
+                method: "POST",
+                url: url,
+                headers: [
+                    "Content-Type": "application/json; charset=utf-8",
+                    "Accept": "application/json",
+                ],
+                body: body
+            )
+        )
+
+        switch response.statusCode {
+        case 200:
+            guard !response.body.isEmpty else {
+                throw SkirosAPIError.invalidResponse("Empty JSON body on HTTP 200 device enrollment.")
+            }
+            let decoded: MobileEnrollResponse
+            do {
+                decoded = try JSONDecoder().decode(MobileEnrollResponse.self, from: response.body)
+            } catch {
+                throw SkirosAPIError.invalidResponse("Malformed device enrollment response.")
+            }
+            guard decoded.installationID == installationID else {
+                throw SkirosAPIError.invalidResponse("Enrollment response installationID did not match this device.")
+            }
+            guard !decoded.skirosToken.isEmpty,
+                  decoded.skirosToken.trimmingCharacters(in: .whitespacesAndNewlines) == decoded.skirosToken else {
+                throw SkirosAPIError.invalidResponse("Enrollment response returned an invalid or empty skirosToken.")
+            }
+            return MobileEnrollResponse(installationID: decoded.installationID, skirosToken: decoded.skirosToken)
+
+        case 300...399:
+            throw SkirosAPIError.redirectRejected(statusCode: response.statusCode)
+
+        case 401:
+            let detail = decodeErrorDetail(from: response.body)
+            switch detail?.code {
+            case "invalid_code":
+                throw SkirosAPIError.invalidEnrollmentCode(message: nil)
+            case "expired_code":
+                throw SkirosAPIError.expiredEnrollmentCode(message: nil)
+            default:
+                throw SkirosAPIError.unauthorized(statusCode: 401, message: nil)
+            }
+
+        case 429:
+            let retryAfter = parseRetryAfterSeconds(from: response.headers)
+            throw SkirosAPIError.rateLimited(retryAfterSeconds: retryAfter, message: nil)
+
+        case 422:
+            throw SkirosAPIError.validationFailed(message: nil)
+
+        default:
+            throw SkirosAPIError.serverError(statusCode: response.statusCode, message: nil)
+        }
+    }
+
+    /// Fetches the authenticated device's `SetupBundle` (`GET /v1/mobile/config`).
+    ///
+    /// Security invariants:
+    /// - Uses ONLY this client's configured `baseURL` and `bearerToken`.
+    /// - Rejects any HTTP 3xx redirect.
+    /// - Validates raw `SetupBundle` JSON via `SetupBundle.decodeJSON`.
+    /// - Enforces strict origin pinning (`scheme + host + effectivePort`) between `self.baseURL`
+    ///   and returned `SetupBundle.skirosBaseURL`.
+    /// - Requires exact echo of `self.bearerToken` in `SetupBundle.skirosToken` (rejects missing,
+    ///   empty, whitespace-padded, or mismatched tokens before persistence).
+    /// - Never interpolates untrusted response bodies, envelopes, or bundle values into errors.
+    public func fetchMobileConfig() async throws -> SetupBundle {
+        try requireBearerToken()
+        guard let expectedOrigin = MobileOrigin(url: baseURL) else {
+            throw SkirosAPIError.invalidURL("Malformed server URL.")
+        }
+
+        let url = try endpointURL(path: "/v1/mobile/config")
+        let response = try await http.send(
+            HTTPRequest(
+                method: "GET",
+                url: url,
+                headers: [
+                    "Accept": "application/json",
+                    "Authorization": "Bearer \(bearerToken)",
+                ]
+            )
+        )
+
+        switch response.statusCode {
+        case 200:
+            guard !response.body.isEmpty else {
+                throw SkirosAPIError.invalidResponse("Empty JSON body on HTTP 200 mobile config fetch.")
+            }
+            guard let jsonText = String(data: response.body, encoding: .utf8) else {
+                throw SkirosAPIError.invalidResponse("Mobile config response is not valid UTF-8.")
+            }
+            let decoded: SetupBundle
+            do {
+                decoded = try SetupBundle.decodeJSON(jsonText)
+            } catch let configError as MobileConfigError {
+                throw SkirosAPIError.invalidResponse(Self.sanitizedConfigErrorMessage(for: configError))
+            } catch {
+                throw SkirosAPIError.invalidResponse("Server config JSON is malformed.")
+            }
+
+            let returnedSkirosRaw = decoded.skirosBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !returnedSkirosRaw.isEmpty else {
+                throw SkirosAPIError.invalidResponse("Server config omitted required skirosBaseURL.")
+            }
+
+            let returnedSkirosURL: URL
+            do {
+                returnedSkirosURL = try MobileEnrollInput.normalizeOrigin(
+                    returnedSkirosRaw,
+                    requireExplicitScheme: true,
+                    allowInsecureHTTP: allowInsecureHTTPForTesting
+                )
+            } catch MobileEnrollmentError.insecureHostScheme(let scheme) {
+                throw SkirosAPIError.originMismatch(
+                    expected: expectedOrigin.canonicalString,
+                    actual: "\(scheme)://..."
+                )
+            } catch {
+                throw SkirosAPIError.invalidResponse("Server config contained an invalid skirosBaseURL.")
+            }
+
+            guard let actualOrigin = MobileOrigin(url: returnedSkirosURL) else {
+                throw SkirosAPIError.invalidResponse("Server config contained an invalid skirosBaseURL origin.")
+            }
+            guard actualOrigin == expectedOrigin else {
+                throw SkirosAPIError.originMismatch(
+                    expected: expectedOrigin.canonicalString,
+                    actual: actualOrigin.canonicalString
+                )
+            }
+
+            guard !decoded.skirosToken.isEmpty, decoded.skirosToken == bearerToken else {
+                throw SkirosAPIError.invalidResponse(
+                    "Server config skirosToken did not match the authenticated device token."
+                )
+            }
+            return decoded
+
+        case 300...399:
+            throw SkirosAPIError.redirectRejected(statusCode: response.statusCode)
+
+        case 401:
+            let detail = Self.decodeErrorDetail(from: response.body)
+            if detail?.code == "invalid_token" {
+                throw SkirosAPIError.invalidDeviceToken(message: nil)
+            }
+            throw SkirosAPIError.unauthorized(statusCode: 401, message: nil)
+
+        case 403:
+            throw SkirosAPIError.unauthorized(statusCode: 403, message: nil)
+
+        case 429:
+            let retryAfter = Self.parseRetryAfterSeconds(from: response.headers)
+            throw SkirosAPIError.rateLimited(retryAfterSeconds: retryAfter, message: nil)
+
+        case 422:
+            throw SkirosAPIError.validationFailed(message: nil)
+
+        default:
+            throw SkirosAPIError.serverError(statusCode: response.statusCode, message: nil)
+        }
     }
 
     /// Registers or refreshes this installation's APNs token (`PUT /v1/mobile/devices/{installationID}`).
@@ -284,6 +576,8 @@ public struct SkirosAPIClient: Sendable {
                 message: envelope.error?.message,
                 serverUpdatedAt: serverUpdatedAt
             )
+        case 300...399:
+            throw SkirosAPIError.redirectRejected(statusCode: response.statusCode)
         case 401, 403:
             throw SkirosAPIError.unauthorized(statusCode: response.statusCode, message: extractErrorMessage(from: response.body))
         case 422:
@@ -399,6 +693,9 @@ public struct SkirosAPIClient: Sendable {
                 currentDayComplete: currentDayComplete
             )
 
+        case 300...399:
+            throw SkirosAPIError.redirectRejected(statusCode: response.statusCode)
+
         case 401, 403:
             throw SkirosAPIError.unauthorized(statusCode: response.statusCode, message: extractErrorMessage(from: response.body))
         case 422:
@@ -459,6 +756,10 @@ public struct SkirosAPIClient: Sendable {
     }
 
     private func endpointURL(path: String) throws -> URL {
+        try Self.buildEndpointURL(baseURL: baseURL, path: path)
+    }
+
+    private static func buildEndpointURL(baseURL: URL, path: String) throws -> URL {
         guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
             throw SkirosAPIError.invalidURL(baseURL.absoluteString)
         }
@@ -471,15 +772,57 @@ public struct SkirosAPIClient: Sendable {
         return url
     }
 
-    private func extractErrorMessage(from data: Data) -> String? {
-        if let envelope = try? JSONDecoder().decode(SkirosErrorEnvelope.self, from: data),
-           let message = envelope.error?.message, !message.isEmpty {
-            return message
+    private static func sanitizedConfigErrorMessage(for error: MobileConfigError) -> String {
+        switch error {
+        case .invalidBundleJSON:
+            return "Server config JSON is malformed."
+        case .invalidURL:
+            return "Server config contains an invalid URL."
+        case .missingBots:
+            return "Server config must include at least one bot profile."
+        case .duplicateBotID:
+            return "Server config contains a duplicate bot ID."
+        case .duplicateThreadID:
+            return "Server config contains a duplicate thread ID."
+        case .invalidBotField:
+            return "Server config contains an invalid bot profile."
+        case .invalidMaxWords:
+            return "Server config contains an invalid maxWords value."
+        case .invalidPairingInput:
+            return "Server config contains invalid pairing data."
         }
-        return fallbackBodySnippet(data)
     }
 
-    private func fallbackBodySnippet(_ data: Data) -> String? {
+    private static func decodeErrorDetail(from data: Data) -> SkirosErrorEnvelope.Detail? {
+        guard !data.isEmpty,
+              let envelope = try? JSONDecoder().decode(SkirosErrorEnvelope.self, from: data) else {
+            return nil
+        }
+        return envelope.error
+    }
+
+    private static func parseRetryAfterSeconds(from headers: [String: String]) -> Int? {
+        for (key, value) in headers where key.caseInsensitiveCompare("Retry-After") == .orderedSame {
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let seconds = Int(trimmed), seconds >= 0 {
+                return seconds
+            }
+        }
+        return nil
+    }
+
+    private func extractErrorMessage(from data: Data) -> String? {
+        Self.extractErrorMessageStatic(from: data)
+    }
+
+    private static func extractErrorMessageStatic(from data: Data) -> String? {
+        if let message = decodeErrorDetail(from: data)?.message, !message.isEmpty {
+            return message
+        }
+        return fallbackBodySnippetStatic(data)
+    }
+
+    private static func fallbackBodySnippetStatic(_ data: Data) -> String? {
         guard !data.isEmpty else { return nil }
         let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }

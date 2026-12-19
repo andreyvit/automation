@@ -64,6 +64,7 @@ final class AppState {
         static let keepScreenOnWhileCharging = "mobile.keepScreenOnWhileCharging"
         static let audioRoutePreference = "mobile.audioRoutePreference"
         static let voiceBargeInEnabled = "mobile.voiceBargeInEnabled"
+        static let lastConfigSyncDate = "mobile.lastConfigSyncDate"
     }
 
     let keychain: KeychainStore
@@ -80,6 +81,14 @@ final class AppState {
     var connectionStatus: T3ConnectionStatus = .disconnected
     var keychainError: String?
     var onboardingCompleted: Bool
+    var isEnrolling: Bool = false
+    var isSyncingConfig: Bool = false
+    var lastConfigSyncDate: Date?
+    var configSyncError: String?
+    var configNeedsReenrollment: Bool = false
+    var pendingEnrollmentInput: MobileEnrollInput?
+    var pendingEnrollmentLinkError: String?
+    var pendingEnrolledCredentials: PendingEnrolledServerCredentials?
     var voiceState: VoiceUIState
     var activeUrgentAlert: UrgentAlert?
     var activeUrgentAlertValidationError: String?
@@ -97,6 +106,12 @@ final class AppState {
     #endif
     private var selectionGeneration: UInt64 = 0
     private var disconnectGeneration: UInt64 = 0
+    private var configMutationGeneration: UInt64 = 0
+    private var activeEnrollOpID: UInt64 = 0
+    private var activeSyncOpID: UInt64 = 0
+    private var voiceEngineRebuildGeneration: UInt64 = 0
+    private var pendingVoiceEngineRebuild: Bool = false
+    private var installedVoiceEngineBundle: SetupBundle?
     private var activeSubscriptionTask: Task<Void, Never>?
     private var inFlightConnectTask: Task<Void, Never>?
 
@@ -168,6 +183,36 @@ final class AppState {
 
         self.setupBundle = storedBundle
         self.credentials = storedCredentials
+
+        do {
+            if let loadedPending = try keychain.loadPendingEnrollment() {
+                let validOrigin = (try? MobileEnrollInput.normalizeHTTPSOrigin(
+                    loadedPending.skirosBaseURL,
+                    requireExplicitHTTPS: true
+                )) != nil
+                let validToken = !loadedPending.skirosToken.isEmpty
+                    && loadedPending.skirosToken.trimmingCharacters(in: .whitespacesAndNewlines) == loadedPending.skirosToken
+                let matchesInstallation = loadedPending.installationID == pushManager.installationID
+                    && UUID(uuidString: loadedPending.installationID) != nil
+                if validOrigin && validToken && matchesInstallation {
+                    self.pendingEnrolledCredentials = loadedPending
+                } else {
+                    self.pendingEnrolledCredentials = nil
+                    do {
+                        try keychain.clearPendingEnrollment()
+                    } catch {
+                        loadErrors.append("Failed to clear mismatched pending enrollment: \(error.localizedDescription)")
+                    }
+                }
+            } else {
+                self.pendingEnrolledCredentials = nil
+            }
+        } catch {
+            self.pendingEnrolledCredentials = nil
+            loadErrors.append("Pending enrollment load failed: \(error.localizedDescription)")
+        }
+
+        self.lastConfigSyncDate = defaults.object(forKey: DefaultsKey.lastConfigSyncDate) as? Date
         if !loadErrors.isEmpty {
             self.keychainError = loadErrors.joined(separator: " ")
         }
@@ -374,15 +419,266 @@ final class AppState {
         Task { await voiceEngine?.acknowledgeOpenInT3() }
     }
 
-    // MARK: - Config, Pairing & Lifecycle
+    // MARK: - Config, Enrollment, Pairing & Lifecycle
 
     @discardableResult
     func importSetupBundle(jsonText: String) throws -> SetupBundle {
         let bundle = try SetupBundle.decodeJSON(jsonText)
+        configMutationGeneration &+= 1
+        try applyValidatedSetupBundle(bundle, syncedFromServer: false, completedPendingEnrollment: nil)
+        return bundle
+    }
+
+    /// Two-step Rotating OTP enrollment against Automation Server:
+    /// 1. `POST /v1/mobile/enroll` (auth-only, single attempt, no redirects, no Bearer token)
+    ///    returning `{ installationID, skirosToken }`.
+    /// 2. Immediate `GET /v1/mobile/config` using the newly minted `skirosToken`, with strict
+    ///    origin pinning against `host` and exact echoed token verification.
+    ///
+    /// If step 1 succeeds and step 2 transiently fails, the freshly minted `(host, skirosToken)`
+    /// is retained in `pendingEnrolledCredentials` (Keychain + memory) so the user can 1-tap
+    /// retry `GET /v1/mobile/config` without minting a new OTP code — while NEVER overwriting
+    /// any existing working `setupBundle` until step 2 succeeds and validates.
+    @discardableResult
+    func enrollWithServer(host: String, code: String) async throws -> SetupBundle {
+        guard !isEnrolling else {
+            throw SkirosAPIError.invalidParameter("Enrollment is already in progress.")
+        }
+        let parsed = try MobileEnrollInput.parse(host: host, code: code)
+        configMutationGeneration &+= 1
+        let targetGeneration = configMutationGeneration
+        activeEnrollOpID &+= 1
+        let opID = activeEnrollOpID
+        isEnrolling = true
+        configSyncError = nil
+        defer {
+            if activeEnrollOpID == opID {
+                isEnrolling = false
+            }
+        }
+
+        let rawDeviceName = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let deviceName = rawDeviceName.isEmpty ? "iPhone" : rawDeviceName
+        let currentInstallationID = pushRegistrationManager.installationID
+
+        let response: MobileEnrollResponse
+        do {
+            response = try await SkirosAPIClient.enrollDevice(
+                baseURLString: parsed.baseURL.absoluteString,
+                code: parsed.code,
+                installationID: currentInstallationID,
+                deviceName: deviceName
+            )
+        } catch {
+            guard configMutationGeneration == targetGeneration else {
+                throw CancellationError()
+            }
+            throw error
+        }
+
+        guard configMutationGeneration == targetGeneration else {
+            throw CancellationError()
+        }
+
+        let pending = PendingEnrolledServerCredentials(
+            skirosBaseURL: parsed.baseURL.absoluteString,
+            skirosToken: response.skirosToken,
+            installationID: response.installationID,
+            enrolledAt: Date()
+        )
+        pendingEnrolledCredentials = pending
+        do {
+            try keychain.savePendingEnrollment(pending)
+        } catch {
+            keychainError = "Failed to save pending enrollment: \(error.localizedDescription)"
+            Self.logger.error("Failed to persist pending enrollment in Keychain: \(error.localizedDescription, privacy: .public)")
+        }
+
+        return try await downloadConfigUsingPendingEnrollment(pending, expectedGeneration: targetGeneration)
+    }
+
+    /// Retries `GET /v1/mobile/config` using credentials minted by a prior successful
+    /// `POST /v1/mobile/enroll` whose initial config fetch failed transiently.
+    @discardableResult
+    func retryPendingEnrollmentConfigDownload() async throws -> SetupBundle {
+        guard !isEnrolling else {
+            throw SkirosAPIError.invalidParameter("Enrollment is already in progress.")
+        }
+        guard let pending = pendingEnrolledCredentials else {
+            throw SkirosAPIError.missingBearerToken
+        }
+        guard pending.installationID == pushRegistrationManager.installationID,
+              UUID(uuidString: pending.installationID) != nil else {
+            discardPendingEnrollment()
+            throw SkirosAPIError.invalidParameter("Pending enrollment belongs to another installation. Mint a new code and enroll again.")
+        }
+
+        configMutationGeneration &+= 1
+        let targetGeneration = configMutationGeneration
+        activeEnrollOpID &+= 1
+        let opID = activeEnrollOpID
+        isEnrolling = true
+        configSyncError = nil
+        defer {
+            if activeEnrollOpID == opID {
+                isEnrolling = false
+            }
+        }
+        return try await downloadConfigUsingPendingEnrollment(pending, expectedGeneration: targetGeneration)
+    }
+
+    func discardPendingEnrollment() {
+        pendingEnrolledCredentials = nil
+        clearPendingEnrollmentFromKeychain()
+        configSyncError = nil
+    }
+
+    func cancelPendingEnrollmentInput() {
+        pendingEnrollmentInput = nil
+        pendingEnrollmentLinkError = nil
+    }
+
+    /// Refreshes `SetupBundle` via `GET /v1/mobile/config` using ONLY the saved enrolled
+    /// `skirosBaseURL` and `skirosToken`.
+    ///
+    /// On ANY failure (network error, 5xx, 401 `invalid_token`, redirect, origin mismatch,
+    /// token mismatch, invalid JSON, Keychain error), leaves the existing working `setupBundle`
+    /// in Keychain and memory completely untouched. Stale completions after a newer enrollment,
+    /// manual import, or reset are discarded safely.
+    @discardableResult
+    func syncConfigFromServer() async -> Bool {
+        guard !isSyncingConfig && !isEnrolling else { return false }
+        guard let existing = setupBundle else {
+            configSyncError = "No Automation Server enrollment configured."
+            return false
+        }
+        let baseURLString = existing.skirosBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let token = existing.skirosToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !baseURLString.isEmpty, !token.isEmpty else {
+            configSyncError = "Automation Server URL or device token is missing. Enroll with your server first."
+            return false
+        }
+
+        let targetGeneration = configMutationGeneration
+        activeSyncOpID &+= 1
+        let opID = activeSyncOpID
+        isSyncingConfig = true
+        configSyncError = nil
+        defer {
+            if activeSyncOpID == opID {
+                isSyncingConfig = false
+            }
+        }
+
+        do {
+            let client = try SkirosAPIClient(baseURLString: baseURLString, bearerToken: token)
+            let fetched = try await client.fetchMobileConfig()
+            guard configMutationGeneration == targetGeneration else {
+                return false
+            }
+            try applyValidatedSetupBundle(fetched, syncedFromServer: true, completedPendingEnrollment: nil)
+            return true
+        } catch let apiError as SkirosAPIError {
+            guard configMutationGeneration == targetGeneration else {
+                return false
+            }
+            switch apiError {
+            case .invalidDeviceToken:
+                configNeedsReenrollment = true
+            case .unauthorized(let statusCode, _) where statusCode == 401:
+                configNeedsReenrollment = true
+            default:
+                break
+            }
+            configSyncError = apiError.localizedDescription
+            return false
+        } catch {
+            guard configMutationGeneration == targetGeneration else {
+                return false
+            }
+            configSyncError = error.localizedDescription
+            return false
+        }
+    }
+
+    private func downloadConfigUsingPendingEnrollment(
+        _ pending: PendingEnrolledServerCredentials,
+        expectedGeneration: UInt64
+    ) async throws -> SetupBundle {
+        do {
+            let client = try SkirosAPIClient(
+                baseURLString: pending.skirosBaseURL,
+                bearerToken: pending.skirosToken
+            )
+            let fetched = try await client.fetchMobileConfig()
+            guard configMutationGeneration == expectedGeneration else {
+                throw CancellationError()
+            }
+            try applyValidatedSetupBundle(fetched, syncedFromServer: true, completedPendingEnrollment: pending)
+            return fetched
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let apiError as SkirosAPIError {
+            guard configMutationGeneration == expectedGeneration else {
+                throw CancellationError()
+            }
+            switch apiError {
+            case .invalidDeviceToken:
+                if pendingEnrolledCredentials == pending {
+                    pendingEnrolledCredentials = nil
+                    clearPendingEnrollmentFromKeychain()
+                }
+            case .unauthorized(let statusCode, _) where statusCode == 401:
+                if pendingEnrolledCredentials == pending {
+                    pendingEnrolledCredentials = nil
+                    clearPendingEnrollmentFromKeychain()
+                }
+            default:
+                break
+            }
+            configSyncError = apiError.localizedDescription
+            throw apiError
+        } catch {
+            guard configMutationGeneration == expectedGeneration else {
+                throw CancellationError()
+            }
+            configSyncError = error.localizedDescription
+            throw error
+        }
+    }
+
+    private func clearPendingEnrollmentFromKeychain() {
+        do {
+            try keychain.clearPendingEnrollment()
+        } catch {
+            keychainError = "Failed to clear pending enrollment: \(error.localizedDescription)"
+            Self.logger.error("Failed to clear pending enrollment in Keychain: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private func applyValidatedSetupBundle(
+        _ bundle: SetupBundle,
+        syncedFromServer: Bool,
+        completedPendingEnrollment: PendingEnrolledServerCredentials?
+    ) throws {
         try keychain.saveSetupBundle(bundle)
         keychainError = nil
         setupBundle = bundle
         maxWords = bundle.maxWords
+
+        if let completedPending = completedPendingEnrollment,
+           pendingEnrolledCredentials == completedPending {
+            pendingEnrolledCredentials = nil
+            clearPendingEnrollmentFromKeychain()
+        }
+
+        configSyncError = nil
+        configNeedsReenrollment = false
+        if syncedFromServer {
+            let now = Date()
+            lastConfigSyncDate = now
+            UserDefaults.standard.set(now, forKey: DefaultsKey.lastConfigSyncDate)
+        }
         healthSyncManager.configure(skirosBaseURL: bundle.skirosBaseURL, bearerToken: bundle.skirosToken)
         pushRegistrationManager.configure(skirosBaseURL: bundle.skirosBaseURL, bearerToken: bundle.skirosToken)
         if selectedBotId == nil || !bundle.bots.contains(where: { $0.id == selectedBotId }) {
@@ -391,8 +687,60 @@ final class AppState {
             UserDefaults.standard.set(first.id, forKey: DefaultsKey.selectedBotId)
         }
         syncWidgetSnapshot(from: bundle)
-        rebuildVoiceEngine()
-        return bundle
+
+        // Compare against the bundle actually installed in `voiceEngine` (not the latest saved
+        // `setupBundle`) so a second unchanged refresh can NEVER cancel a deferred key/routing rebuild.
+        let installedBundle = installedVoiceEngineBundle
+        let hasRoutingChange: Bool
+        if let installedBundle {
+            hasRoutingChange = Self.hasThreadRoutingChange(from: installedBundle.bots, to: bundle.bots)
+        } else {
+            hasRoutingChange = true
+        }
+
+        let needsEngineRebuild: Bool
+        if voiceEngine == nil || installedBundle == nil {
+            needsEngineRebuild = true
+        } else if let installedBundle {
+            needsEngineRebuild =
+                installedBundle.elevenLabsKey != bundle.elevenLabsKey
+                || installedBundle.jevKey != bundle.jevKey
+                || installedBundle.t3BaseURL != bundle.t3BaseURL
+                || installedBundle.skirosBaseURL != bundle.skirosBaseURL
+                || hasRoutingChange
+        } else {
+            needsEngineRebuild = true
+        }
+
+        if !needsEngineRebuild {
+            pendingVoiceEngineRebuild = false
+            if installedBundle?.bots != bundle.bots, let engine = voiceEngine {
+                let updatedBots = bundle.bots
+                installedVoiceEngineBundle = bundle
+                Task { await engine.updateBots(updatedBots) }
+            } else {
+                installedVoiceEngineBundle = bundle
+            }
+        } else if voiceEngine != nil && voiceState.phase.isSessionActive {
+            // Defer ALL engine and bot-list mutations while a key/host/thread-routing rebuild
+            // is pending during an active voice turn so `installedVoiceEngineBundle` always
+            // matches the live engine's exact routing table.
+            pendingVoiceEngineRebuild = true
+        } else {
+            pendingVoiceEngineRebuild = false
+            rebuildVoiceEngine(preserveConversations: voiceEngine != nil)
+        }
+    }
+
+    /// Returns `true` when any existing bot ID was removed or changed its `threadId` destination.
+    private static func hasThreadRoutingChange(from oldBots: [BotProfile], to newBots: [BotProfile]) -> Bool {
+        let newById = Dictionary(uniqueKeysWithValues: newBots.map { ($0.id, $0) })
+        for oldBot in oldBots {
+            guard let updated = newById[oldBot.id], updated.threadId == oldBot.threadId else {
+                return true
+            }
+        }
+        return false
     }
 
     private func syncWidgetSnapshot(from bundle: SetupBundle) {
@@ -636,6 +984,19 @@ final class AppState {
     }
 
     func resetOnboarding() async {
+        configMutationGeneration &+= 1
+        activeEnrollOpID &+= 1
+        activeSyncOpID &+= 1
+        isEnrolling = false
+        isSyncingConfig = false
+        pendingEnrolledCredentials = nil
+        clearPendingEnrollmentFromKeychain()
+        pendingEnrollmentInput = nil
+        pendingEnrollmentLinkError = nil
+        configSyncError = nil
+        configNeedsReenrollment = false
+        pendingVoiceEngineRebuild = false
+
         await disconnect()
         onboardingCompleted = false
         UserDefaults.standard.set(false, forKey: DefaultsKey.onboardingCompleted)
@@ -646,7 +1007,28 @@ final class AppState {
 
     // MARK: - Voice Engine Wiring
 
-    private func rebuildVoiceEngine() {
+    private func rebuildVoiceEngine(preserveConversations: Bool = false) {
+        voiceEngineRebuildGeneration &+= 1
+        let targetRebuildGen = voiceEngineRebuildGeneration
+
+        if preserveConversations, let previousEngine = voiceEngine {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let preserved = await previousEngine.exportPreservedBotStates()
+                guard self.voiceEngineRebuildGeneration == targetRebuildGen else { return }
+                if self.voiceState.phase.isSessionActive {
+                    self.pendingVoiceEngineRebuild = true
+                    return
+                }
+                self.installFreshVoiceEngine(restoring: preserved)
+            }
+            return
+        }
+
+        installFreshVoiceEngine(restoring: [:])
+    }
+
+    private func installFreshVoiceEngine(restoring preserved: [String: VoiceSessionEngine.PreservedBotState]) {
         voiceStateTask?.cancel()
         voiceStateTask = nil
         let previousEngine = voiceEngine
@@ -654,9 +1036,15 @@ final class AppState {
             Task { await previousEngine.shutdown() }
         }
 
+        let previousInstalledThreads = Set(installedVoiceEngineBundle?.bots.map(\.threadId) ?? [])
+
         guard let bundle = setupBundle else {
             voiceEngine = nil
+            installedVoiceEngineBundle = nil
             voiceState = VoiceUIState.empty()
+            for oldThreadId in previousInstalledThreads.sorted() {
+                Task { try? await self.t3Client.unsubscribeThread(threadId: oldThreadId) }
+            }
             liveAudioSession.setCallbacks(
                 onRemotePlayPause: nil,
                 onRouteDisconnected: nil,
@@ -696,7 +1084,15 @@ final class AppState {
             bargeInEnabled: voiceBargeInEnabled
         )
         self.voiceEngine = engine
-        self.voiceState = VoiceUIState.empty(bots: bundle.bots, selectedBotId: selectedBotId)
+        self.installedVoiceEngineBundle = bundle
+        let nextThreads = Set(bundle.bots.map(\.threadId))
+        let removedThreads = previousInstalledThreads.subtracting(nextThreads)
+        for oldThreadId in removedThreads.sorted() {
+            Task { try? await self.t3Client.unsubscribeThread(threadId: oldThreadId) }
+        }
+        if preserved.isEmpty {
+            self.voiceState = VoiceUIState.empty(bots: bundle.bots, selectedBotId: selectedBotId)
+        }
 
         liveAudioSession.setCallbacks(
             onRemotePlayPause: {
@@ -714,6 +1110,9 @@ final class AppState {
 
         voiceStateTask = Task { [weak self] in
             guard let self else { return }
+            if !preserved.isEmpty {
+                await engine.restorePreservedBotStates(preserved)
+            }
             await engine.startObservingTransport()
             let stream = await engine.makeStateStream()
             for await snapshot in stream {
@@ -727,6 +1126,11 @@ final class AppState {
                     self.openInT3(threadId: threadToOpen)
                 }
                 self.updateIdleTimer()
+                if self.pendingVoiceEngineRebuild && !snapshot.phase.isSessionActive {
+                    self.pendingVoiceEngineRebuild = false
+                    self.rebuildVoiceEngine(preserveConversations: true)
+                    break
+                }
             }
         }
     }
@@ -811,6 +1215,21 @@ final class AppState {
     }
 
     func handleIncomingURL(_ url: URL) {
+        // Enrollment deep links work both during onboarding and when already onboarded.
+        // Never auto-enroll and never log the URL or OTP; stage for explicit user host confirmation.
+        if url.scheme?.lowercased() == MobileEnrollInput.deepLinkScheme,
+           url.host?.lowercased() == MobileEnrollInput.deepLinkHost {
+            do {
+                let parsed = try MobileEnrollInput.parse(url: url)
+                pendingEnrollmentLinkError = nil
+                pendingEnrollmentInput = parsed
+            } catch {
+                pendingEnrollmentInput = nil
+                pendingEnrollmentLinkError = error.localizedDescription
+            }
+            return
+        }
+
         guard !needsOnboarding else { return }
         if let alert = UrgentAlertParser.parseDeepLink(url) {
             handleUrgentAlert(alert, action: .openCard)

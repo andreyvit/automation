@@ -395,6 +395,7 @@ private actor FakeT3Transport: T3VoiceTransport {
     private(set) var dispatched: [DispatchedMessage] = []
     private(set) var attemptedDispatches: [DispatchedMessage] = []
     private(set) var subscribedThreads: [String] = []
+    private(set) var unsubscribedThreads: [String] = []
     private var continuations: [UUID: AsyncStream<T3RunEvent>.Continuation] = [:]
     private var dispatchGate: CheckedContinuation<Void, Never>?
     private var connectGate: CheckedContinuation<Void, Never>?
@@ -464,6 +465,10 @@ private actor FakeT3Transport: T3VoiceTransport {
         }
         subscribedThreads.append(threadId)
         return "req-\(subscribedThreads.count)"
+    }
+
+    func unsubscribeThread(threadId: String) async throws {
+        unsubscribedThreads.append(threadId)
     }
 
     func waitUntilSynchronized(threadId: String) async throws {
@@ -2442,6 +2447,118 @@ final class VoiceSessionEngineTests: XCTestCase {
         )
         let result401 = await probe401.check()
         XCTAssertEqual(result401, .online)
+    }
+
+    func testExportAndRestorePreservedBotStatesSurvivesEngineRebuild() async throws {
+        let h1 = await EngineHarness.make()
+        defer { Task { await h1.engine.shutdown() } }
+
+        // Park a draft on the default bot.
+        await h1.engine.tapOrb()
+        await h1.clock.settleTasks()
+        let scribe = try XCTUnwrap(h1.scribeFactory.latestSession)
+        await scribe.emit(.committed("Keep this parked draft across config sync"))
+        await h1.clock.waitUntil {
+            await h1.engine.currentState().liveDraftText == "Keep this parked draft across config sync"
+        }
+        await h1.engine.stopSession(preserveDraft: true)
+        await h1.clock.settleTasks()
+
+        let exported = await h1.engine.exportPreservedBotStates()
+        XCTAssertEqual(exported[EngineHarness.chiefBot.id]?.draft.fullText, "Keep this parked draft across config sync")
+
+        // Rebuild a fresh engine and restore the exported states.
+        let h2 = await EngineHarness.make()
+        defer { Task { await h2.engine.shutdown() } }
+        await h2.engine.restorePreservedBotStates(exported)
+
+        let restoredState = await h2.engine.currentState()
+        XCTAssertEqual(restoredState.liveDraftText, "Keep this parked draft across config sync")
+
+        // Switch away to confirm the restored draft also shows the parked-draft badge on the pill.
+        await h2.engine.selectBot(id: EngineHarness.patientBot.id)
+        let switchedState = await h2.engine.currentState()
+        XCTAssertEqual(
+            switchedState.bots.first(where: { $0.id == EngineHarness.chiefBot.id })?.hasParkedDraft,
+            true
+        )
+
+        // Restoring into an engine where the bot's threadId changed must NEVER bind the old draft
+        // to the new threadId.
+        let reroutedChief = BotProfile(
+            id: EngineHarness.chiefBot.id,
+            name: EngineHarness.chiefBot.name,
+            threadId: "thr_brand_new_destination",
+            environmentId: EngineHarness.chiefBot.environmentId,
+            voiceId: EngineHarness.chiefBot.voiceId,
+            accentHex: EngineHarness.chiefBot.accentHex,
+            turnPolicy: EngineHarness.chiefBot.turnPolicy,
+            pinned: EngineHarness.chiefBot.pinned
+        )
+        let h3 = await EngineHarness.make()
+        defer { Task { await h3.engine.shutdown() } }
+        await h3.engine.updateBots([reroutedChief, EngineHarness.patientBot])
+        let unsubscribed = await h3.transport.unsubscribedThreads
+        XCTAssertTrue(unsubscribed.contains(EngineHarness.chiefBot.threadId))
+        XCTAssertTrue(unsubscribed.contains(EngineHarness.helperBot.threadId))
+        await h3.engine.restorePreservedBotStates(exported)
+        let reroutedState = await h3.engine.currentState()
+        XCTAssertEqual(reroutedState.liveDraftText, "")
+    }
+
+    func testExportAndRestorePreservesPendingDispatchIdempotencyIDsAndUnpinUpdatesActionDefault() async throws {
+        // 1. Ambiguous dispatch failure leaves pendingDispatch with stable commandId/messageId.
+        let h1 = await EngineHarness.make()
+        defer { Task { await h1.engine.shutdown() } }
+        await h1.transport.setShouldFailDispatch(true)
+
+        await h1.engine.tapOrb()
+        await h1.clock.settleTasks()
+        let scribe = try XCTUnwrap(h1.scribeFactory.latestSession)
+        await scribe.emit(.committed("Idempotent retry across rebuild"))
+        await h1.clock.waitUntil {
+            await h1.engine.currentState().liveDraftText == "Idempotent retry across rebuild"
+        }
+        await h1.engine.tapOrb()
+        await h1.clock.settleTasks()
+        let firstAttempts = await h1.transport.attemptedDispatches
+        XCTAssertEqual(firstAttempts.count, 1)
+
+        // Export and rebuild into h2 whose transport succeeds; retry must reuse exact IDs!
+        let exported = await h1.engine.exportPreservedBotStates()
+        XCTAssertNotNil(exported[EngineHarness.chiefBot.id]?.pendingDispatch)
+
+        let h2 = await EngineHarness.make()
+        defer { Task { await h2.engine.shutdown() } }
+        await h2.engine.restorePreservedBotStates(exported)
+        await h2.engine.tapOrb() // idle with draft -> starts listening preserving draft
+        await h2.clock.settleTasks()
+        await h2.engine.tapOrb() // sends existing draft using restored pendingDispatch IDs
+        await h2.clock.settleTasks()
+
+        let h2Dispatched = await h2.transport.dispatched
+        XCTAssertEqual(h2Dispatched.count, 1)
+        XCTAssertEqual(h2Dispatched[0].commandId, firstAttempts[0].commandId)
+        XCTAssertEqual(h2Dispatched[0].messageId, firstAttempts[0].messageId)
+
+        // 2. Unpinning the current Action Button default bot retargets to the next pinned bot.
+        let unpinnedChief = BotProfile(
+            id: EngineHarness.chiefBot.id,
+            name: EngineHarness.chiefBot.name,
+            threadId: EngineHarness.chiefBot.threadId,
+            environmentId: EngineHarness.chiefBot.environmentId,
+            voiceId: EngineHarness.chiefBot.voiceId,
+            accentHex: EngineHarness.chiefBot.accentHex,
+            turnPolicy: EngineHarness.chiefBot.turnPolicy,
+            pinned: false
+        )
+        let h3 = await EngineHarness.make()
+        defer { Task { await h3.engine.shutdown() } }
+        await h3.engine.updateBots([unpinnedChief, EngineHarness.patientBot, EngineHarness.helperBot])
+        await h3.engine.pressActionButton()
+        await h3.clock.settleTasks()
+        let actionState = await h3.engine.currentState()
+        XCTAssertEqual(actionState.activeBot?.id, EngineHarness.patientBot.id)
     }
 }
 

@@ -519,7 +519,10 @@ public actor T3WebSocketClient {
         try await connectInternal(forceReconnect: true)
         let threadsToRestore = Array(desiredSubscriptions.keys).sorted()
         for threadId in threadsToRestore {
-            let cursor = desiredSubscriptions[threadId]?.afterSequence ?? latestSequenceByThreadId[threadId]
+            guard let desired = desiredSubscriptions[threadId] else {
+                continue
+            }
+            let cursor = desired.afterSequence ?? latestSequenceByThreadId[threadId]
             _ = try await subscribeThread(threadId: threadId, afterSequence: cursor)
         }
         emit(.reconnected)
@@ -568,6 +571,9 @@ public actor T3WebSocketClient {
             subscriptionsByRequestId.removeValue(forKey: existingReqId)
             intentionallyInterruptedRequestIds.insert(existingReqId)
             try? await sendEnvelope(["_tag": "Interrupt", "requestId": existingReqId])
+            guard desiredSubscriptions[threadId] != nil else {
+                throw CancellationError()
+            }
         }
 
         let reqId = allocateRequestId()
@@ -1398,6 +1404,10 @@ public actor T3PairedClient {
             commandId: commandId,
             messageId: messageId
         )
+    }
+
+    public func unsubscribeThread(threadId: String) async throws {
+        try await webSocket.unsubscribeThread(threadId: threadId)
     }
 
     public func makeEventStream() async -> AsyncStream<T3RunEvent> {

@@ -13,12 +13,28 @@ enum KeychainStoreError: Error, LocalizedError {
     }
 }
 
+struct PendingEnrolledServerCredentials: Codable, Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible {
+    let skirosBaseURL: String
+    let skirosToken: String
+    let installationID: String
+    let enrolledAt: Date
+
+    var description: String {
+        "PendingEnrolledServerCredentials(host: \(skirosBaseURL), installationID: \(installationID), skirosToken: <redacted>)"
+    }
+
+    var debugDescription: String {
+        description
+    }
+}
+
 final class KeychainStore: T3AuthStore, Sendable {
     private static let service = "com.andreyvit.AutomationMobile"
     private static let dpopKeyAccount = "t3.dpop.privateKey"
     private static let credentialsAccount = "t3.session.credentials"
     private static let setupBundleAccount = "mobile.setup.bundle"
     private static let installationIDAccount = "mobile.push.installationID"
+    private static let pendingEnrollmentAccount = "mobile.enrollment.pending"
 
     init() {}
 
@@ -80,6 +96,24 @@ final class KeychainStore: T3AuthStore, Sendable {
 
     func saveInstallationID(_ installationID: String) throws {
         try writeData(Data(installationID.utf8), account: Self.installationIDAccount)
+    }
+
+    // MARK: - Pending Enrolled Server Credentials
+
+    func loadPendingEnrollment() throws -> PendingEnrolledServerCredentials? {
+        guard let data = try readData(account: Self.pendingEnrollmentAccount) else {
+            return nil
+        }
+        return try JSONDecoder().decode(PendingEnrolledServerCredentials.self, from: data)
+    }
+
+    func savePendingEnrollment(_ pending: PendingEnrolledServerCredentials) throws {
+        let data = try JSONEncoder().encode(pending)
+        try writeData(data, account: Self.pendingEnrollmentAccount)
+    }
+
+    func clearPendingEnrollment() throws {
+        try deleteItem(account: Self.pendingEnrollmentAccount)
     }
 
     // MARK: - Low-Level Security Helpers

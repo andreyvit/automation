@@ -172,6 +172,7 @@ public protocol T3VoiceTransport: Sendable {
     func disconnect() async
     func reconnectAndResubscribe() async throws
     func subscribeThread(threadId: String, afterSequence: Int?) async throws -> String
+    func unsubscribeThread(threadId: String) async throws
     func waitUntilSynchronized(threadId: String) async throws
     func dispatchUserMessage(
         threadId: String,
@@ -180,6 +181,10 @@ public protocol T3VoiceTransport: Sendable {
         messageId: String
     ) async throws -> T3DispatchResult
     func makeEventStream() async -> AsyncStream<T3RunEvent>
+}
+
+public extension T3VoiceTransport {
+    func unsubscribeThread(threadId: String) async throws {}
 }
 
 extension T3PairedClient: T3VoiceTransport {}
@@ -718,22 +723,187 @@ public actor VoiceSessionEngine {
         )
     }
 
+    public struct PreservedPendingDispatch: Sendable, Equatable {
+        public let commandId: String
+        public let messageId: String
+        public let text: String
+        public let expectedRevision: UInt64
+        public let committedSegmentCount: Int
+
+        public init(
+            commandId: String,
+            messageId: String,
+            text: String,
+            expectedRevision: UInt64,
+            committedSegmentCount: Int
+        ) {
+            self.commandId = commandId
+            self.messageId = messageId
+            self.text = text
+            self.expectedRevision = expectedRevision
+            self.committedSegmentCount = committedSegmentCount
+        }
+    }
+
+    public struct PreservedBotState: Sendable, Equatable {
+        public let threadId: String
+        public let draft: DraftBuffer
+        public let turns: [VoiceTurn]
+        public let lastBotSentence: String?
+        public let pendingDispatch: PreservedPendingDispatch?
+        public let acceptedUserMessageIds: Set<String>
+        public let settledUserMessageIds: Set<String>
+
+        public init(
+            threadId: String,
+            draft: DraftBuffer,
+            turns: [VoiceTurn],
+            lastBotSentence: String?,
+            pendingDispatch: PreservedPendingDispatch? = nil,
+            acceptedUserMessageIds: Set<String> = [],
+            settledUserMessageIds: Set<String> = []
+        ) {
+            self.threadId = threadId
+            self.draft = draft
+            self.turns = turns
+            self.lastBotSentence = lastBotSentence
+            self.pendingDispatch = pendingDispatch
+            self.acceptedUserMessageIds = acceptedUserMessageIds
+            self.settledUserMessageIds = settledUserMessageIds
+        }
+    }
+
+    /// Snapshots parked drafts, retry idempotency state, and visible conversation history
+    /// bound to each bot's `threadId` so an engine rebuild never destroys user drafts or
+    /// generates duplicate `commandId`/`messageId` retries.
+    public func exportPreservedBotStates() -> [String: PreservedBotState] {
+        var result: [String: PreservedBotState] = [:]
+        for bot in bots {
+            guard let state = botStates[bot.id] else { continue }
+            let preservedDispatch = state.pendingDispatch.map { pending in
+                PreservedPendingDispatch(
+                    commandId: pending.commandId,
+                    messageId: pending.messageId,
+                    text: pending.text,
+                    expectedRevision: pending.expectedRevision,
+                    committedSegmentCount: pending.committedSegmentCount
+                )
+            }
+            if !state.draft.isEmpty
+                || !state.turns.isEmpty
+                || state.lastBotSentence != nil
+                || preservedDispatch != nil
+                || !state.acceptedUserMessageIds.isEmpty
+                || !state.settledUserMessageIds.isEmpty {
+                result[bot.id] = PreservedBotState(
+                    threadId: bot.threadId,
+                    draft: state.draft,
+                    turns: state.turns,
+                    lastBotSentence: state.lastBotSentence,
+                    pendingDispatch: preservedDispatch,
+                    acceptedUserMessageIds: state.acceptedUserMessageIds,
+                    settledUserMessageIds: state.settledUserMessageIds
+                )
+            }
+        }
+        return result
+    }
+
+    /// Restores previously exported drafts, retry idempotency IDs, and turns ONLY when the
+    /// bot's `threadId` matches the original destination (preventing cross-thread delivery).
+    public func restorePreservedBotStates(_ preserved: [String: PreservedBotState]) {
+        guard !preserved.isEmpty else { return }
+        var restoredAny = false
+        for bot in bots {
+            guard let saved = preserved[bot.id], saved.threadId == bot.threadId else { continue }
+            var state = botStates[bot.id] ?? PerBotState()
+            if !saved.draft.isEmpty {
+                state.draft = saved.draft
+                restoredAny = true
+            }
+            if !saved.turns.isEmpty {
+                state.turns = saved.turns
+                restoredAny = true
+            }
+            if let sentence = saved.lastBotSentence {
+                state.lastBotSentence = sentence
+                restoredAny = true
+            }
+            if let pending = saved.pendingDispatch {
+                state.pendingDispatch = PendingDispatch(
+                    commandId: pending.commandId,
+                    messageId: pending.messageId,
+                    text: pending.text,
+                    expectedRevision: pending.expectedRevision,
+                    committedSegmentCount: pending.committedSegmentCount,
+                    inFlight: false
+                )
+                restoredAny = true
+            }
+            if !saved.acceptedUserMessageIds.isEmpty {
+                state.acceptedUserMessageIds.formUnion(saved.acceptedUserMessageIds)
+                restoredAny = true
+            }
+            if !saved.settledUserMessageIds.isEmpty {
+                state.settledUserMessageIds.formUnion(saved.settledUserMessageIds)
+                restoredAny = true
+            }
+            botStates[bot.id] = state
+        }
+        if restoredAny {
+            publishState()
+        }
+    }
+
     public func updateMaxWords(_ maxWords: Int) {
         config.maxWords = max(1, maxWords)
     }
 
-    public func updateBots(_ newBots: [BotProfile]) {
+    public func updateBots(_ newBots: [BotProfile]) async {
+        let previousById = Dictionary(uniqueKeysWithValues: bots.map { ($0.id, $0) })
+        let previousThreadIds = Set(bots.map(\.threadId))
+        let newThreadIds = Set(newBots.map(\.threadId))
+        let removedThreadIds = previousThreadIds.subtracting(newThreadIds)
+
         self.bots = newBots
-        for bot in newBots where botStates[bot.id] == nil {
-            botStates[bot.id] = PerBotState()
+        for bot in newBots {
+            if let previous = previousById[bot.id], previous.threadId != bot.threadId {
+                // Never carry a draft, pending dispatch, or history across a threadId change.
+                botStates[bot.id] = PerBotState()
+                subscribedThreads.remove(previous.threadId)
+            } else if botStates[bot.id] == nil {
+                botStates[bot.id] = PerBotState()
+            }
+        }
+        let newIds = Set(newBots.map(\.id))
+        for removedId in Array(botStates.keys) where !newIds.contains(removedId) {
+            botStates.removeValue(forKey: removedId)
+        }
+        for oldThreadId in removedThreadIds {
+            subscribedThreads.remove(oldThreadId)
         }
         if let activeBotId, !newBots.contains(where: { $0.id == activeBotId }) {
             self.activeBotId = newBots.first(where: \.pinned)?.id ?? newBots.first?.id
         }
-        if let defaultId = actionButtonDefaultBotId, !newBots.contains(where: { $0.id == defaultId }) {
+        let defaultStillValidPinned: Bool
+        if let defaultId = actionButtonDefaultBotId {
+            let hasAnyPinned = newBots.contains(where: \.pinned)
+            if hasAnyPinned {
+                defaultStillValidPinned = newBots.contains(where: { $0.id == defaultId && $0.pinned })
+            } else {
+                defaultStillValidPinned = newBots.contains(where: { $0.id == defaultId })
+            }
+        } else {
+            defaultStillValidPinned = false
+        }
+        if !defaultStillValidPinned {
             self.actionButtonDefaultBotId = newBots.first(where: \.pinned)?.id ?? newBots.first?.id
         }
         publishState()
+
+        for oldThreadId in removedThreadIds.sorted() {
+            try? await transport.unsubscribeThread(threadId: oldThreadId)
+        }
     }
 
     public func acknowledgeOpenInT3() {

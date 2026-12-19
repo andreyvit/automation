@@ -1572,4 +1572,44 @@ final class T3WebSocketClientTests: XCTestCase {
         XCTAssertLessThanOrEqual(counts.trackedRuns, 200, "Tracked run metadata must remain bounded")
         await client.disconnect()
     }
+
+    func testReconnectSkipsThreadUnsubscribedMidResubscribeLoop() async throws {
+        let socket1 = MockWebSocketConnection()
+        let socket2 = MockWebSocketConnection()
+        let factory = MockWebSocketFactory(steps: [
+            .connection(socket1),
+            .connection(socket2),
+        ])
+        let client = T3WebSocketClient(connectPlanProvider: { self.makeDummyPlan() }, webSocketFactory: factory)
+
+        try await client.connect()
+        _ = try await client.subscribeThread(threadId: "thread-a")
+        _ = try await client.subscribeThread(threadId: "thread-b")
+        let initialDesired = await client.desiredThreadIDs()
+        XCTAssertEqual(initialDesired, ["thread-a", "thread-b"])
+
+        // While reconnect is subscribing "thread-a", unsubscribe "thread-b".
+        // The next iteration MUST recheck desiredSubscriptions and skip "thread-b".
+        await socket2.setOnSend { text in
+            if text.contains("\"thread-a\"") && text.contains("orchestration.subscribeThread") {
+                try await client.unsubscribeThread(threadId: "thread-b")
+            }
+        }
+
+        try await client.reconnectAndResubscribe()
+
+        let sent = await socket2.sentJSONFrames()
+        let subscribedOnReconnect = sent.compactMap { frame -> String? in
+            guard (frame["tag"] as? String) == "orchestration.subscribeThread",
+                  let payload = frame["payload"] as? [String: Any] else {
+                return nil
+            }
+            return payload["threadId"] as? String
+        }
+        XCTAssertEqual(subscribedOnReconnect, ["thread-a"])
+        let finalDesired = await client.desiredThreadIDs()
+        XCTAssertEqual(finalDesired, ["thread-a"])
+
+        await client.disconnect()
+    }
 }

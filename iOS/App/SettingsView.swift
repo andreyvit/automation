@@ -8,6 +8,7 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var showRepairSheet = false
+    @State private var showReenrollSheet = false
     @State private var statusMessage: String?
     @State private var errorMessage: String?
     @State private var isRefreshingPush = false
@@ -27,6 +28,82 @@ struct SettingsView: View {
 
                     Button("Re-pair T3") {
                         showRepairSheet = true
+                    }
+                }
+
+                Section("Server Config") {
+                    LabeledContent("Server", value: enrolledServerHostDisplay)
+                    LabeledContent("Last Synced", value: lastConfigSyncDisplay)
+
+                    if appState.configNeedsReenrollment {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Token invalid — re-enroll with server")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(.orange)
+                                Text("Your existing local config stays active until you re-enroll.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+
+                    if let pending = appState.pendingEnrolledCredentials {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Pending config download")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.orange)
+                            Text(pending.skirosBaseURL)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 2)
+
+                        Button(appState.isEnrolling ? "Downloading…" : "Retry Download Config") {
+                            Task {
+                                statusMessage = nil
+                                errorMessage = nil
+                                do {
+                                    let bundle = try await appState.retryPendingEnrollmentConfigDownload()
+                                    statusMessage = "Downloaded server config (\(bundle.bots.count) bots)."
+                                } catch is CancellationError {
+                                    return
+                                } catch {
+                                    errorMessage = EnrollmentErrorFormatter.message(for: error)
+                                }
+                            }
+                        }
+                        .disabled(appState.isEnrolling)
+
+                        Button("Discard Pending Enrollment", role: .destructive) {
+                            appState.discardPendingEnrollment()
+                        }
+                        .disabled(appState.isEnrolling)
+                    }
+
+                    if let syncError = appState.configSyncError {
+                        Text(syncError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+
+                    Button(appState.isSyncingConfig ? "Syncing Config…" : "Sync Config from Server") {
+                        Task {
+                            statusMessage = nil
+                            errorMessage = nil
+                            let ok = await appState.syncConfigFromServer()
+                            if ok, let count = appState.setupBundle?.bots.count {
+                                statusMessage = "Synced server config (\(count) bot\(count == 1 ? "" : "s"))."
+                            }
+                        }
+                    }
+                    .disabled(appState.isSyncingConfig || !canSyncServerConfig)
+
+                    Button("Re-enroll with OTP Code") {
+                        showReenrollSheet = true
                     }
                 }
 
@@ -206,8 +283,33 @@ struct SettingsView: View {
             .sheet(isPresented: $showRepairSheet) {
                 RepairT3Sheet(appState: appState)
             }
+            .sheet(isPresented: $showReenrollSheet) {
+                ReenrollServerSheet(appState: appState) { bundle in
+                    statusMessage = "Enrolled and synced config (\(bundle.bots.count) bot\(bundle.bots.count == 1 ? "" : "s"))."
+                    errorMessage = nil
+                }
+            }
         }
         .preferredColorScheme(.dark)
+    }
+
+    private var canSyncServerConfig: Bool {
+        guard let bundle = appState.setupBundle else { return false }
+        let hasHost = !bundle.skirosBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasToken = !bundle.skirosToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return hasHost && hasToken
+    }
+
+    private var enrolledServerHostDisplay: String {
+        let host = appState.setupBundle?.skirosBaseURL.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return host.isEmpty ? "Not enrolled" : host
+    }
+
+    private var lastConfigSyncDisplay: String {
+        guard let date = appState.lastConfigSyncDate else {
+            return "Never synced"
+        }
+        return date.formatted(date: .abbreviated, time: .shortened)
     }
 
     private var pushStatusColor: Color {
@@ -351,6 +453,176 @@ private struct RepairT3Sheet: View {
             dismiss()
         } catch {
             errorText = error.localizedDescription
+        }
+    }
+}
+
+private struct ReenrollServerSheet: View {
+    @Bindable var appState: AppState
+    let onEnrolled: (SetupBundle) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var hostText: String
+    @State private var codeText: String = ""
+    @State private var errorText: String?
+    @State private var showScanner = false
+    @State private var stagedLinkConfirmation: MobileEnrollInput?
+
+    init(appState: AppState, onEnrolled: @escaping (SetupBundle) -> Void) {
+        self.appState = appState
+        self.onEnrolled = onEnrolled
+        self._hostText = State(
+            initialValue: appState.pendingEnrolledCredentials?.skirosBaseURL
+                ?? appState.setupBundle?.skirosBaseURL
+                ?? ""
+        )
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let pending = appState.pendingEnrolledCredentials {
+                    Section("Pending Config Download") {
+                        Text("Device token issued for \(pending.skirosBaseURL). Retry downloading config without a new OTP code.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button(appState.isEnrolling ? "Downloading…" : "Retry Download Config") {
+                            Task { await retryPendingDownload() }
+                        }
+                        .disabled(appState.isEnrolling)
+                        Button("Discard Pending Enrollment", role: .destructive) {
+                            appState.discardPendingEnrollment()
+                        }
+                        .disabled(appState.isEnrolling)
+                    }
+                }
+
+                Section("Enrollment Link / QR") {
+                    Button("Scan Enrollment QR") {
+                        showScanner = true
+                    }
+                    .disabled(appState.isEnrolling)
+
+                    Button("Paste Enrollment Link") {
+                        if let raw = UIPasteboard.general.string, !raw.isEmpty {
+                            stageEnrollmentLink(raw)
+                        } else {
+                            errorText = "Clipboard is empty."
+                        }
+                    }
+                    .disabled(appState.isEnrolling)
+                }
+
+                if let staged = stagedLinkConfirmation {
+                    Section("Confirm Host Before Enrolling") {
+                        LabeledContent("Host", value: staged.baseURL.absoluteString)
+                        LabeledContent("Code", value: MobileEnrollmentCode.masked(staged.code))
+                        Button(appState.isEnrolling ? "Enrolling…" : "Confirm & Enroll") {
+                            Task { await enroll(host: staged.baseURL.absoluteString, code: staged.code) }
+                        }
+                        .disabled(appState.isEnrolling)
+                        Button("Cancel Link", role: .cancel) {
+                            stagedLinkConfirmation = nil
+                        }
+                        .disabled(appState.isEnrolling)
+                    }
+                }
+
+                Section("Manual Entry") {
+                    TextField("https://server.example.ts.net:8444", text: $hostText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                    TextField("XXXX-XXXX", text: $codeText)
+                        .font(.system(.body, design: .monospaced))
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                        .onChange(of: codeText) { _, newValue in
+                            let upper = MobileEnrollmentCode.uppercaseASCIIOnly(newValue)
+                            if upper != newValue {
+                                codeText = upper
+                            }
+                        }
+                    Button(appState.isEnrolling ? "Enrolling…" : "Enroll & Download Config") {
+                        Task { await enroll(host: hostText, code: codeText) }
+                    }
+                    .disabled(
+                        appState.isEnrolling
+                            || hostText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || codeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    )
+                }
+
+                if let errorText {
+                    Section {
+                        Text(errorText)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+            .navigationTitle("Re-enroll with Server")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                        .disabled(appState.isEnrolling)
+                }
+            }
+            .sheet(isPresented: $showScanner) {
+                QRScannerSheet(
+                    title: "Scan Enrollment QR",
+                    subtitle: "Scan an enrollment QR from your Automation Server"
+                ) { payload in
+                    stageEnrollmentLink(payload)
+                }
+            }
+            .onDisappear {
+                stagedLinkConfirmation = nil
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private func stageEnrollmentLink(_ raw: String) {
+        errorText = nil
+        do {
+            let parsed = try MobileEnrollInput.parse(urlString: raw)
+            // Keep staged link/QR input strictly separate from manual fields so canceling
+            // link confirmation never leaves the OTP sitting in the manual form.
+            stagedLinkConfirmation = parsed
+        } catch {
+            errorText = EnrollmentErrorFormatter.message(for: error)
+        }
+    }
+
+    private func enroll(host: String, code: String) async {
+        errorText = nil
+        do {
+            let bundle = try await appState.enrollWithServer(host: host, code: code)
+            stagedLinkConfirmation = nil
+            codeText = ""
+            onEnrolled(bundle)
+            dismiss()
+        } catch is CancellationError {
+            return
+        } catch {
+            errorText = EnrollmentErrorFormatter.message(for: error)
+        }
+    }
+
+    private func retryPendingDownload() async {
+        errorText = nil
+        do {
+            let bundle = try await appState.retryPendingEnrollmentConfigDownload()
+            stagedLinkConfirmation = nil
+            codeText = ""
+            onEnrolled(bundle)
+            dismiss()
+        } catch is CancellationError {
+            return
+        } catch {
+            errorText = EnrollmentErrorFormatter.message(for: error)
         }
     }
 }

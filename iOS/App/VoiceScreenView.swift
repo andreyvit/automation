@@ -29,6 +29,10 @@ struct VoiceScreenView: View {
 
     @State private var showSettings = false
     @State private var showControlsSheet = false
+    @State private var isSettingsSheetLive = false
+    @State private var isControlsSheetLive = false
+    @State private var pendingOpenSettingsAfterControlsDismiss = false
+    @State private var activeEnrollmentConfirmation: MobileEnrollInput?
 
     @ScaledMetric(relativeTo: .title2) private var replyFontSize: CGFloat = 24
     @ScaledMetric(relativeTo: .body) private var userFontSize: CGFloat = 16
@@ -48,7 +52,7 @@ struct VoiceScreenView: View {
     }
 
     private var isCoveredBySheet: Bool {
-        showSettings || showControlsSheet
+        showSettings || showControlsSheet || isSettingsSheetLive || isControlsSheetLive || activeEnrollmentConfirmation != nil
     }
 
     private var hasActiveUrgentAlert: Bool {
@@ -187,24 +191,77 @@ struct VoiceScreenView: View {
             }
         }
         #endif
-        .sheet(isPresented: $showControlsSheet) {
+        .sheet(isPresented: $showControlsSheet, onDismiss: {
+            isControlsSheetLive = false
+            if appState.pendingEnrollmentInput != nil {
+                pendingOpenSettingsAfterControlsDismiss = false
+                promotePendingEnrollmentIfReady()
+            } else if pendingOpenSettingsAfterControlsDismiss {
+                pendingOpenSettingsAfterControlsDismiss = false
+                showSettings = true
+            }
+        }) {
             VoiceControlsSheet(
                 appState: appState,
                 overflowBotPills: overflowBotPills,
                 onOpenSettings: {
+                    pendingOpenSettingsAfterControlsDismiss = true
                     showControlsSheet = false
-                    Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 150_000_000)
-                        showSettings = true
-                    }
                 }
             )
+            .onAppear {
+                isControlsSheetLive = true
+            }
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
             .presentationBackground(Color(white: 0.08))
         }
-        .sheet(isPresented: $showSettings) {
+        .sheet(isPresented: $showSettings, onDismiss: {
+            isSettingsSheetLive = false
+            promotePendingEnrollmentIfReady()
+        }) {
             SettingsView(appState: appState)
+                .onAppear {
+                    isSettingsSheetLive = true
+                }
+        }
+        .onAppear {
+            promotePendingEnrollmentIfReady()
+        }
+        .onChange(of: appState.pendingEnrollmentInput) { _, incoming in
+            if incoming != nil {
+                pendingOpenSettingsAfterControlsDismiss = false
+                if showSettings || showControlsSheet || isSettingsSheetLive || isControlsSheetLive {
+                    showSettings = false
+                    showControlsSheet = false
+                } else {
+                    promotePendingEnrollmentIfReady()
+                }
+            } else {
+                activeEnrollmentConfirmation = nil
+            }
+        }
+        .sheet(item: $activeEnrollmentConfirmation, onDismiss: {
+            if activeEnrollmentConfirmation == nil {
+                appState.cancelPendingEnrollmentInput()
+            }
+        }) { pendingInput in
+            EnrollmentConfirmationSheet(
+                appState: appState,
+                input: pendingInput
+            )
+        }
+    }
+
+    private func promotePendingEnrollmentIfReady() {
+        guard !showSettings,
+              !showControlsSheet,
+              !isSettingsSheetLive,
+              !isControlsSheetLive else {
+            return
+        }
+        if let pending = appState.pendingEnrollmentInput, activeEnrollmentConfirmation != pending {
+            activeEnrollmentConfirmation = pending
         }
     }
 
@@ -493,6 +550,13 @@ struct VoiceScreenView: View {
             bannerRow(text: keychainError, tint: Palette.urgentCoral, icon: "exclamationmark.triangle.fill")
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
+        } else if let enrollLinkError = appState.pendingEnrollmentLinkError {
+            bannerRow(text: enrollLinkError, tint: Palette.urgentCoral, icon: "link.badge.plus")
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .onTapGesture {
+                    appState.pendingEnrollmentLinkError = nil
+                }
         } else if let activeError = voiceState.activeError {
             bannerRow(text: activeError, tint: Palette.urgentCoral, icon: "exclamationmark.circle.fill")
                 .padding(.horizontal, 16)
