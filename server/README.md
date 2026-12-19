@@ -1,7 +1,7 @@
 # Automation Server
 
 One Go process connects a private Telegram chat and signed HTTP events to
-T3 on the same machine. No T3 Connect. Native T3 schedules run independently.
+local or remote T3 threads. No T3 Connect. Native T3 schedules run independently.
 The Mac app is a separate build in [mac](../mac/README.md).
 
 ## Local checks
@@ -88,14 +88,17 @@ Use native T3 cron tasks for scheduled work. Their results stay in T3.
 
 1. Confirm that t3-skiros.service serves T3 on 127.0.0.1:3773. Use two
    throwaway chats, Live=false and empty Hooks. Verify both IDs in T3
-   before starting. The `-check` command checks the T3 connection but
-   skips destination lookup, Telegram and Scribe.
+   before starting. The `-check` command reads each configured thread
+   without dispatching. Telegram and Scribe still need separate testing.
    Send made-up text to Chief, switch with /therapy and send a short voice
    note and a photo. Reply to the earlier Chief answer. Check both chats
    in T3 and confirm /where still reports Therapy.
-2. After separate approval, disable the old Chief schedules and retire the
-   old chats. Keep their history on Acrux. Start fresh Chief and Therapy
-   chats in the Skiros Me project and recreate the four Chief schedules there.
+2. Use a bare thread ID for local T3 or `https://host#thread-id` for a
+   remote route. With the service stopped and the binding updated, pass a
+   scoped pairing code from that host on stdin to `-pair -pair-route chief`.
+   Each remote origin uses its own session. A sleeping remote host never
+   receives a fallback through the local route. Normal startup requires
+   local T3 only. Explicit `-check` requires all hosts online.
 3. Pause chat use, confirm no pending jobs, stop the service, update the two
    IDs and set Live to true. Run `-rebind` with the same data directory
    to keep the Telegram offset and webhook receipts while clearing old reply

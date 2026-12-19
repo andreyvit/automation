@@ -195,3 +195,14 @@ func (ws *socket) call(ctx context.Context, method string, payload object, out a
 	}
 	return nil
 }
+
+// CheckThread confirms read access without starting a turn or logging content.
+func (c *Client) CheckThread(ctx context.Context, thread string) error {
+	ws, err := c.connect(ctx)
+	if err != nil {
+		return err
+	}
+	defer ws.CloseNow()
+	_, err = ws.projection(ctx, thread, "runs")
+	return err
+}

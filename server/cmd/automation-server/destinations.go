@@ -1,0 +1,68 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"net/url"
+	"path/filepath"
+	"strings"
+
+	"github.com/andreyvit/automation/server/internal/bridge"
+	"github.com/andreyvit/automation/server/internal/t3"
+)
+
+// Keep the entire destination in the queue binding and mobile receipt.
+// Only the selected client sees the bare thread ID.
+type destination struct {
+	client bridge.Client
+	thread string
+}
+type destinations map[string]destination
+
+func resolve(routes map[string]string, local *t3.Client, data string) (destinations, error) {
+	clients := map[string]*t3.Client{}
+	out := destinations{}
+	for _, target := range routes {
+		if !strings.Contains(target, "://") {
+			if target == "" || strings.Contains(target, "#") {
+				return nil, errors.New("invalid local destination")
+			}
+			out[target] = destination{local, target}
+			continue
+		}
+		base, thread, ok := strings.Cut(target, "#")
+		u, err := url.Parse(base)
+		if !ok || err != nil || u.Scheme != "https" || u.Path != "" || strings.TrimSpace(thread) == "" || strings.Contains(thread, "#") {
+			return nil, errors.New("invalid remote destination")
+		}
+		client := clients[base]
+		if client == nil {
+			file := fmt.Sprintf("session-%x.json", sha256.Sum256([]byte(base)))
+			client, err = t3.New(base, filepath.Join(data, file))
+			if err != nil {
+				return nil, err
+			}
+			clients[base] = client
+		}
+		out[target] = destination{client, thread}
+	}
+	return out, nil
+}
+
+func (d destinations) Submit(ctx context.Context, m bridge.Message) (string, error) {
+	dest, ok := d[m.Thread]
+	if !ok {
+		return "", t3.ErrRejected
+	}
+	m.Thread = dest.thread
+	return dest.client.Submit(ctx, m)
+}
+func (d destinations) Wait(ctx context.Context, target, id string) (bridge.Result, error) {
+	dest, ok := d[target]
+	if !ok {
+		return bridge.Result{}, t3.ErrRejected
+	}
+	return dest.client.Wait(ctx, dest.thread, id)
+}

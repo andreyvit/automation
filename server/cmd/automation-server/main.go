@@ -61,10 +61,14 @@ func main() {
 	configPath := flag.String("config", "/etc/automation-server/config.json", "private config file")
 	data := flag.String("data", "/srv/automation-server/data", "private state directory")
 	pair := flag.Bool("pair", false, "read a pairing token from stdin and exit")
+	pairRoute := flag.String("pair-route", "", "with -pair, select a remote route")
 	check := flag.Bool("check", false, "verify configuration and T3 session without polling Telegram")
 	rebind := flag.Bool("rebind", false, "apply changed routes to drained state and exit")
 	mint := flag.Bool("enroll-code", false, "mint one code from the running service via its private socket")
 	flag.Parse()
+	if *pairRoute != "" && !*pair {
+		log.Fatal("-pair-route requires -pair")
+	}
 	if *mint {
 		if *pair || *check || *rebind {
 			log.Fatal("select only one action")
@@ -79,11 +83,11 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, *configPath, *data, *pair, *check, *rebind); err != nil && !errors.Is(err, context.Canceled) {
+	if err := run(ctx, *configPath, *data, *pair, *check, *rebind, *pairRoute); err != nil && !errors.Is(err, context.Canceled) {
 		log.Fatal(err)
 	}
 }
-func run(ctx context.Context, path, data string, pair, check, rebind bool) error {
+func run(ctx context.Context, path, data string, pair, check, rebind bool, pairRoute string) error {
 	c, err := load(path)
 	if err != nil {
 		return err
@@ -100,22 +104,27 @@ func run(ctx context.Context, path, data string, pair, check, rebind bool) error
 		return err
 	}
 	defer db.Close()
-	if rebind {
-		return c.Bot.Rebind(db)
-	}
+
 	client, err := t3.New(origin, filepath.Join(data, "session.json"))
 	if err != nil {
 		return errors.New("cannot initialize T3 client")
 	}
+	targets, err := resolve(c.Bot.Routes, client, data)
+	if err != nil {
+		return err
+	}
+	if rebind {
+		return c.Bot.Rebind(db)
+	}
 	var phone *mobile.API
 	if c.Mobile != nil {
-		phone, err = mobile.New(db, *c.Mobile, c.Bot.Routes, client)
+		phone, err = mobile.New(db, *c.Mobile, c.Bot.Routes, targets)
 		if err != nil {
 			return err
 		}
 	}
 	tg := telegram.New(c.TelegramToken, c.ScribeKey)
-	service, err := bot.New(c.Bot, db, tg, client)
+	service, err := bot.New(c.Bot, db, tg, targets)
 	if err != nil {
 		return err
 	}
@@ -130,7 +139,15 @@ func run(ctx context.Context, path, data string, pair, check, rebind bool) error
 		}
 		deadline, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		if client.Pair(deadline, strings.TrimSpace(line)) != nil {
+		pairClient := client
+		if pairRoute != "" {
+			dest, ok := targets[c.Bot.Routes[pairRoute]]
+			if !ok || dest.client == client {
+				return errors.New("expected remote route")
+			}
+			pairClient = dest.client.(*t3.Client)
+		}
+		if pairClient.Pair(deadline, strings.TrimSpace(line)) != nil {
 			return errors.New("T3 pairing failed")
 		}
 		return nil
@@ -146,7 +163,15 @@ func run(ctx context.Context, path, data string, pair, check, rebind bool) error
 		return errors.New("T3 handshake failed")
 	}
 	if check {
-		fmt.Println("Configuration and T3 handshake OK")
+		for _, dest := range targets {
+			deadline, stop := context.WithTimeout(ctx, 30*time.Second)
+			err := dest.client.(*t3.Client).CheckThread(deadline, dest.thread)
+			stop()
+			if err != nil {
+				return fmt.Errorf("route read failed: %w", err)
+			}
+		}
+		fmt.Println("Configuration, T3 handshake and route reads OK")
 		return nil
 	}
 	if err := db.Update(func(tx *bolt.Tx) error {
