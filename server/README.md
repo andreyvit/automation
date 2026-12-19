@@ -106,12 +106,22 @@ Use native T3 cron tasks for scheduled work. Their results stay in T3.
 
 The private config can include a `Mobile` object containing the fields in
 [the synthetic bundle](testdata/mobile/config-response.json) **except**
-`skirosToken`. Set the two HTTPS origins, keys, word limit and bot profiles.
+`skirosToken`, `t3BaseURL`, `threadId` and `environmentId`. Set the Skiros HTTPS origin, keys, word limit and bot profiles. Each bot ID must match a Telegram route key.
 Restart after editing. Omit `Mobile` to keep this listener disabled.
 
 Only proxy 127.0.0.1:3885 behind tailnet-only HTTPS on port 8444.
 Leave 3884 private for hooks and status. The phone listener currently
 serves GET /healthz, POST /v1/mobile/enroll and GET /v1/mobile/config.
+
+After enrollment, send a device Bearer token on both bot endpoints.
+POST /v1/mobile/bots/{botID}/messages with commandId, messageId and text.
+Retry with the same three values. A successful response contains an opaque
+runId and queued=true (dispatch behind active work). GET
+/v1/mobile/bots/{botID}/runs/{runId} streams NDJSON. Ignore empty progress
+heartbeats. Reopen the same stream after an early EOF to recover the final
+completed or failed event. The server stores receipt metadata and reads
+answers from T3. Only the submitting installation and original bot can
+read that run. Phone requests never select a T3 thread directly.
 
 Run `automation-server -enroll-code` as the service user on the host.
 It contacts a Unix socket in the private data directory. Treat stdout

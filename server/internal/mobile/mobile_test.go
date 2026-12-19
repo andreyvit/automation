@@ -32,7 +32,11 @@ func setup(t *testing.T) *API {
 	if err = json.Unmarshal([]byte(fixture(t, "config-response")), &b); err != nil {
 		t.Fatal(err)
 	}
-	a, err := New(db, b)
+	routes := map[string]string{}
+	for _, bot := range b.Bots {
+		routes[bot.ID] = "private-" + bot.ID
+	}
+	a, err := New(db, b, routes, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,12 +86,18 @@ func TestSwiftEnrollment(t *testing.T) {
 	if request(a, "POST", enroll, raw, "").Code != 401 {
 		t.Fatal("replay")
 	}
-	restarted, err := New(a.db, a.bundle)
+	restarted, err := New(a.db, a.bundle, a.routes, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	w = request(restarted, "GET", config, "", token)
 	want = decode(t, fixture(t, "config-response"))
+	delete(want, "t3BaseURL")
+	for _, v := range want["bots"].([]any) {
+		bot := v.(map[string]any)
+		delete(bot, "threadId")
+		delete(bot, "environmentId")
+	}
 	want["skirosToken"] = token
 	if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" || !reflect.DeepEqual(decode(t, w.Body.String()), want) {
 		t.Fatal("bundle mismatch")
@@ -172,8 +182,8 @@ func TestMobileIsolation(t *testing.T) {
 func TestInvalidProfile(t *testing.T) {
 	a := setup(t)
 	b := a.bundle
-	b.Bots[1].ThreadID = b.Bots[0].ThreadID
-	if _, err := New(a.db, b); err == nil {
+	a.routes[b.Bots[1].ID] = a.routes[b.Bots[0].ID]
+	if _, err := New(a.db, b, a.routes, nil); err == nil {
 		t.Fatal("duplicate destination accepted")
 	}
 }

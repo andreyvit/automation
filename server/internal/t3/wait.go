@@ -215,9 +215,9 @@ func (c *Client) Wait(ctx context.Context, thread, id string) (bridge.Result, er
 				snapshot = true
 				p = item.Projection
 				// The bounded history can drop a finished run during downtime.
-				// Recover its status without loading unrelated conversation text.
+				// Recover the answer for reconnecting clients. result filters by exact run.
 				if p.Thread.ID == thread && !slices.ContainsFunc(p.Runs, func(r run) bool { return r.ID == id }) {
-					p, err = ws.projection(ctx, thread, "runs")
+					p, err = ws.projection(ctx, thread, "runs", "turnItems")
 					if err != nil {
 						return zero, err
 					}

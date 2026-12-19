@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/andreyvit/automation/server/internal/bridge"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -27,7 +28,6 @@ var devices = []byte("mobile.devices")
 
 // Bundle deliberately excludes the per-installation credential.
 type Bundle struct {
-	T3BaseURL     string       `json:"t3BaseURL"`
 	SkirosBaseURL string       `json:"skirosBaseURL"`
 	ElevenLabsKey string       `json:"elevenLabsKey"`
 	JevKey        string       `json:"jevKey"`
@@ -36,17 +36,17 @@ type Bundle struct {
 }
 
 type BotProfile struct {
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	ThreadID      string `json:"threadId"`
-	EnvironmentID string `json:"environmentId"`
-	VoiceID       string `json:"voiceId"`
-	AccentHex     string `json:"accentHex"`
-	TurnPolicy    string `json:"turnPolicy"`
-	Pinned        bool   `json:"pinned"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	VoiceID    string `json:"voiceId"`
+	AccentHex  string `json:"accentHex"`
+	TurnPolicy string `json:"turnPolicy"`
+	Pinned     bool   `json:"pinned"`
 }
 
 type API struct {
+	client          bridge.Client
+	routes          map[string]string
 	db              *bolt.DB
 	bundle          Bundle
 	now             func() time.Time
@@ -56,25 +56,23 @@ type API struct {
 	failures        int
 }
 
-func New(db *bolt.DB, b Bundle) (*API, error) {
-	for _, s := range []string{b.T3BaseURL, b.SkirosBaseURL} {
-		u, err := url.Parse(s)
-		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.Trim(u.Path, "/") != "" {
-			return nil, errors.New("invalid mobile origin")
-		}
+func New(db *bolt.DB, b Bundle, routes map[string]string, client bridge.Client) (*API, error) {
+	u, err := url.Parse(b.SkirosBaseURL)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.Trim(u.Path, "/") != "" {
+		return nil, errors.New("invalid mobile origin")
 	}
 	if len(b.Bots) == 0 || b.MaxWords <= 0 || b.ElevenLabsKey == "" || b.JevKey == "" {
 		return nil, errors.New("incomplete mobile config")
 	}
-	ids, threads := map[string]bool{}, map[string]bool{}
+	allowed, threads := map[string]string{}, map[string]bool{}
 	for _, bot := range b.Bots {
-		thread := strings.TrimSpace(bot.ThreadID)
-		if bot.ID == "" || strings.TrimSpace(bot.ID) != bot.ID || strings.Contains(bot.ID, "/") || ids[bot.ID] || thread == "" || threads[thread] || strings.TrimSpace(bot.Name) == "" || (bot.TurnPolicy != "brisk" && bot.TurnPolicy != "patient") {
+		thread := routes[bot.ID]
+		if bot.ID == "" || strings.TrimSpace(bot.ID) != bot.ID || strings.Contains(bot.ID, "/") || allowed[bot.ID] != "" || thread == "" || threads[thread] || strings.TrimSpace(bot.Name) == "" || (bot.TurnPolicy != "brisk" && bot.TurnPolicy != "patient") {
 			return nil, errors.New("invalid or duplicate mobile bot")
 		}
-		ids[bot.ID], threads[thread] = true, true
+		allowed[bot.ID], threads[thread] = thread, true
 	}
-	return &API{db: db, bundle: b, now: time.Now}, nil
+	return &API{db: db, routes: allowed, client: client, bundle: b, now: time.Now}, nil
 }
 
 // Mint is called only from the private local socket. Restart discards any OTP.
@@ -111,6 +109,8 @@ func (a *API) Handler() http.Handler {
 	})
 	mux.HandleFunc("POST /v1/mobile/enroll", a.enroll)
 	mux.HandleFunc("GET /v1/mobile/config", a.config)
+	mux.HandleFunc("POST /v1/mobile/bots/{bot}/messages", a.submit)
+	mux.HandleFunc("GET /v1/mobile/bots/{bot}/runs/{run}", a.stream)
 	return mux
 }
 
@@ -176,29 +176,48 @@ func (a *API) redeem(code, id string) (string, int, string, int) {
 	return token, 200, "", 0
 }
 
-func (a *API) config(w http.ResponseWriter, r *http.Request) {
+func (a *API) authenticate(w http.ResponseWriter, r *http.Request) string {
+	device, err := a.lookup(r)
+	if err != nil {
+		fail(w, 500, "storage_error")
+		return ""
+	}
+	if device == "" {
+		fail(w, 401, "invalid_token")
+	}
+	return device
+}
+func (a *API) stillEnrolled(r *http.Request, id string) bool {
+	current, err := a.lookup(r)
+	return err == nil && current == id
+}
+func (a *API) lookup(r *http.Request) (string, error) {
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !ok || len(r.Header.Values("Authorization")) != 1 || len(token) != 64 {
-		fail(w, 401, "invalid_token")
-		return
+		return "", nil
 	}
 	hash := sha256.Sum256([]byte(token))
-	valid := 0
+	var installation string
 	err := a.db.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket(devices)
 		if b == nil {
 			return nil
 		}
-		return b.ForEach(func(_, v []byte) error { valid |= subtle.ConstantTimeCompare(hash[:], v); return nil })
+		return b.ForEach(func(k, v []byte) error {
+			if subtle.ConstantTimeCompare(hash[:], v) == 1 {
+				installation = string(k)
+			}
+			return nil
+		})
 	})
-	if err != nil {
-		fail(w, 500, "storage_error")
+	return installation, err
+}
+
+func (a *API) config(w http.ResponseWriter, r *http.Request) {
+	if a.authenticate(w, r) == "" {
 		return
 	}
-	if valid != 1 {
-		fail(w, 401, "invalid_token")
-		return
-	}
+	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	reply(w, 200, struct {
 		Bundle
 		Token string `json:"skirosToken"`

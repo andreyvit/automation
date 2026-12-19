@@ -577,10 +577,12 @@ func TestRecoverRunOutsideSnapshot(t *testing.T) {
 		p["turnItems"] = []object{answer("later", "unrelated", 1)}
 		w.chunk(snapshot(p))
 		w.expect("orchestration.getThreadProjection")
-		w.success(state(runRecord("run", "completed"), runRecord("later", "completed")))
+		full := state(runRecord("run", "completed"), runRecord("later", "completed"))
+		full["turnItems"] = []object{answer("run", "recovered", 1), answer("later", "unrelated", 2)}
+		w.success(full)
 	})
 	r, err := f.client.Wait(t.Context(), "thread", "run")
-	if err != nil || r.Status != "completed" || r.Text != "" || !strings.HasSuffix(r.Link, "/thread") {
+	if err != nil || r.Status != "completed" || r.Text != "recovered" || !strings.HasSuffix(r.Link, "/thread") {
 		t.Fatal(r, err)
 	}
 }

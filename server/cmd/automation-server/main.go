@@ -100,19 +100,19 @@ func run(ctx context.Context, path, data string, pair, check, rebind bool) error
 		return err
 	}
 	defer db.Close()
-	var phone *mobile.API
-	if c.Mobile != nil {
-		phone, err = mobile.New(db, *c.Mobile)
-		if err != nil {
-			return err
-		}
-	}
 	if rebind {
 		return c.Bot.Rebind(db)
 	}
 	client, err := t3.New(origin, filepath.Join(data, "session.json"))
 	if err != nil {
 		return errors.New("cannot initialize T3 client")
+	}
+	var phone *mobile.API
+	if c.Mobile != nil {
+		phone, err = mobile.New(db, *c.Mobile, c.Bot.Routes, client)
+		if err != nil {
+			return err
+		}
 	}
 	tg := telegram.New(c.TelegramToken, c.ScribeKey)
 	service, err := bot.New(c.Bot, db, tg, client)
