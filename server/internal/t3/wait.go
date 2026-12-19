@@ -17,6 +17,7 @@ type run struct {
 }
 
 type turnItem struct {
+	MessageID                                                          string
 	Type, ThreadID, RunID, ParentItemID, Text, Phase, Status, Delivery string
 	Streaming                                                          bool
 	Ordinal                                                            int64
@@ -25,6 +26,7 @@ type turnItem struct {
 type runtimeRequest struct{ NodeID, Status, Kind string }
 
 type projection struct {
+	Messages        []transcriptMessage
 	Thread          struct{ ID string }
 	Runs            []run
 	Nodes           []struct{ ID, ThreadID, RunID string }

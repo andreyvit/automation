@@ -45,6 +45,7 @@ type BotProfile struct {
 }
 
 type API struct {
+	signal          stateSignal
 	client          bridge.Client
 	routes          map[string]string
 	db              *bolt.DB
@@ -109,6 +110,9 @@ func (a *API) Handler() http.Handler {
 	})
 	mux.HandleFunc("POST /v1/mobile/enroll", a.enroll)
 	mux.HandleFunc("GET /v1/mobile/config", a.config)
+	mux.HandleFunc("GET /v1/mobile/state", a.watch)
+	mux.HandleFunc("PATCH /v1/mobile/state", a.patch)
+	mux.HandleFunc("GET /v1/mobile/bots/{bot}/messages", a.history)
 	mux.HandleFunc("POST /v1/mobile/bots/{bot}/messages", a.submit)
 	mux.HandleFunc("GET /v1/mobile/bots/{bot}/runs/{run}", a.stream)
 	return mux

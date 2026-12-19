@@ -66,3 +66,11 @@ func (d destinations) Wait(ctx context.Context, target, id string) (bridge.Resul
 	}
 	return dest.client.Wait(ctx, dest.thread, id)
 }
+
+func (d destinations) History(ctx context.Context, target string) ([]bridge.HistoryMessage, error) {
+	reader, ok := d[target].client.(bridge.HistoryReader)
+	if !ok {
+		return nil, t3.ErrRejected
+	}
+	return reader.History(ctx, d[target].thread)
+}

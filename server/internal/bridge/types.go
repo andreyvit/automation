@@ -25,3 +25,13 @@ type Client interface {
 	Submit(context.Context, Message) (runID string, err error)
 	Wait(ctx context.Context, thread, runID string) (Result, error)
 }
+
+type HistoryMessage struct {
+	ID        string `json:"id"`
+	Role      string `json:"role"`
+	Text      string `json:"text"`
+	CreatedAt string `json:"createdAt"`
+}
+type HistoryReader interface {
+	History(context.Context, string) ([]HistoryMessage, error)
+}

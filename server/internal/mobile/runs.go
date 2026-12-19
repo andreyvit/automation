@@ -194,3 +194,32 @@ func (a *API) stream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 }
+
+func (a *API) history(w http.ResponseWriter, r *http.Request) {
+	device := a.authenticate(w, r)
+	if device == "" {
+		return
+	}
+	target := a.routes[r.PathValue("bot")]
+	if target == "" {
+		fail(w, 404, "unknown_bot")
+		return
+	}
+	reader, ok := a.client.(bridge.HistoryReader)
+	if !ok {
+		fail(w, 503, "history_unavailable")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	defer cancel()
+	msgs, err := reader.History(ctx, target)
+	if err != nil {
+		fail(w, 503, "history_unavailable")
+		return
+	}
+	if !a.stillEnrolled(r, device) {
+		fail(w, 401, "invalid_token")
+		return
+	}
+	reply(w, 200, map[string]any{"messages": msgs})
+}

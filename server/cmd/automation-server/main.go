@@ -65,7 +65,17 @@ func main() {
 	check := flag.Bool("check", false, "verify configuration and T3 session without polling Telegram")
 	rebind := flag.Bool("rebind", false, "apply changed routes to drained state and exit")
 	mint := flag.Bool("enroll-code", false, "mint one code from the running service via its private socket")
+	mcpMode := flag.Bool("mobile-mcp", false, "run the trusted Mobile controls MCP on stdio")
 	flag.Parse()
+	if *mcpMode {
+		if *pair || *check || *rebind || *mint || *pairRoute != "" {
+			log.Fatal("select only one action")
+		}
+		if err := mobile.RunMCP(context.Background(), filepath.Join(*data, "control.sock")); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if *pairRoute != "" && !*pair {
 		log.Fatal("-pair-route requires -pair")
 	}
@@ -225,7 +235,7 @@ func serve(parent context.Context, service *bot.Service, h http.Handler, token s
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	srv := &http.Server{Handler: routes(service, h, token), ReadTimeout: 10 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: time.Minute, BaseContext: func(net.Listener) context.Context { return ctx }}
-	result := make(chan error, 4)
+	result := make(chan error, 5)
 	var wg sync.WaitGroup
 	if phone != nil {
 		listener, err := net.Listen("tcp", "127.0.0.1:3885")
@@ -243,11 +253,21 @@ func serve(parent context.Context, service *bot.Service, h http.Handler, token s
 			return err
 		}
 		defer local.Close()
+		controlPath := filepath.Join(data, "control.sock")
+		if err := os.Remove(controlPath); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		control, err := net.Listen("unix", controlPath)
+		if err != nil {
+			return err
+		}
+		defer control.Close()
+		wg.Go(func() { result <- phone.ServeControl(control) })
 		mobileServer := &http.Server{Handler: phone.Handler(), ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: time.Minute}
 		defer mobileServer.Close()
 		wg.Go(func() { result <- mobileServer.Serve(listener) })
 		wg.Go(func() { result <- mintLoop(local, phone) })
-		context.AfterFunc(ctx, func() { local.Close(); mobileServer.Close() })
+		context.AfterFunc(ctx, func() { control.Close(); local.Close(); mobileServer.Close() })
 	}
 	wg.Go(func() { result <- srv.Serve(l) })
 	wg.Go(func() { result <- service.Run(ctx) })
