@@ -21,6 +21,7 @@ var conflict = errors.New("command reused")
 
 // Keep only the binding and a fingerprint. T3 owns the conversation text.
 type receipt struct {
+	AllowNavigation                             bool
 	Start                                       time.Time
 	PhotoRequested                              bool
 	MessageHash                                 string
@@ -77,7 +78,7 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request) {
 	// Reserve before dispatch so an ambiguous send can only be retried with the
 	// same content and destination. Concurrent attempts share T3's command ID.
 	key := digest(device, input.CommandID)
-	rec := receipt{PhotoRequested: bot == "chief" && bridge.WantsPhotos(input.Text), Start: a.now().UTC(), MessageHash: digest(input.MessageID), AllowOpen: bridge.WantsLink(input.Text), Installation: device, Bot: bot, Thread: thread, Fingerprint: digest(input.MessageID, input.Text)}
+	rec := receipt{AllowNavigation: bridge.WantsNavigation(input.Text), PhotoRequested: bot == "chief" && bridge.WantsPhotos(input.Text), Start: a.now().UTC(), MessageHash: digest(input.MessageID), AllowOpen: bridge.WantsLink(input.Text), Installation: device, Bot: bot, Thread: thread, Fingerprint: digest(input.MessageID, input.Text)}
 	err := a.db.Update(func(tx *bolt.Tx) error {
 		old, err := loadReceipt(tx, key)
 		if err != nil {
@@ -90,6 +91,7 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request) {
 		rec.Start, rec.MessageHash = old.Start, old.MessageHash
 		rec.Run = old.Run
 		rec.AllowOpen = old.AllowOpen
+		rec.AllowNavigation = old.AllowNavigation
 		if old != rec {
 			return conflict
 		}
@@ -127,19 +129,23 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request) {
 }
 
 type event struct {
-	OpenURL string `json:"openURL,omitempty"`
-	Type    string `json:"type"`
-	Text    string `json:"text"`
+	Navigation *bridge.Navigation `json:"navigation,omitempty"`
+	OpenURL    string             `json:"openURL,omitempty"`
+	Type       string             `json:"type"`
+	Text       string             `json:"text"`
 }
 
-func terminal(result bridge.Result, allowOpen bool) event {
-	if !allowOpen || !bridge.SafeLink(result.OpenURL) {
+func terminal(result bridge.Result, rec receipt) event {
+	if !rec.AllowNavigation || !result.Navigation.Valid() {
+		result.Navigation = nil
+	}
+	if rec.AllowNavigation || !rec.AllowOpen || !bridge.SafeLink(result.OpenURL) {
 		result.OpenURL = ""
 	}
 	switch result.Status {
 	case "completed":
-		if result.Text != "" || result.OpenURL != "" {
-			return event{Type: "completed", Text: result.Text, OpenURL: result.OpenURL}
+		if result.Navigation != nil || result.Text != "" || result.OpenURL != "" {
+			return event{Navigation: result.Navigation, Type: "completed", Text: result.Text, OpenURL: result.OpenURL}
 		}
 		return event{Type: "failed", Text: "No answer is available for this run."}
 	case "needs_input":
@@ -194,7 +200,7 @@ func (a *API) stream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.record(rec, key, result.Status, result.Text)
-		done <- terminal(result, rec.AllowOpen)
+		done <- terminal(result, rec)
 	}()
 	tick := time.NewTicker(8 * time.Second)
 	defer tick.Stop()

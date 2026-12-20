@@ -122,7 +122,7 @@ func (p projection) result(thread, id string) (bridge.Result, error) {
 			}
 		}
 		result.Text = best.Text
-		result.OpenURL = p.openURL(thread, id)
+		result.OpenURL, result.Navigation = p.actions(thread, id)
 	}
 	return result, nil
 }

@@ -99,3 +99,36 @@ func TestVoiceOpenStream(t *testing.T) {
 		}
 	}
 }
+
+func TestNavigationTerminal(t *testing.T) {
+	r := bridge.Result{Status: "completed", Text: "answer", OpenURL: "https://example.org", Navigation: &bridge.Navigation{Latitude: 90, Longitude: -180}}
+	for _, tag := range []string{"voice_mode", "mobile_voice"} {
+		h := "<" + tag + ">\nNavigate to a place\n</" + tag + ">\n\n"
+		for _, body := range []string{"Navigate to the airport", "Please start Yandex Navigator to the airport", "Построй маршрут домой", "Проложи мне маршрут до вокзала"} {
+			e := terminal(r, receipt{AllowOpen: true, AllowNavigation: bridge.WantsNavigation(h + body)})
+			b, _ := json.Marshal(e)
+			if e.OpenURL != "" || !strings.Contains(string(b), `"navigation":{"latitude":90,"longitude":-180}`) {
+				t.Fatal(body)
+			}
+		}
+		for _, body := range []string{"Open the link", "Не строй маршрут", "Don't navigate home", "How far is it?", "Please navigate to the park. Cancel."} {
+			if bridge.WantsNavigation(h + body) {
+				t.Fatal(body)
+			}
+		}
+	}
+	if bridge.WantsNavigation("Navigate home") || terminal(r, receipt{}).Navigation != nil {
+		t.Fatal("missing explicit request")
+	}
+	r.Status = "interrupted"
+	if terminal(r, receipt{AllowNavigation: true}).Navigation != nil {
+		t.Fatal("interrupted")
+	}
+}
+
+func TestNoWebFallback(t *testing.T) {
+	r := bridge.Result{Status: "completed", Text: "unavailable", OpenURL: "https://example.org"}
+	if terminal(r, receipt{AllowNavigation: true, AllowOpen: true}).OpenURL != "" {
+		t.Fatal("unexpected navigation fallback")
+	}
+}
