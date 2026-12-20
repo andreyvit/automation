@@ -46,6 +46,8 @@ type BotProfile struct {
 
 type API struct {
 	signal          stateSignal
+	dir             string
+	photos          photoRelay
 	client          bridge.Client
 	routes          map[string]string
 	db              *bolt.DB
@@ -108,6 +110,8 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, 200, map[string]string{"status": "ok", "time": a.now().UTC().Format(time.RFC3339)})
 	})
+	mux.HandleFunc("GET /v1/mobile/photo-requests", a.pollPhotos)
+	mux.HandleFunc("POST /v1/mobile/photo-replies", a.replyPhotos)
 	mux.HandleFunc("POST /v1/mobile/enroll", a.enroll)
 	mux.HandleFunc("GET /v1/mobile/config", a.config)
 	mux.HandleFunc("GET /v1/mobile/state", a.watch)

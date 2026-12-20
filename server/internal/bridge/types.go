@@ -36,3 +36,12 @@ type HistoryMessage struct {
 type HistoryReader interface {
 	History(context.Context, string) ([]HistoryMessage, error)
 }
+type PhotoCall struct {
+	RunKey   string `json:"runKey"`
+	AssetID  string `json:"assetId,omitempty"`
+	Limit    int    `json:"limit,omitempty"`
+	MaxPixel int    `json:"maxPixel,omitempty"`
+}
+type PhotoVerifier interface {
+	PhotoActive(context.Context, string, string, PhotoCall) bool
+}

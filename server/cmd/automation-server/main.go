@@ -235,7 +235,7 @@ func serve(parent context.Context, service *bot.Service, h http.Handler, token s
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	srv := &http.Server{Handler: routes(service, h, token), ReadTimeout: 10 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: time.Minute, BaseContext: func(net.Listener) context.Context { return ctx }}
-	result := make(chan error, 5)
+	result := make(chan error, 6)
 	var wg sync.WaitGroup
 	if phone != nil {
 		listener, err := net.Listen("tcp", "127.0.0.1:3885")
@@ -263,6 +263,20 @@ func serve(parent context.Context, service *bot.Service, h http.Handler, token s
 		}
 		defer control.Close()
 		wg.Go(func() { result <- phone.ServeControl(control) })
+		if err := phone.Diagnostics(data); err != nil {
+			return err
+		}
+		photoPath := filepath.Join(data, "photos.sock")
+		if err := os.Remove(photoPath); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		photos, err := net.Listen("unix", photoPath)
+		if err != nil {
+			return err
+		}
+		defer photos.Close()
+		context.AfterFunc(ctx, func() { photos.Close() })
+		wg.Go(func() { result <- phone.ServePhotos(photos) })
 		mobileServer := &http.Server{Handler: phone.Handler(), ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: time.Minute}
 		defer mobileServer.Close()
 		wg.Go(func() { result <- mobileServer.Serve(listener) })

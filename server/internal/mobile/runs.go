@@ -21,6 +21,9 @@ var conflict = errors.New("command reused")
 
 // Keep only the binding and a fingerprint. T3 owns the conversation text.
 type receipt struct {
+	Start                                       time.Time
+	PhotoVoice                                  bool
+	MessageHash                                 string
 	Installation, Bot, Thread, Fingerprint, Run string
 	AllowOpen                                   bool
 }
@@ -74,7 +77,8 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request) {
 	// Reserve before dispatch so an ambiguous send can only be retried with the
 	// same content and destination. Concurrent attempts share T3's command ID.
 	key := digest(device, input.CommandID)
-	rec := receipt{AllowOpen: bridge.WantsLink(input.Text), Installation: device, Bot: bot, Thread: thread, Fingerprint: digest(input.MessageID, input.Text)}
+	_, isVoice := bridge.VoiceBody(input.Text)
+	rec := receipt{PhotoVoice: isVoice && bot == "chief", Start: a.now().UTC(), MessageHash: digest(input.MessageID), AllowOpen: bridge.WantsLink(input.Text), Installation: device, Bot: bot, Thread: thread, Fingerprint: digest(input.MessageID, input.Text)}
 	err := a.db.Update(func(tx *bolt.Tx) error {
 		old, err := loadReceipt(tx, key)
 		if err != nil {
@@ -83,6 +87,8 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request) {
 		if old.Installation == "" {
 			return saveReceipt(tx, key, rec)
 		}
+		rec.PhotoVoice = old.PhotoVoice
+		rec.Start, rec.MessageHash = old.Start, old.MessageHash
 		rec.Run = old.Run
 		rec.AllowOpen = old.AllowOpen
 		if old != rec {
@@ -99,10 +105,16 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if rec.Run == "" {
+		body, voice := bridge.VoiceBody(input.Text)
+		a.record(rec, key, "submit", body)
+		if voice && rec.PhotoVoice {
+			input.Text = strings.Replace(input.Text, ">\n", ">\nFor explicit iPhone photo requests only, pass this turn’s runKey "+key+" to mobile_recent_photos or mobile_get_photo. Never repeat it or use a previous key.\n", 1)
+		}
 		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 		defer cancel()
 		run, err := a.client.Submit(ctx, bridge.Message{ID: "mobile:" + key, Thread: thread, Text: input.Text})
 		if err != nil || run == "" {
+			a.record(rec, key, "dispatch_unavailable", "")
 			fail(w, 503, "dispatch_unavailable")
 			return
 		}
@@ -178,9 +190,11 @@ func (a *API) stream(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		result, err := a.client.Wait(ctx, rec.Thread, rec.Run)
 		if err != nil {
+			a.record(rec, key, "wait_unavailable", "")
 			done <- event{}
 			return
 		}
+		a.record(rec, key, result.Status, result.Text)
 		done <- terminal(result, rec.AllowOpen)
 	}()
 	tick := time.NewTicker(8 * time.Second)
