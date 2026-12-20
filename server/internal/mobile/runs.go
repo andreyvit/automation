@@ -20,7 +20,10 @@ var receipts = []byte("mobile.runs")
 var conflict = errors.New("command reused")
 
 // Keep only the binding and a fingerprint. T3 owns the conversation text.
-type receipt struct{ Installation, Bot, Thread, Fingerprint, Run string }
+type receipt struct {
+	Installation, Bot, Thread, Fingerprint, Run string
+	AllowOpen                                   bool
+}
 
 func digest(fields ...string) string {
 	b, _ := json.Marshal(fields)
@@ -71,7 +74,7 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request) {
 	// Reserve before dispatch so an ambiguous send can only be retried with the
 	// same content and destination. Concurrent attempts share T3's command ID.
 	key := digest(device, input.CommandID)
-	rec := receipt{Installation: device, Bot: bot, Thread: thread, Fingerprint: digest(input.MessageID, input.Text)}
+	rec := receipt{AllowOpen: bridge.WantsLink(input.Text), Installation: device, Bot: bot, Thread: thread, Fingerprint: digest(input.MessageID, input.Text)}
 	err := a.db.Update(func(tx *bolt.Tx) error {
 		old, err := loadReceipt(tx, key)
 		if err != nil {
@@ -81,6 +84,7 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request) {
 			return saveReceipt(tx, key, rec)
 		}
 		rec.Run = old.Run
+		rec.AllowOpen = old.AllowOpen
 		if old != rec {
 			return conflict
 		}
@@ -112,23 +116,27 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request) {
 }
 
 type event struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+	OpenURL string `json:"openURL,omitempty"`
+	Type    string `json:"type"`
+	Text    string `json:"text"`
 }
 
-func terminal(result bridge.Result) event {
+func terminal(result bridge.Result, allowOpen bool) event {
+	if !allowOpen || !bridge.SafeLink(result.OpenURL) {
+		result.OpenURL = ""
+	}
 	switch result.Status {
 	case "completed":
-		if result.Text != "" {
-			return event{"completed", result.Text}
+		if result.Text != "" || result.OpenURL != "" {
+			return event{Type: "completed", Text: result.Text, OpenURL: result.OpenURL}
 		}
-		return event{"failed", "No answer is available for this run."}
+		return event{Type: "failed", Text: "No answer is available for this run."}
 	case "needs_input":
-		return event{"failed", "This bot needs input or approval in T3."}
+		return event{Type: "failed", Text: "This bot needs input or approval in T3."}
 	case "interrupted":
-		return event{"failed", "This run was interrupted."}
+		return event{Type: "failed", Text: "This run was interrupted."}
 	default:
-		return event{"failed", "The bot could not complete this request."}
+		return event{Type: "failed", Text: "The bot could not complete this request."}
 	}
 }
 
@@ -159,7 +167,7 @@ func (a *API) stream(w http.ResponseWriter, r *http.Request) {
 		_ = ctl.SetWriteDeadline(time.Now().Add(15 * time.Second))
 		return json.NewEncoder(w).Encode(e) == nil && ctl.Flush() == nil
 	}
-	if !send(event{"progress", ""}) {
+	if !send(event{Type: "progress"}) {
 		return
 	}
 	// A new subscription begins with a snapshot, including an already finished
@@ -173,7 +181,7 @@ func (a *API) stream(w http.ResponseWriter, r *http.Request) {
 			done <- event{}
 			return
 		}
-		done <- terminal(result)
+		done <- terminal(result, rec.AllowOpen)
 	}()
 	tick := time.NewTicker(8 * time.Second)
 	defer tick.Stop()
@@ -188,7 +196,7 @@ func (a *API) stream(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		case <-tick.C:
-			if !a.stillEnrolled(r, device) || !send(event{"progress", ""}) {
+			if !a.stillEnrolled(r, device) || !send(event{Type: "progress"}) {
 				return
 			}
 		}

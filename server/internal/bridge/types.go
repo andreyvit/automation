@@ -15,9 +15,10 @@ type Message struct {
 	Photos []Photo
 }
 type Result struct {
-	Text   string
-	Status string // completed, failed, interrupted, needs_input
-	Link   string
+	OpenURL string
+	Text    string
+	Status  string // completed, failed, interrupted, needs_input
+	Link    string
 }
 
 // Client separates durable acceptance from waiting for a run to finish.

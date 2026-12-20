@@ -17,6 +17,8 @@ type run struct {
 }
 
 type turnItem struct {
+	ToolName                                                           string
+	Input                                                              json.RawMessage
 	MessageID                                                          string
 	Type, ThreadID, RunID, ParentItemID, Text, Phase, Status, Delivery string
 	Streaming                                                          bool
@@ -120,6 +122,7 @@ func (p projection) result(thread, id string) (bridge.Result, error) {
 			}
 		}
 		result.Text = best.Text
+		result.OpenURL = p.openURL(thread, id)
 	}
 	return result, nil
 }

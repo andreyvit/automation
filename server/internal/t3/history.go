@@ -32,12 +32,8 @@ func (c *Client) History(ctx context.Context, thread string) ([]bridge.HistoryMe
 }
 
 func stripVoice(text string) string {
-	if strings.HasPrefix(text, "<voice_mode>\nReply for eyes-free listening.") {
-		if _, body, ok := strings.Cut(text, "\n</voice_mode>\n\n"); ok {
-			return strings.TrimSpace(body)
-		}
-	}
-	return strings.TrimSpace(text)
+	body, _ := bridge.VoiceBody(text)
+	return strings.TrimSpace(body)
 }
 
 func (p projection) history() []bridge.HistoryMessage {

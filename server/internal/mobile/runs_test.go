@@ -22,7 +22,7 @@ func (f *fakeClient) Wait(_ context.Context, thread, id string) (bridge.Result, 
 	if thread != "private-planner" || id != "hidden-run" {
 		return bridge.Result{Status: "failed"}, nil
 	}
-	return bridge.Result{Status: "completed", Text: "hello\nworld", Link: "private-link"}, nil
+	return bridge.Result{Status: "completed", Text: "hello\nworld", OpenURL: "https://example.org", Link: "private-link"}, nil
 }
 func TestMessageRouting(t *testing.T) {
 	a := setup(t)
@@ -67,7 +67,7 @@ func TestMessageRouting(t *testing.T) {
 		}
 		var progress, final event
 		d := json.NewDecoder(w.Body)
-		if d.Decode(&progress) != nil || progress.Type != "progress" || d.Decode(&final) != nil || final != (event{"completed", "hello\nworld"}) {
+		if d.Decode(&progress) != nil || progress.Type != "progress" || d.Decode(&final) != nil || final != (event{Type: "completed", Text: "hello\nworld"}) {
 			t.Fatal("missing terminal")
 		}
 	}
@@ -80,5 +80,22 @@ func TestMessageRouting(t *testing.T) {
 	}
 	if s, _ := post(body, token); s != 409 {
 		t.Fatal("rerouted retry")
+	}
+}
+
+func TestVoiceOpenStream(t *testing.T) {
+	a := setup(t)
+	a.client = &fakeClient{}
+	a.Mint()
+	token, _, _, _ := a.redeem(a.code, "phone")
+	const path = "/v1/mobile/bots/planner/"
+	w := request(a, "POST", path+"messages", `{"commandId":"open","messageId":"x","text":"<mobile_voice>\nInstructions\n</mobile_voice>\n\nOpen the link"}`, token)
+	stream := path + "runs/" + decode(t, w.Body.String())["runId"].(string)
+	for range 2 {
+		d := json.NewDecoder(request(a, "GET", stream, "", token).Body)
+		var start, end event
+		if d.Decode(&start) != nil || start.OpenURL != "" || d.Decode(&end) != nil || end.Type != "completed" || end.OpenURL != "https://example.org" {
+			t.Fatal("bad navigation stream")
+		}
 	}
 }
