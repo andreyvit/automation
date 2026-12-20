@@ -47,3 +47,12 @@ func WantsLink(text string) bool {
 	body, voice := VoiceBody(text)
 	return voice && openRequest.MatchString(body) && !negative.MatchString(body)
 }
+
+// Only the user's current spoken request can enable the phone relay.
+// A mention in a wrapper, a quote or a retrieved page is insufficient.
+var photoRequest = regexp.MustCompile(`(?i)^(?:(?:please|can you|could you|would you|пожалуйста|можешь|можете)[, ]+)*(?:show|look at|check|find|read|inspect|analy[sz]e|describe|fetch|get|pull up|open|take a look at|what(?:'s| is) (?:in|on)|покажи|посмотри|глянь|найди|открой|прочитай|проверь|опиши|что на)[ ,:]+[^.!?\n]{0,100}(?:\b(?:photos?|pictures?|screenshots?|camera roll|images?|pics?)\b|фото[а-яё]*|сним[а-яё]*|скрин[а-яё]*|картин[а-яё]*)`)
+
+func WantsPhotos(text string) bool {
+	body, ok := VoiceBody(text)
+	return ok && photoRequest.MatchString(body) && !negative.MatchString(body) && !strings.ContainsAny(body, "\"«»“”")
+}

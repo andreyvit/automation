@@ -77,8 +77,7 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request) {
 	// Reserve before dispatch so an ambiguous send can only be retried with the
 	// same content and destination. Concurrent attempts share T3's command ID.
 	key := digest(device, input.CommandID)
-	_, isVoice := bridge.VoiceBody(input.Text)
-	rec := receipt{PhotoVoice: isVoice && bot == "chief", Start: a.now().UTC(), MessageHash: digest(input.MessageID), AllowOpen: bridge.WantsLink(input.Text), Installation: device, Bot: bot, Thread: thread, Fingerprint: digest(input.MessageID, input.Text)}
+	rec := receipt{PhotoVoice: bot == "chief" && bridge.WantsPhotos(input.Text), Start: a.now().UTC(), MessageHash: digest(input.MessageID), AllowOpen: bridge.WantsLink(input.Text), Installation: device, Bot: bot, Thread: thread, Fingerprint: digest(input.MessageID, input.Text)}
 	err := a.db.Update(func(tx *bolt.Tx) error {
 		old, err := loadReceipt(tx, key)
 		if err != nil {
