@@ -50,7 +50,7 @@ func (a *API) chief(key string) (rec receipt, ok bool) {
 		return
 	}
 	err := a.db.View(func(tx *bolt.Tx) error { var err error; rec, err = loadReceipt(tx, key); return err })
-	return rec, err == nil && rec.Bot == "chief" && rec.Thread == a.routes["chief"] && rec.Run != "" && rec.PhotoVoice
+	return rec, err == nil && rec.Bot == "chief" && rec.Thread == a.routes["chief"] && rec.Run != "" && rec.PhotoRequested
 }
 
 func (a *API) pollPhotos(w http.ResponseWriter, r *http.Request) {

@@ -22,7 +22,7 @@ var conflict = errors.New("command reused")
 // Keep only the binding and a fingerprint. T3 owns the conversation text.
 type receipt struct {
 	Start                                       time.Time
-	PhotoVoice                                  bool
+	PhotoRequested                              bool
 	MessageHash                                 string
 	Installation, Bot, Thread, Fingerprint, Run string
 	AllowOpen                                   bool
@@ -77,7 +77,7 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request) {
 	// Reserve before dispatch so an ambiguous send can only be retried with the
 	// same content and destination. Concurrent attempts share T3's command ID.
 	key := digest(device, input.CommandID)
-	rec := receipt{PhotoVoice: bot == "chief" && bridge.WantsPhotos(input.Text), Start: a.now().UTC(), MessageHash: digest(input.MessageID), AllowOpen: bridge.WantsLink(input.Text), Installation: device, Bot: bot, Thread: thread, Fingerprint: digest(input.MessageID, input.Text)}
+	rec := receipt{PhotoRequested: bot == "chief" && bridge.WantsPhotos(input.Text), Start: a.now().UTC(), MessageHash: digest(input.MessageID), AllowOpen: bridge.WantsLink(input.Text), Installation: device, Bot: bot, Thread: thread, Fingerprint: digest(input.MessageID, input.Text)}
 	err := a.db.Update(func(tx *bolt.Tx) error {
 		old, err := loadReceipt(tx, key)
 		if err != nil {
@@ -86,7 +86,7 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request) {
 		if old.Installation == "" {
 			return saveReceipt(tx, key, rec)
 		}
-		rec.PhotoVoice = old.PhotoVoice
+		rec.PhotoRequested = old.PhotoRequested
 		rec.Start, rec.MessageHash = old.Start, old.MessageHash
 		rec.Run = old.Run
 		rec.AllowOpen = old.AllowOpen
@@ -106,7 +106,7 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request) {
 	if rec.Run == "" {
 		body, voice := bridge.VoiceBody(input.Text)
 		a.record(rec, key, "submit", body)
-		if voice && rec.PhotoVoice {
+		if voice && rec.PhotoRequested {
 			input.Text = strings.Replace(input.Text, ">\n", ">\nFor explicit iPhone photo requests only, pass this turn’s runKey "+key+" to mobile_recent_photos or mobile_get_photo. Never repeat it or use a previous key.\n", 1)
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
