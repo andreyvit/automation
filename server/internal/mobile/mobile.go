@@ -45,6 +45,7 @@ type BotProfile struct {
 }
 
 type API struct {
+	healthMu        sync.Mutex
 	push            pushService
 	signal          stateSignal
 	dir             string
@@ -108,6 +109,7 @@ func fail(w http.ResponseWriter, status int, code string) {
 
 func (a *API) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("PUT /v1/health/days/{day}", a.putHealthDay)
 	mux.HandleFunc("PUT /v1/mobile/devices/{id}", a.registerPush)
 	mux.HandleFunc("POST /v1/mobile/alerts", a.alert)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
