@@ -30,6 +30,7 @@ import (
 )
 
 type config struct {
+	MobileRoutes                          map[string]string // Additional private destinations, never Telegram commands.
 	Mobile                                *mobile.Bundle
 	Bot                                   bot.Config
 	TelegramToken, ScribeKey, StatusToken string
@@ -119,7 +120,11 @@ func run(ctx context.Context, path, data string, pair, check, rebind bool, pairR
 	if err != nil {
 		return errors.New("cannot initialize T3 client")
 	}
-	targets, err := resolve(c.Bot.Routes, client, data)
+	routes, err := c.destinations()
+	if err != nil {
+		return err
+	}
+	targets, err := resolve(routes, client, data)
 	if err != nil {
 		return err
 	}
@@ -128,7 +133,7 @@ func run(ctx context.Context, path, data string, pair, check, rebind bool, pairR
 	}
 	var phone *mobile.API
 	if c.Mobile != nil {
-		phone, err = mobile.New(db, *c.Mobile, c.Bot.Routes, targets)
+		phone, err = mobile.New(db, *c.Mobile, routes, targets)
 		if err != nil {
 			return err
 		}
@@ -151,7 +156,7 @@ func run(ctx context.Context, path, data string, pair, check, rebind bool, pairR
 		defer cancel()
 		pairClient := client
 		if pairRoute != "" {
-			dest, ok := targets[c.Bot.Routes[pairRoute]]
+			dest, ok := targets[routes[pairRoute]]
 			if !ok || dest.client == client {
 				return errors.New("expected remote route")
 			}

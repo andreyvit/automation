@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/andreyvit/automation/server/internal/bridge"
+	"github.com/andreyvit/automation/server/internal/mobile"
 	"github.com/andreyvit/automation/server/internal/t3"
 )
 
@@ -51,5 +52,28 @@ func TestSplitDestinations(t *testing.T) {
 		if _, err := resolve(map[string]string{"chief": target}, local, t.TempDir()); err == nil {
 			t.Fatal("invalid destination accepted")
 		}
+	}
+}
+
+func TestMobileOnlyRoutes(t *testing.T) {
+	var c config
+	c.Bot.Routes = map[string]string{"chief": "https://acrux.example#chief", "therapy": "therapy"}
+	c.Mobile = &mobile.Bundle{Bots: []mobile.BotProfile{{ID: "chief"}, {ID: "therapy"}, {ID: "automation-mobile"}}}
+	const target = "https://acrux.example#mcp:launch:demo"
+	c.MobileRoutes = map[string]string{"automation-mobile": target}
+	routes, err := c.destinations()
+	if err != nil || len(routes) != 3 || len(c.Bot.Routes) != 2 || routes["automation-mobile"] != target {
+		t.Fatal("route separation")
+	}
+	d, err := resolve(routes, nil, t.TempDir())
+	if err != nil || d[target].thread != "mcp:launch:demo" || d[target].client != d[routes["chief"]].client {
+		t.Fatal("shared remote")
+	}
+	for _, id := range []string{"chief", "unlisted"} {
+		c.MobileRoutes[id] = target
+		if _, err := c.destinations(); err == nil {
+			t.Fatal("unexpected route")
+		}
+		delete(c.MobileRoutes, id)
 	}
 }

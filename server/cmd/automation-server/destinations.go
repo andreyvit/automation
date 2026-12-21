@@ -78,3 +78,31 @@ func (d destinations) PhotoActive(ctx context.Context, target, id string, call b
 	v, ok := d[target].client.(bridge.PhotoVerifier)
 	return ok && v.PhotoActive(ctx, d[target].thread, id, call)
 }
+
+// Keep Mobile-only routes out of Telegram's persisted bindings. The ordered
+// Mobile profile list remains the only list returned to enrolled phones.
+func (c config) destinations() (map[string]string, error) {
+	routes := make(map[string]string, len(c.Bot.Routes)+len(c.MobileRoutes))
+	for id, dest := range c.Bot.Routes {
+		routes[id] = dest
+	}
+	for id, dest := range c.MobileRoutes {
+		if _, exists := routes[id]; exists {
+			return nil, errors.New("mobile route shadows Telegram route")
+		}
+		listed := false
+		if c.Mobile != nil {
+			for _, b := range c.Mobile.Bots {
+				if b.ID == id {
+					listed = true
+					break
+				}
+			}
+		}
+		if !listed {
+			return nil, errors.New("mobile route has no profile")
+		}
+		routes[id] = dest
+	}
+	return routes, nil
+}
