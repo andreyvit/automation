@@ -25,7 +25,7 @@ func TestLegacyHeader(t *testing.T) {
 }
 
 func TestShortVoiceHeader(t *testing.T) {
-	const msg = "<mobile_voice>\n$mobile-voice-message\n2026-12-22T12:00:00+04:00\nmaxWords: 80\n</mobile_voice>\n\nПривет"
+	const msg = "<mobile_voice>\n$mobile-voice-message\n2026-12-22T12:00+04:00\nmaxWords=80\n</mobile_voice>\n\nПривет"
 	if compactHeader(msg, func() bool { t.Fatal("unexpected skill lookup"); return true }) != msg {
 		t.Fatal("changed short voice prompt")
 	}
