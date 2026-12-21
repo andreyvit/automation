@@ -134,6 +134,9 @@ func run(ctx context.Context, path, data string, pair, check, rebind bool, pairR
 	var phone *mobile.API
 	if c.Mobile != nil {
 		phone, err = mobile.New(db, *c.Mobile, routes, targets)
+		if err == nil {
+			err = phone.ConfigurePush(filepath.Dir(path))
+		}
 		if err != nil {
 			return err
 		}

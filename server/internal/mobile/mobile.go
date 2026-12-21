@@ -45,6 +45,7 @@ type BotProfile struct {
 }
 
 type API struct {
+	push            pushService
 	signal          stateSignal
 	dir             string
 	photos          photoRelay
@@ -107,6 +108,8 @@ func fail(w http.ResponseWriter, status int, code string) {
 
 func (a *API) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("PUT /v1/mobile/devices/{id}", a.registerPush)
+	mux.HandleFunc("POST /v1/mobile/alerts", a.alert)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, 200, map[string]string{"status": "ok", "time": a.now().UTC().Format(time.RFC3339)})
 	})
@@ -185,6 +188,10 @@ func (a *API) redeem(code, id string) (string, int, string, int) {
 }
 
 func (a *API) authenticate(w http.ResponseWriter, r *http.Request) string {
+	if a.isSender(r) {
+		fail(w, 403, "forbidden")
+		return ""
+	}
 	device, err := a.lookup(r)
 	if err != nil {
 		fail(w, 500, "storage_error")
