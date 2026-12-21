@@ -38,3 +38,20 @@ func TestHumanHistory(t *testing.T) {
 		t.Fatal(out)
 	}
 }
+
+func TestOlderConversationItems(t *testing.T) {
+	var p projection
+	p.Thread.ID = "t"
+	p.Runs = []run{{ID: "r", ThreadID: "t", UserMessageID: "u", Status: "completed"}}
+	u := historyItem{turnItem: turnItem{ThreadID: "t", RunID: "r", MessageID: "u", Type: "user_message", Text: "<mobile_voice>\nprivate runKey\n</mobile_voice>\n\nQuestion"}, CreatedBy: "user", UpdatedAt: time.Now()}
+	p.addHistoryItem(u)
+	p.addHistoryItem(u)
+	u.MessageID = "schedule"
+	u.ScheduledTaskID = "scheduled"
+	p.addHistoryItem(u)
+	p.addHistoryItem(historyItem{turnItem: turnItem{ThreadID: "t", RunID: "r", MessageID: "a", Type: "assistant_message", Status: "completed", Text: "Answer"}, StartedAt: u.UpdatedAt.Add(time.Second)})
+	got := p.history()
+	if len(got) != 2 || got[0].Text != "Question" || got[1].Text != "Answer" {
+		t.Fatal("older message filtering")
+	}
+}

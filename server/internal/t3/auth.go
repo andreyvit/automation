@@ -291,6 +291,11 @@ func (c *Client) request(ctx context.Context, method, path string, body io.Reade
 	if token != "" {
 		req.Header.Set("Authorization", "DPoP "+token)
 	}
+	limit := int64(1 << 20)
+	if strings.HasPrefix(path, "/api/orchestration/threads/") {
+		req.Header.Set("x-t3-orchestration-protocol", "2")
+		limit = 16 << 20
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return connectionError(ctx)
@@ -302,7 +307,7 @@ func (c *Client) request(ctx context.Context, method, path string, body io.Reade
 	if resp.StatusCode != 200 || out == nil {
 		return httpError(resp.StatusCode)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 	if err != nil {
 		return connectionError(ctx)
 	}
