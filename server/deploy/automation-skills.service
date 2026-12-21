@@ -1,0 +1,9 @@
+[Unit]
+Description=Fast-forward env and Zoo and reconcile global skill links
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=GIT_TERMINAL_PROMPT=0
+ExecStart=/usr/bin/python3 /usr/local/lib/automation-sync-skills.py
+TimeoutStartSec=90

@@ -125,6 +125,7 @@ func (c *Client) Submit(ctx context.Context, msg bridge.Message) (string, error)
 		"text": msg.Text, "attachments": attachments,
 	}
 	if msg.Steer {
+		command["text"] = compactHeader(msg.Text, func() bool { return ws.voiceSkill(ctx) })
 		delete(command, "explicitQueue")
 		command["creationSource"] = "mobile"
 		command["dispatchMode"] = object{"type": "start_immediately"}
