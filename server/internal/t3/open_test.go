@@ -20,7 +20,7 @@ func TestOpenURLScope(t *testing.T) {
 	}
 	check(true, tool)
 	for _, change := range []func(*turnItem){
-		func(i *turnItem) { i.ThreadID = "other" }, func(i *turnItem) { i.RunID = "other" }, func(i *turnItem) { i.ParentItemID = "nested" }, func(i *turnItem) { i.Status = "failed" }, func(i *turnItem) { i.Streaming = true }, func(i *turnItem) { i.ToolName = "other.mobile_open_url" }, func(i *turnItem) { i.Input = json.RawMessage(`{"url":"http://example.org"}`) },
+		func(i *turnItem) { i.ThreadID = "other" }, func(i *turnItem) { i.RunID = "other" }, func(i *turnItem) { i.ParentItemID = "nested" }, func(i *turnItem) { i.Status = "failed" }, func(i *turnItem) { i.Streaming = true }, func(i *turnItem) { i.ToolName = "other.mobile_open_url" }, func(i *turnItem) { i.Input = json.RawMessage(`{"url":"relative"}`) },
 	} {
 		x := tool
 		change(&x)

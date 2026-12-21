@@ -16,10 +16,12 @@ import (
 )
 
 type photoRequest struct {
+	Type   string `json:"type,omitempty"`
+	URL    string `json:"url,omitempty"`
 	ID     string `json:"requestId"`
 	Limit  int    `json:"limit,omitempty"`
 	Asset  string `json:"assetId,omitempty"`
-	Pixels int    `json:"maxPixel"`
+	Pixels int    `json:"maxPixel,omitempty"`
 }
 type Asset struct {
 	ID         string    `json:"id"`
@@ -28,6 +30,7 @@ type Asset struct {
 	JPEG       []byte    `json:"jpegBase64"`
 }
 type PhotoReply struct {
+	Status string  `json:"status,omitempty"`
 	ID     string  `json:"requestId"`
 	Assets []Asset `json:"assets"`
 	Error  string  `json:"error,omitempty"`
@@ -45,12 +48,12 @@ type photoRelay struct {
 	selected map[string]string
 }
 
-func (a *API) chief(key string) (rec receipt, ok bool) {
+func (a *API) phoneRun(key string) (rec receipt, ok bool) {
 	if len(key) != 64 {
 		return
 	}
 	err := a.db.View(func(tx *bolt.Tx) error { var err error; rec, err = loadReceipt(tx, key); return err })
-	return rec, err == nil && rec.Bot == "chief" && rec.Thread == a.routes["chief"] && rec.Run != "" && rec.PhotoRequested
+	return rec, err == nil && rec.Thread != "" && rec.Thread == a.routes[rec.Bot] && rec.Run != "" && (rec.ProbeVoice || rec.Bot == "chief" && rec.PhotoRequested)
 }
 
 func (a *API) pollPhotos(w http.ResponseWriter, r *http.Request) {
@@ -60,8 +63,9 @@ func (a *API) pollPhotos(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := r.URL.Query().Get("runId")
-	rec, ok := a.chief(key)
-	if !ok || rec.Installation != device {
+	rec, ok := a.phoneRun(key)
+	probes := r.Header.Get("X-Mobile-Probes") == "1"
+	if !ok || rec.Installation != device || (!probes && !rec.PhotoRequested) {
 		fail(w, 404, "unknown_run")
 		return
 	}
@@ -75,7 +79,7 @@ func (a *API) pollPhotos(w http.ResponseWriter, r *http.Request) {
 		}
 		p.Lock()
 		x := p.pending
-		if x != nil && x.key == key && !x.sent {
+		if x != nil && x.key == key && !x.sent && (x.Type == "" || probes) {
 			x.sent = true
 			p.Unlock()
 			reply(w, 200, x.photoRequest)
@@ -118,7 +122,15 @@ func (a *API) replyPhotos(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, "unknown_request")
 		return
 	}
-	if b.Error != "" {
+	if x.Type == "canOpenURL" {
+		if len(b.Assets) != 0 || b.Error != "" || (b.Status != "available" && b.Status != "unavailable" && b.Status != "unknown") {
+			fail(w, 422, "invalid_probe")
+			return
+		}
+	} else if b.Status != "" {
+		fail(w, 422, "invalid_reply")
+		return
+	} else if b.Error != "" {
 		b = PhotoReply{Error: "phone unavailable"}
 	} else {
 		if len(b.Assets) > max(1, x.Limit) {
@@ -141,7 +153,14 @@ func (a *API) replyPhotos(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) fetch(ctx context.Context, c bridge.PhotoCall) PhotoReply {
 	denied := PhotoReply{Error: "photos unavailable"}
-	rec, ok := a.chief(c.RunKey)
+	rec, ok := a.phoneRun(c.RunKey)
+	if c.URL != "" {
+		if !rec.ProbeVoice || !bridge.SafeLink(c.URL) || c.AssetID != "" || c.Limit != 0 || c.MaxPixel != 0 {
+			return denied
+		}
+	} else if !rec.PhotoRequested || rec.Bot != "chief" {
+		return denied
+	}
 	v, valid := a.client.(bridge.PhotoVerifier)
 	if !ok || !valid || c.Limit < 0 || c.Limit > 10 || c.MaxPixel < 0 || c.MaxPixel > 1600 || !v.PhotoActive(ctx, rec.Thread, rec.Run, c) {
 		return denied
@@ -153,7 +172,11 @@ func (a *API) fetch(ctx context.Context, c bridge.PhotoCall) PhotoReply {
 		p.Unlock()
 		return denied
 	}
-	if c.AssetID != "" {
+	if c.URL != "" {
+		x.Type = "canOpenURL"
+		x.URL = c.URL
+		x.Pixels = 0
+	} else if c.AssetID != "" {
 		x.Asset = p.selected[c.RunKey+"/"+c.AssetID]
 		if x.Asset == "" {
 			p.Unlock()
@@ -188,6 +211,9 @@ func (a *API) fetch(ctx context.Context, c bridge.PhotoCall) PhotoReply {
 		}
 		p.Lock()
 		defer p.Unlock()
+		if c.URL != "" {
+			return b
+		}
 		if p.selected == nil {
 			p.selected = map[string]string{}
 		}
@@ -219,7 +245,7 @@ func (a *API) ServePhotos(l net.Listener) error {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			var c bridge.PhotoCall
-			if json.NewDecoder(io.LimitReader(conn, 1024)).Decode(&c) != nil {
+			if json.NewDecoder(io.LimitReader(conn, 32<<10)).Decode(&c) != nil {
 				return
 			}
 			go func() { var one [1]byte; conn.Read(one[:]); cancel() }()

@@ -3,6 +3,11 @@ package bridge
 import "testing"
 
 func TestVoiceLinks(t *testing.T) {
+	for _, s := range []string{"tg://", "custom+app.2:action", "mailto:a@example.org", "tel:+123", "http://example.org", "foo://open?value=a%20b"} {
+		if !SafeLink(s) {
+			t.Error("rejected valid scheme")
+		}
+	}
 	for _, tag := range []string{"voice_mode", "mobile_voice"} {
 		header := "<" + tag + ">\nOpen a URL only on request\n</" + tag + ">\n\n"
 		for _, s := range []string{"Please open the map", "Navigate to the airport", "Открой эту ссылку", "Построй маршрут домой"} {
@@ -19,7 +24,7 @@ func TestVoiceLinks(t *testing.T) {
 	if WantsLink("open this") || !SafeLink("https://example.org/maps?q=a%20b") {
 		t.Fatal("invalid voice guard")
 	}
-	for _, s := range []string{"http://example.org", "https://u@example.org", "https://", "https://:80", "https://example.org:99999", "https://example.org\\x", "https://example.org\n", "javascript:foo"} {
+	for _, s := range []string{"relative", "https:opaque", "app://u:p@host", "app:x?bad=%xx", "https://u@example.org", "https://", "https://:80", "https://example.org:99999", "https://example.org\\x", "https://example.org\n", "123:bad"} {
 		if SafeLink(s) {
 			t.Error("unsafe URL")
 		}

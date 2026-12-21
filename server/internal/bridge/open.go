@@ -6,15 +6,19 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // SafeLink validates a handoff, never fetching or logging the target.
 func SafeLink(raw string) bool {
-	if len(raw) > 4096 || strings.Contains(raw, "\\") || strings.IndexFunc(raw, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+	if !utf8.ValidString(raw) || len(raw) > 4096 || strings.ContainsAny(raw, `\"<>^|{}`+string(rune(96))) || strings.IndexFunc(raw, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		return false
+	}
+	if _, err := url.PathUnescape(raw); err != nil {
 		return false
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || strings.HasSuffix(u.Host, ":") {
+	if err != nil || u.Scheme == "" || ((u.Scheme == "http" || u.Scheme == "https") && u.Hostname() == "") || u.User != nil || strings.HasSuffix(u.Host, ":") {
 		return false
 	}
 	if u.Port() != "" {

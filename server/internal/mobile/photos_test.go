@@ -7,6 +7,7 @@ import (
 	"github.com/andreyvit/automation/server/internal/bridge"
 	"image"
 	"image/jpeg"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -91,5 +92,58 @@ func TestExpiryRestart(t *testing.T) {
 	b, _ = os.ReadFile(files()[0])
 	if !strings.Contains(string(b), "reply") {
 		t.Fatal("wrong deletion")
+	}
+}
+
+func TestURLProbe(t *testing.T) {
+	a := setup(t)
+	f := &phoneClient{}
+	a.client = f
+	a.Mint()
+	token, _, _, _ := a.redeem(a.code, "one")
+	a.Mint()
+	other, _, _, _ := a.redeem(a.code, "two")
+	w := request(a, "POST", "/v1/mobile/bots/planner/messages", `{"commandId":"probe","messageId":"probe","text":"<mobile_voice>\nVoice\n</mobile_voice>\n\nCheck if my app is installed"}`, token)
+	key := decode(t, w.Body.String())["runId"].(string)
+	if !strings.Contains(f.sent[0].Text, key) {
+		t.Fatal("missing run binding")
+	}
+	path := "/v1/mobile/photo-requests?runId=" + key
+	poll := func(tok string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", path, nil)
+		r.Header.Set("Authorization", "Bearer "+tok)
+		r.Header.Set("X-Mobile-Probes", "1")
+		w := httptest.NewRecorder()
+		a.Handler().ServeHTTP(w, r)
+		return w
+	}
+	if request(a, "GET", path, "", token).Code != 404 || poll(other).Code != 404 {
+		t.Fatal("legacy or wrong device")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if a.fetch(ctx, bridge.PhotoCall{RunKey: key}).Error == "" {
+		t.Fatal("photo access")
+	}
+	for _, status := range []string{"available", "unavailable", "unknown"} {
+		ch := make(chan PhotoReply, 1)
+		go func() { ch <- a.fetch(ctx, bridge.PhotoCall{RunKey: key, URL: "demo://"}) }()
+		q := poll(token)
+		m := decode(t, q.Body.String())
+		if len(m) != 3 || m["type"] != "canOpenURL" || m["url"] != "demo://" {
+			t.Fatal("probe shape")
+		}
+		post := func(tok, value string) int {
+			return request(a, "POST", "/v1/mobile/photo-replies", `{"requestId":"`+m["requestId"].(string)+`","status":"`+value+`"}`, tok).Code
+		}
+		if post(other, status) != 404 || post(token, "bad") != 422 || post(token, status) != 204 || post(token, status) != 404 {
+			t.Fatal("probe response")
+		}
+		if (<-ch).Status != status {
+			t.Fatal("status mismatch")
+		}
+	}
+	if strings.Contains(a.redact("try custom:private-value or tg://private-value"), "private-value") {
+		t.Fatal("URL in diagnostics")
 	}
 }

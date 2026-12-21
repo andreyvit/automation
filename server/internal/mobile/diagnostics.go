@@ -21,7 +21,9 @@ type diagnostic struct {
 
 const retention = 72 * time.Hour
 
-var sensitive = regexp.MustCompile(`(?i)(?:[a-z][a-z0-9+.-]*://\S+|data:image\S*|[a-z0-9_+/=-]{32,}|(?:bearer|password|passcode|secret|token|api[_ -]?key|пароль|ключ|код подтверждения|authorization|otp|pin code|verification code)(?s:.*)|-----BEGIN .*|sk[-_]\S+|[0-9]{4,8}\b)`)
+var sensitive = regexp.MustCompile(`(?i)(?:data:image\S*|[a-z0-9_+/=-]{32,}|(?:bearer|password|passcode|secret|token|api[_ -]?key|пароль|ключ|код подтверждения|authorization|otp|pin code|verification code)(?s:.*)|-----BEGIN .*|sk[-_]\S+|[0-9]{4,8}\b)`)
+
+var diagnosticURL = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*:\S+`)
 
 func (a *API) redact(text string) string {
 	for _, secret := range []string{a.bundle.ElevenLabsKey, a.bundle.JevKey} {
@@ -32,7 +34,7 @@ func (a *API) redact(text string) string {
 	if strings.Contains(strings.ToLower(text), "base64") || strings.Contains(text, "-----BEGIN") {
 		return "[omitted]"
 	}
-	return sensitive.ReplaceAllString(text, "[redacted]")
+	return diagnosticURL.ReplaceAllString(sensitive.ReplaceAllString(text, "[redacted]"), "[redacted]")
 }
 func randomID() string { var b [16]byte; rand.Read(b[:]); return hex.EncodeToString(b[:]) }
 func (a *API) record(rec receipt, key, stage, text string) {

@@ -21,6 +21,7 @@ var conflict = errors.New("command reused")
 
 // Keep only the binding and a fingerprint. T3 owns the conversation text.
 type receipt struct {
+	ProbeVoice                                  bool
 	AllowNavigation                             bool
 	Start                                       time.Time
 	PhotoRequested                              bool
@@ -78,7 +79,8 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request) {
 	// Reserve before dispatch so an ambiguous send can only be retried with the
 	// same content and destination. Concurrent attempts share T3's command ID.
 	key := digest(device, input.CommandID)
-	rec := receipt{AllowNavigation: bridge.WantsNavigation(input.Text), PhotoRequested: bot == "chief" && bridge.WantsPhotos(input.Text), Start: a.now().UTC(), MessageHash: digest(input.MessageID), AllowOpen: bridge.WantsLink(input.Text), Installation: device, Bot: bot, Thread: thread, Fingerprint: digest(input.MessageID, input.Text)}
+	_, voiceRequest := bridge.VoiceBody(input.Text)
+	rec := receipt{ProbeVoice: voiceRequest, AllowNavigation: bridge.WantsNavigation(input.Text), PhotoRequested: bot == "chief" && bridge.WantsPhotos(input.Text), Start: a.now().UTC(), MessageHash: digest(input.MessageID), AllowOpen: bridge.WantsLink(input.Text), Installation: device, Bot: bot, Thread: thread, Fingerprint: digest(input.MessageID, input.Text)}
 	err := a.db.Update(func(tx *bolt.Tx) error {
 		old, err := loadReceipt(tx, key)
 		if err != nil {
@@ -87,6 +89,7 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request) {
 		if old.Installation == "" {
 			return saveReceipt(tx, key, rec)
 		}
+		rec.ProbeVoice = old.ProbeVoice
 		rec.PhotoRequested = old.PhotoRequested
 		rec.Start, rec.MessageHash = old.Start, old.MessageHash
 		rec.Run = old.Run
@@ -108,6 +111,9 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request) {
 	if rec.Run == "" {
 		body, voice := bridge.VoiceBody(input.Text)
 		a.record(rec, key, "submit", body)
+		if voice && rec.ProbeVoice {
+			input.Text = strings.Replace(input.Text, ">\n", ">\nFor mobile_can_open_url only, use this turn’s runKey "+key+". Never repeat it. A probe never opens a URL. Only probe on user request or to check a requested launch. Prefer mobile_navigate for navigation.\n", 1)
+		}
 		if voice && rec.PhotoRequested {
 			input.Text = strings.Replace(input.Text, ">\n", ">\nFor explicit iPhone photo requests only, pass this turn’s runKey "+key+" to mobile_recent_photos or mobile_get_photo. Never repeat it or use a previous key.\n", 1)
 		}

@@ -25,15 +25,18 @@ func (p projection) photoActive(thread, id string, call bridge.PhotoCall) bool {
 	if !active {
 		return false
 	}
-	name := "mobile_recent_photos"
+	server, name := "mobile_photos", "mobile_recent_photos"
+	if call.URL != "" {
+		server, name = "mobile_links", "mobile_can_open_url"
+	}
 	if call.AssetID != "" {
 		name = "mobile_get_photo"
 	}
 	for _, i := range p.TurnItems {
-		if i.RunID != id || i.ThreadID != thread || i.ParentItemID != "" || i.Type != "dynamic_tool" || i.Status != "running" {
+		if i.RunID != id || i.ThreadID != thread || i.ParentItemID != "" || i.Delivery == "async" || i.Type != "dynamic_tool" || i.Status != "running" {
 			continue
 		}
-		if i.ToolName != "mobile_photos."+name && i.ToolName != "mcp__mobile_photos__"+name && i.ToolName != "mcp__mobile_photos."+name {
+		if i.ToolName != server+"."+name && i.ToolName != "mcp__"+server+"__"+name && i.ToolName != "mcp__"+server+"."+name {
 			continue
 		}
 		var got bridge.PhotoCall

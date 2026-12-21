@@ -23,3 +23,20 @@ func TestPhotoActive(t *testing.T) {
 		t.Fatal("expired")
 	}
 }
+
+func TestProbeOnly(t *testing.T) {
+	call := bridge.PhotoCall{URL: "app://", RunKey: "one"}
+	b, _ := json.Marshal(call)
+	p := projection{Runs: []run{{ID: "r", ThreadID: "t", Status: "running"}}, TurnItems: []turnItem{{Type: "dynamic_tool", Status: "running", ToolName: "mobile_links.mobile_can_open_url", Input: b, ThreadID: "t", RunID: "r"}}}
+	if !p.photoActive("t", "r", call) {
+		t.Fatal("probe rejected")
+	}
+	call.URL = "other:"
+	if p.photoActive("t", "r", call) {
+		t.Fatal("wrong URL")
+	}
+	p.TurnItems[0].Status = "completed"
+	if link, nav := p.actions("t", "r"); link != "" || nav != nil {
+		t.Fatal("probe produced launch")
+	}
+}

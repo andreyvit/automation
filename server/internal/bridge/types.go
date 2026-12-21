@@ -38,6 +38,7 @@ type HistoryReader interface {
 	History(context.Context, string) ([]HistoryMessage, error)
 }
 type PhotoCall struct {
+	URL      string `json:"url,omitempty"`
 	RunKey   string `json:"runKey"`
 	AssetID  string `json:"assetId,omitempty"`
 	Limit    int    `json:"limit,omitempty"`
