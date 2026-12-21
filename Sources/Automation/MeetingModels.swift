@@ -404,6 +404,7 @@ final class MeetingStore: ObservableObject {
     var onRetryProcessing: (URL) -> Void = { _ in }
     var onRetryT3: (URL) -> Void = { _ in }
     var onConnectT3: () -> Void = {}
+    var onRefreshT3Status: () -> Void = {}
     var onOpenRecordings: () -> Void = {}
 
     var pillState: MeetingStatusPillState {

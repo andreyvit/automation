@@ -21,14 +21,43 @@ final class MeetingCoordinator {
     private var isStarting = false
     private var cancelPendingStart = false
     private var pendingTerminateSender: NSApplication?
-    private var recordingSawMeeting = false
+    private var stopPromptState: MeetingStopPromptStateMachine
+    private let stopPromptModel = MeetingStopPromptModel()
+    private var stopPromptPanel: MeetingStopPromptPanel?
+    private let stopPromptSound = MeetingStopPromptSound()
+    private let meetingEndedGrace: TimeInterval
+    private let now: () -> Date
+    private let beepHandler: (() -> Void)?
+    private let showPromptPanel: Bool
     private var stopProposalTask: Task<Void, Never>?
+    private var timeoutTask: Task<Void, Never>?
+    private var countdownTask: Task<Void, Never>?
     private var openRecordingsHandler: () -> Void = {}
 
-    init(store: MeetingStore? = nil, t3MCP: T3MCPClient = T3MCPClient()) {
+    init(
+        store: MeetingStore? = nil,
+        t3MCP: T3MCPClient = T3MCPClient(),
+        initialTimeout: TimeInterval = MeetingStopPromptStateMachine.defaultInitialTimeout,
+        snoozeTimeout: TimeInterval = MeetingStopPromptStateMachine.defaultSnoozeTimeout,
+        countdownSeconds: Int = MeetingStopPromptStateMachine.defaultCountdownSeconds,
+        meetingEndedGrace: TimeInterval = MeetingStopPromptStateMachine.defaultMeetingEndedGrace,
+        now: @escaping () -> Date = Date.init,
+        beep: (() -> Void)? = nil,
+        showPromptPanel: Bool = true
+    ) {
         self.store = store ?? MeetingStore()
         self.t3MCP = t3MCP
         self.pipeline = MeetingPipeline(t3MCP: t3MCP)
+        self.stopPromptState = MeetingStopPromptStateMachine(
+            initialTimeout: initialTimeout,
+            snoozeTimeout: snoozeTimeout,
+            countdownSeconds: countdownSeconds
+        )
+        self.meetingEndedGrace = meetingEndedGrace
+        self.now = now
+        self.beepHandler = beep
+        self.showPromptPanel = showPromptPanel
+        self.stopPromptModel.totalSeconds = countdownSeconds
         wireActions()
     }
 
@@ -59,8 +88,7 @@ final class MeetingCoordinator {
     }
 
     func stop() {
-        stopProposalTask?.cancel()
-        stopProposalTask = nil
+        cancelStopTimersAndPrompt()
         speakerReader.stopSampling()
         monitor.stop()
     }
@@ -91,7 +119,10 @@ final class MeetingCoordinator {
             self.startT3Only(folder: folder, recordingId: id)
         }
         store.onConnectT3 = { [weak self] in self?.connectT3() }
+        store.onRefreshT3Status = { [weak self] in self?.refreshT3Status() }
         store.onOpenRecordings = { [weak self] in self?.openRecordingsHandler() }
+        stopPromptModel.onIgnore = { [weak self] in self?.keepRecording() }
+        stopPromptModel.onFinish = { [weak self] in self?.stopRecording() }
     }
 
     // MARK: - Meeting Detection & Stop Proposal
@@ -105,8 +136,9 @@ final class MeetingCoordinator {
                 store.ignoredMeetingKey = nil
             }
             if store.isRecording {
-                recordingSawMeeting = true
-                cancelStopProposal()
+                stopProposalTask?.cancel()
+                stopProposalTask = nil
+                applyStopPromptAction(stopPromptState.meetingDetected())
                 if store.recordingMeeting == nil || store.recordingMeeting?.bundleIdentifier == meeting.bundleIdentifier {
                     store.recordingMeeting = meeting
                     attachMeetingInfoToActiveRecording(meeting)
@@ -120,7 +152,7 @@ final class MeetingCoordinator {
         } else {
             store.ignoredMeetingKey = nil
             stopZoomSpeakerSampling()
-            if store.isRecording && recordingSawMeeting && previous != nil {
+            if store.isRecording && stopPromptState.recordingSawMeeting && previous != nil {
                 scheduleStopProposal()
             }
         }
@@ -128,25 +160,120 @@ final class MeetingCoordinator {
 
     private func scheduleStopProposal() {
         stopProposalTask?.cancel()
+        let grace = meetingEndedGrace
         stopProposalTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(15))
+            try? await Task.sleep(for: .seconds(grace))
             guard !Task.isCancelled, let self, self.store.isRecording, self.store.activeMeeting == nil else { return }
-            self.store.proposeStop = true
-            self.log.notice("Proposing stop recording after 15s meeting-ended grace period")
+            let action = self.stopPromptState.meetingEndedGraceElapsed(at: self.now())
+            if case .showPrompt = action {
+                self.log.notice("Proposing stop recording after \(Int(grace), privacy: .public)s meeting-ended grace period")
+            }
+            self.applyStopPromptAction(action)
         }
     }
 
-    private func cancelStopProposal() {
+    private func scheduleContinuousTimeout() {
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        guard store.isRecording, let deadline = stopPromptState.nextTimeoutAt else { return }
+        timeoutTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.store.isRecording else { return }
+                let remaining = deadline.timeIntervalSince(self.now())
+                if remaining <= 0 {
+                    let action = self.stopPromptState.timeoutReached(at: self.now())
+                    if case .showPrompt = action {
+                        self.log.notice("Proposing stop recording after continuous recording timeout")
+                    }
+                    self.applyStopPromptAction(action)
+                    return
+                }
+                try? await Task.sleep(for: .seconds(min(remaining, 60)))
+            }
+        }
+    }
+
+    private func startCountdownLoop() {
+        countdownTask?.cancel()
+        countdownTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled, let self, self.store.isRecording, self.stopPromptState.isPromptOpen else { return }
+                let action = self.stopPromptState.tickCountdown(at: self.now())
+                self.applyStopPromptAction(action)
+                if case .finishRecording = action { return }
+            }
+        }
+    }
+
+    private func applyStopPromptAction(_ action: MeetingStopPromptAction) {
+        switch action {
+        case .none:
+            return
+        case .showPrompt(let reasons, let remainingSeconds):
+            stopPromptModel.reasons = reasons
+            stopPromptModel.remainingSeconds = remainingSeconds
+            stopPromptModel.totalSeconds = stopPromptState.countdownSeconds
+            stopPromptModel.recordingStartedAt = store.recordingStartedAt ?? now()
+            stopPromptModel.meetingAppName = store.recordingMeeting?.appName
+            store.proposeStop = true
+            if showPromptPanel {
+                let panel = stopPromptPanel ?? MeetingStopPromptPanel(model: stopPromptModel)
+                stopPromptPanel = panel
+                panel.showCentered()
+            }
+            startCountdownLoop()
+        case .updatePrompt(let reasons, let remainingSeconds, let shouldBeep):
+            stopPromptModel.reasons = reasons
+            stopPromptModel.remainingSeconds = remainingSeconds
+            if shouldBeep {
+                playStopPromptBeep()
+            }
+        case .dismissPrompt:
+            countdownTask?.cancel()
+            countdownTask = nil
+            stopPromptPanel?.orderOut(nil)
+            if store.proposeStop {
+                store.proposeStop = false
+            }
+        case .finishRecording:
+            countdownTask?.cancel()
+            countdownTask = nil
+            stopPromptPanel?.orderOut(nil)
+            log.notice("Auto-finishing meeting recording after countdown expired")
+            stopRecording()
+        }
+    }
+
+    private func playStopPromptBeep() {
+        if let beepHandler {
+            beepHandler()
+        } else {
+            stopPromptSound.play()
+        }
+    }
+
+    private func cancelStopTimersAndPrompt() {
         stopProposalTask?.cancel()
         stopProposalTask = nil
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        countdownTask?.cancel()
+        countdownTask = nil
+        _ = stopPromptState.stopRecording()
+        stopPromptPanel?.orderOut(nil)
         if store.proposeStop {
             store.proposeStop = false
         }
     }
 
     private func keepRecording() {
-        cancelStopProposal()
-        recordingSawMeeting = false
+        stopProposalTask?.cancel()
+        stopProposalTask = nil
+        let action = stopPromptState.ignore(at: now(), hasActiveMeeting: store.activeMeeting != nil)
+        applyStopPromptAction(action)
+        scheduleContinuousTimeout()
+        log.notice("Ignored stop recording prompt; snoozed detection")
     }
 
     private func ignoreCurrentMeeting() {
@@ -211,8 +338,7 @@ final class MeetingCoordinator {
                     self.activeRecordingId = id
                     self.activeDestination = destination
                     self.activeLiveDir = MeetingPaths.liveRoot.appendingPathComponent(id, isDirectory: true)
-                    self.recordingSawMeeting = (initialMeeting != nil)
-                    self.cancelStopProposal()
+                    self.cancelStopTimersAndPrompt()
 
                     self.store.isRecording = true
                     self.store.recordingId = id
@@ -220,6 +346,8 @@ final class MeetingCoordinator {
                     self.store.recordingMeeting = initialMeeting
                     self.store.recordingSpeakers = []
                     self.store.recordingHealth = .idle
+                    self.stopPromptState.startRecording(at: startedAt, hasActiveMeeting: initialMeeting != nil)
+                    self.scheduleContinuousTimeout()
                     self.store.bumpRevision()
 
                     if let sender = self.pendingTerminateSender {
@@ -270,7 +398,7 @@ final class MeetingCoordinator {
             return
         }
 
-        cancelStopProposal()
+        cancelStopTimersAndPrompt()
         stopZoomSpeakerSampling()
 
         let finalSpeakers = store.recordingSpeakers
@@ -279,7 +407,6 @@ final class MeetingCoordinator {
         activeRecordingId = nil
         activeDestination = nil
         activeLiveDir = nil
-        recordingSawMeeting = false
 
         store.isRecording = false
         store.recordingId = nil
@@ -444,6 +571,7 @@ final class MeetingCoordinator {
                        case .failed(let msg) = failure.stage,
                        msg.localizedCaseInsensitiveContains("T3") {
                         self.store.lastProcessingFailure = nil
+                        self.startT3Only(folder: failure.folder, recordingId: failure.recordingId)
                     }
                     self.log.notice("Connected Automation to T3 Code MCP")
                 }
@@ -540,7 +668,7 @@ final class MeetingCoordinator {
     }
 
     private func stopAndTerminate(_ sender: NSApplication) {
-        cancelStopProposal()
+        cancelStopTimersAndPrompt()
         stopZoomSpeakerSampling()
         let finalSpeakers = store.recordingSpeakers
         let finalMeeting = store.recordingMeeting

@@ -279,9 +279,15 @@ struct RecordingsView: View {
                 .atlasPanel()
             }
         }
-        .onAppear { library.setActive(boardVisible) }
+        .onAppear {
+            library.setActive(boardVisible)
+            if boardVisible { meetings.onRefreshT3Status() }
+        }
         .onDisappear { library.setActive(false) }
-        .onChange(of: boardVisible) { _, visible in library.setActive(visible) }
+        .onChange(of: boardVisible) { _, visible in
+            library.setActive(visible)
+            if visible { meetings.onRefreshT3Status() }
+        }
         .onReceive(meetings.$revision.removeDuplicates().dropFirst()) { _ in library.reload() }
     }
 
