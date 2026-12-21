@@ -586,3 +586,44 @@ func TestRecoverRunOutsideSnapshot(t *testing.T) {
 		t.Fatal(r, err)
 	}
 }
+
+func TestMobileSteer(t *testing.T) {
+	var attempt atomic.Int32
+	var original atomic.Value
+	f := setup(t, func(w *wire) {
+		cmd := w.expect("orchestration.dispatchCommand")
+		if cmd["deliveryIntent"] != "steer" || cmd["explicitQueue"] != nil || cmd["dispatchMode"].(object)["type"] != "start_immediately" || cmd["creationSource"] != "mobile" {
+			t.Error("unexpected steering policy")
+		}
+		n := attempt.Add(1)
+		if n == 1 {
+			original.Store(cmd["commandId"])
+			return
+		}
+		if cmd["commandId"] != original.Load() {
+			t.Error("unstable retry")
+		}
+		w.success(object{"sequence": 3})
+		w.expect("orchestration.getThreadProjection")
+		p := state(runRecord("active", "running"))
+		if n == 2 {
+			parked := runRecord("parked", "queued")
+			parked["steerWhenReadyRunId"] = "active"
+			parked["userMessageId"] = cmd["messageId"]
+			p = state(runRecord("active", "starting"), parked)
+		} else {
+			p["turnItems"] = []object{{"type": "user_message", "threadId": "thread", "messageId": cmd["messageId"], "runId": "active"}}
+		}
+		w.success(p)
+	})
+	m := bridge.Message{Thread: "thread", ID: "mobile:test", Steer: true, Text: "follow up"}
+	if _, err := f.client.Submit(t.Context(), m); !errors.Is(err, ErrTransport) {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if id, err := f.client.Submit(t.Context(), m); id != "active" || err != nil {
+			t.Fatal(id, err)
+		}
+	}
+	f.contract(t)
+}

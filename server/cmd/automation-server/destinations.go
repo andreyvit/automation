@@ -74,10 +74,6 @@ func (d destinations) History(ctx context.Context, target string) ([]bridge.Hist
 	}
 	return reader.History(ctx, d[target].thread)
 }
-func (d destinations) PhotoActive(ctx context.Context, target, id string, call bridge.PhotoCall) bool {
-	v, ok := d[target].client.(bridge.PhotoVerifier)
-	return ok && v.PhotoActive(ctx, d[target].thread, id, call)
-}
 
 // Keep Mobile-only routes out of Telegram's persisted bindings. The ordered
 // Mobile profile list remains the only list returned to enrolled phones.

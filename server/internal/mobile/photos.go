@@ -37,15 +37,16 @@ type PhotoReply struct {
 }
 type exchange struct {
 	photoRequest
-	key, device string
-	sent        bool
-	answer      chan PhotoReply
+	device string
+	sent   bool
+	answer chan PhotoReply
 }
+type selection struct{ device, asset string }
 type photoRelay struct {
 	sync.Mutex
 	pending  *exchange
 	changed  chan struct{}
-	selected map[string]string
+	selected map[string]selection
 }
 
 func (a *API) phoneRun(key string) (rec receipt, ok bool) {
@@ -53,7 +54,7 @@ func (a *API) phoneRun(key string) (rec receipt, ok bool) {
 		return
 	}
 	err := a.db.View(func(tx *bolt.Tx) error { var err error; rec, err = loadReceipt(tx, key); return err })
-	return rec, err == nil && rec.Thread != "" && rec.Thread == a.routes[rec.Bot] && rec.Run != "" && (rec.ProbeVoice || rec.Bot == "chief" && rec.PhotoRequested)
+	return rec, err == nil && rec.Thread != "" && rec.Thread == a.routes[rec.Bot] && rec.Run != ""
 }
 
 func (a *API) pollPhotos(w http.ResponseWriter, r *http.Request) {
@@ -63,11 +64,16 @@ func (a *API) pollPhotos(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := r.URL.Query().Get("runId")
-	rec, ok := a.phoneRun(key)
+
 	probes := r.Header.Get("X-Mobile-Probes") == "1"
-	if !ok || rec.Installation != device || (!probes && !rec.PhotoRequested) {
-		fail(w, 404, "unknown_run")
-		return
+	// Older clients poll per run. Never send a probe to a client
+	// which would interpret an unknown request as a photo read.
+	if r.URL.Query().Get("device") != "1" {
+		rec, ok := a.phoneRun(key)
+		if !ok || rec.Installation != device || (!probes && rec.Bot != "chief") {
+			fail(w, 404, "unknown_run")
+			return
+		}
 	}
 	timer := time.NewTimer(10 * time.Second)
 	defer timer.Stop()
@@ -79,7 +85,8 @@ func (a *API) pollPhotos(w http.ResponseWriter, r *http.Request) {
 		}
 		p.Lock()
 		x := p.pending
-		if x != nil && x.key == key && !x.sent && (x.Type == "" || probes) {
+		if x != nil && (x.device == "" || x.device == device) && !x.sent && (x.Type == "" || probes) {
+			x.device = device
 			x.sent = true
 			p.Unlock()
 			reply(w, 200, x.photoRequest)
@@ -153,20 +160,14 @@ func (a *API) replyPhotos(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) fetch(ctx context.Context, c bridge.PhotoCall) PhotoReply {
 	denied := PhotoReply{Error: "photos unavailable"}
-	rec, ok := a.phoneRun(c.RunKey)
-	if c.URL != "" {
-		if !rec.ProbeVoice || !bridge.SafeLink(c.URL) || c.AssetID != "" || c.Limit != 0 || c.MaxPixel != 0 {
-			return denied
-		}
-	} else if !rec.PhotoRequested || rec.Bot != "chief" {
+	if c.URL != "" && (!bridge.SafeLink(c.URL) || c.AssetID != "" || c.Limit != 0 || c.MaxPixel != 0) {
 		return denied
 	}
-	v, valid := a.client.(bridge.PhotoVerifier)
-	if !ok || !valid || c.Limit < 0 || c.Limit > 10 || c.MaxPixel < 0 || c.MaxPixel > 1600 || !v.PhotoActive(ctx, rec.Thread, rec.Run, c) {
+	if c.Limit < 0 || c.Limit > 10 || c.MaxPixel < 0 || c.MaxPixel > 1600 {
 		return denied
 	}
 	p := &a.photos
-	x := &exchange{photoRequest: photoRequest{ID: randomID(), Limit: c.Limit, Pixels: 320}, key: c.RunKey, device: rec.Installation, answer: make(chan PhotoReply, 1)}
+	x := &exchange{photoRequest: photoRequest{ID: randomID(), Limit: c.Limit, Pixels: 320}, answer: make(chan PhotoReply, 1)}
 	p.Lock()
 	if p.pending != nil {
 		p.Unlock()
@@ -177,7 +178,8 @@ func (a *API) fetch(ctx context.Context, c bridge.PhotoCall) PhotoReply {
 		x.URL = c.URL
 		x.Pixels = 0
 	} else if c.AssetID != "" {
-		x.Asset = p.selected[c.RunKey+"/"+c.AssetID]
+		sel := p.selected[c.AssetID]
+		x.device, x.Asset = sel.device, sel.asset
 		if x.Asset == "" {
 			p.Unlock()
 			return denied
@@ -206,7 +208,7 @@ func (a *API) fetch(ctx context.Context, c bridge.PhotoCall) PhotoReply {
 	case <-ctx.Done():
 		return denied
 	case b := <-x.answer:
-		if b.Error != "" || !v.PhotoActive(ctx, rec.Thread, rec.Run, c) {
+		if b.Error != "" {
 			return denied
 		}
 		p.Lock()
@@ -215,7 +217,7 @@ func (a *API) fetch(ctx context.Context, c bridge.PhotoCall) PhotoReply {
 			return b
 		}
 		if p.selected == nil {
-			p.selected = map[string]string{}
+			p.selected = map[string]selection{}
 		}
 		for i := range b.Assets {
 			asset := &b.Assets[i]
@@ -224,8 +226,8 @@ func (a *API) fetch(ctx context.Context, c bridge.PhotoCall) PhotoReply {
 				continue
 			}
 			id := randomID()
-			key := c.RunKey + "/" + id
-			p.selected[key] = asset.ID
+			key := id
+			p.selected[key] = selection{x.device, asset.ID}
 			asset.ID = id
 			time.AfterFunc(10*time.Minute, func() { p.Lock(); delete(p.selected, key); p.Unlock() })
 		}

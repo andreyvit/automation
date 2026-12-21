@@ -67,3 +67,10 @@ func TestNavigationScope(t *testing.T) {
 	p.Runs[0].Status = "failed"
 	check(false, tool)
 }
+
+func TestProbeOnly(t *testing.T) {
+	p := projection{TurnItems: []turnItem{{Type: "dynamic_tool", Status: "completed", ToolName: "mobile_links.mobile_can_open_url", Input: json.RawMessage(`{"url":"app://"}`), ThreadID: "t", RunID: "r"}}}
+	if link, nav := p.actions("t", "r"); link != "" || nav != nil {
+		t.Fatal("probe produced launch")
+	}
+}

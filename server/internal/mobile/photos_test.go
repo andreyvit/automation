@@ -15,28 +15,21 @@ import (
 	"time"
 )
 
-type phoneClient struct{ fakeClient }
-
-func (f *phoneClient) PhotoActive(_ context.Context, thread, id string, c bridge.PhotoCall) bool {
-	return thread == "private-planner" && id == "hidden-run"
-}
 func TestPhotoExchange(t *testing.T) {
 	a := setup(t)
-	a.client = &phoneClient{}
+	a.client = &fakeClient{}
 	a.routes["chief"] = "private-planner"
 	a.Mint()
 	token, _, _, _ := a.redeem(a.code, "one")
 	a.Mint()
 	other, _, _, _ := a.redeem(a.code, "two")
-	w := request(a, "POST", "/v1/mobile/bots/chief/messages", `{"commandId":"test","messageId":"x","text":"<mobile_voice>\nVoice\n</mobile_voice>\n\nShow recent photos"}`, token)
-	key := decode(t, w.Body.String())["runId"].(string)
-	path := "/v1/mobile/photo-requests?runId=" + key
-	if request(a, "GET", path, "", other).Code != 404 || request(a, "GET", path, "", "").Code != 401 {
+	path := "/v1/mobile/photo-requests?device=1"
+	if request(a, "GET", path, "", "").Code != 401 {
 		t.Fatal("poll scope")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
-	if a.fetch(ctx, bridge.PhotoCall{RunKey: key, AssetID: "unknown"}).Error == "" {
+	if a.fetch(ctx, bridge.PhotoCall{AssetID: "unknown"}).Error == "" {
 		t.Fatal("unlisted")
 	}
 	var jpegData bytes.Buffer
@@ -44,7 +37,7 @@ func TestPhotoExchange(t *testing.T) {
 	id := ""
 	for n := range 2 {
 		ch := make(chan PhotoReply, 1)
-		call := bridge.PhotoCall{RunKey: key, AssetID: id}
+		call := bridge.PhotoCall{AssetID: id}
 		go func() { ch <- a.fetch(ctx, call) }()
 		got := request(a, "GET", path, "", token)
 		var q photoRequest
@@ -97,7 +90,7 @@ func TestExpiryRestart(t *testing.T) {
 
 func TestURLProbe(t *testing.T) {
 	a := setup(t)
-	f := &phoneClient{}
+	f := &fakeClient{}
 	a.client = f
 	a.Mint()
 	token, _, _, _ := a.redeem(a.code, "one")
@@ -105,8 +98,8 @@ func TestURLProbe(t *testing.T) {
 	other, _, _, _ := a.redeem(a.code, "two")
 	w := request(a, "POST", "/v1/mobile/bots/planner/messages", `{"commandId":"probe","messageId":"probe","text":"<mobile_voice>\nVoice\n</mobile_voice>\n\nCheck if my app is installed"}`, token)
 	key := decode(t, w.Body.String())["runId"].(string)
-	if !strings.Contains(f.sent[0].Text, key) {
-		t.Fatal("missing run binding")
+	if strings.Contains(f.sent[0].Text, key) || strings.Contains(f.sent[0].Text, "runKey") {
+		t.Fatal("leaked run binding")
 	}
 	path := "/v1/mobile/photo-requests?runId=" + key
 	poll := func(tok string) *httptest.ResponseRecorder {
@@ -122,12 +115,9 @@ func TestURLProbe(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	if a.fetch(ctx, bridge.PhotoCall{RunKey: key}).Error == "" {
-		t.Fatal("photo access")
-	}
 	for _, status := range []string{"available", "unavailable", "unknown"} {
 		ch := make(chan PhotoReply, 1)
-		go func() { ch <- a.fetch(ctx, bridge.PhotoCall{RunKey: key, URL: "demo://"}) }()
+		go func() { ch <- a.fetch(ctx, bridge.PhotoCall{URL: "demo://"}) }()
 		q := poll(token)
 		m := decode(t, q.Body.String())
 		if len(m) != 3 || m["type"] != "canOpenURL" || m["url"] != "demo://" {

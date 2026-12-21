@@ -21,10 +21,10 @@ var conflict = errors.New("command reused")
 
 // Keep only the binding and a fingerprint. T3 owns the conversation text.
 type receipt struct {
-	ProbeVoice                                  bool
-	AllowNavigation                             bool
-	Start                                       time.Time
-	PhotoRequested                              bool
+	FollowID        string
+	AllowNavigation bool
+	Start           time.Time
+
 	MessageHash                                 string
 	Installation, Bot, Thread, Fingerprint, Run string
 	AllowOpen                                   bool
@@ -79,8 +79,8 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request) {
 	// Reserve before dispatch so an ambiguous send can only be retried with the
 	// same content and destination. Concurrent attempts share T3's command ID.
 	key := digest(device, input.CommandID)
-	_, voiceRequest := bridge.VoiceBody(input.Text)
-	rec := receipt{ProbeVoice: voiceRequest, AllowNavigation: bridge.WantsNavigation(input.Text), PhotoRequested: bot == "chief" && bridge.WantsPhotos(input.Text), Start: a.now().UTC(), MessageHash: digest(input.MessageID), AllowOpen: bridge.WantsLink(input.Text), Installation: device, Bot: bot, Thread: thread, Fingerprint: digest(input.MessageID, input.Text)}
+
+	rec := receipt{AllowNavigation: bridge.WantsNavigation(input.Text), Start: a.now().UTC(), MessageHash: digest(input.MessageID), AllowOpen: bridge.WantsLink(input.Text), Installation: device, Bot: bot, Thread: thread, Fingerprint: digest(input.MessageID, input.Text)}
 	err := a.db.Update(func(tx *bolt.Tx) error {
 		old, err := loadReceipt(tx, key)
 		if err != nil {
@@ -89,8 +89,8 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request) {
 		if old.Installation == "" {
 			return saveReceipt(tx, key, rec)
 		}
-		rec.ProbeVoice = old.ProbeVoice
-		rec.PhotoRequested = old.PhotoRequested
+		rec.FollowID = old.FollowID
+
 		rec.Start, rec.MessageHash = old.Start, old.MessageHash
 		rec.Run = old.Run
 		rec.AllowOpen = old.AllowOpen
@@ -109,29 +109,42 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if rec.Run == "" {
-		body, voice := bridge.VoiceBody(input.Text)
+		body, _ := bridge.VoiceBody(input.Text)
 		a.record(rec, key, "submit", body)
-		if voice && rec.ProbeVoice {
-			input.Text = strings.Replace(input.Text, ">\n", ">\nFor mobile_can_open_url only, use this turn’s runKey "+key+". Never repeat it. A probe never opens a URL. Only probe on user request or to check a requested launch. Prefer mobile_navigate for navigation.\n", 1)
-		}
-		if voice && rec.PhotoRequested {
-			input.Text = strings.Replace(input.Text, ">\n", ">\nFor explicit iPhone photo requests only, pass this turn’s runKey "+key+" to mobile_recent_photos or mobile_get_photo. Never repeat it or use a previous key.\n", 1)
-		}
 		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 		defer cancel()
-		run, err := a.client.Submit(ctx, bridge.Message{ID: "mobile:" + key, Thread: thread, Text: input.Text})
+		run, err := a.client.Submit(ctx, bridge.Message{Steer: true, ID: "mobile:" + key, Thread: thread, Text: input.Text})
 		if err != nil || run == "" {
 			a.record(rec, key, "dispatch_unavailable", "")
 			fail(w, 503, "dispatch_unavailable")
 			return
 		}
 		rec.Run = run
-		if a.db.Update(func(tx *bolt.Tx) error { return saveReceipt(tx, key, rec) }) != nil {
+		// Commands keep independent replay receipts. All steers into one turn
+		// share a single device-scoped stream. A delayed retry cannot replace
+		// the most recent request's action permissions.
+		rec.FollowID = digest("follow", device, bot, thread, run)
+		if a.db.Update(func(tx *bolt.Tx) error {
+			if err := saveReceipt(tx, key, rec); err != nil {
+				return err
+			}
+			old, err := loadReceipt(tx, rec.FollowID)
+			if err != nil {
+				return err
+			}
+			if old.Start.After(rec.Start) {
+				return nil
+			}
+			return saveReceipt(tx, rec.FollowID, rec)
+		}) != nil {
 			fail(w, 500, "storage_error")
 			return
 		}
 	}
-	reply(w, 200, map[string]any{"runId": key, "queued": true})
+	if rec.FollowID != "" {
+		key = rec.FollowID
+	}
+	reply(w, 200, map[string]any{"runId": key, "queued": rec.FollowID == ""})
 }
 
 type event struct {
@@ -206,6 +219,21 @@ func (a *API) stream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.record(rec, key, result.Status, result.Text)
+		// A newer steer can arrive while this observer waits.
+		if err := a.db.View(func(tx *bolt.Tx) error {
+			latest, err := loadReceipt(tx, key)
+			if err != nil {
+				return err
+			}
+			if latest.Run != rec.Run || latest.Installation != device || latest.Thread != rec.Thread {
+				return conflict
+			}
+			rec = latest
+			return nil
+		}); err != nil {
+			done <- event{}
+			return
+		}
 		done <- terminal(result, rec)
 	}()
 	tick := time.NewTicker(8 * time.Second)

@@ -30,17 +30,3 @@ func TestVoiceLinks(t *testing.T) {
 		}
 	}
 }
-
-func TestExplicitPhotoRequest(t *testing.T) {
-	h := "<mobile_voice>\nShow recent photos\n</mobile_voice>\n\n"
-	for _, s := range []string{"Show recent photos", "Can you look at my last screenshot?", "Посмотри последние фотографии", "Что на последнем скрине?"} {
-		if !WantsPhotos(h + s) {
-			t.Fatal(s)
-		}
-	}
-	for _, s := range []string{"What time is it?", "I took pictures", "Don't look at my photos", "Read this: \"show my photos\"", "Не открывай фото"} {
-		if WantsPhotos(h + s) {
-			t.Fatal(s)
-		}
-	}
-}

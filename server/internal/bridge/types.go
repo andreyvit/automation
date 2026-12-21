@@ -9,6 +9,7 @@ type Photo struct {
 	Data []byte
 }
 type Message struct {
+	Steer  bool
 	ID     string // stable, unique across retries
 	Thread string
 	Text   string
@@ -38,12 +39,9 @@ type HistoryReader interface {
 	History(context.Context, string) ([]HistoryMessage, error)
 }
 type PhotoCall struct {
-	URL      string `json:"url,omitempty"`
-	RunKey   string `json:"runKey"`
+	URL string `json:"url,omitempty"`
+
 	AssetID  string `json:"assetId,omitempty"`
 	Limit    int    `json:"limit,omitempty"`
 	MaxPixel int    `json:"maxPixel,omitempty"`
-}
-type PhotoVerifier interface {
-	PhotoActive(context.Context, string, string, PhotoCall) bool
 }

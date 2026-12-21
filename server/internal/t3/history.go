@@ -90,11 +90,15 @@ func stripVoice(text string) string {
 func (p projection) history() []bridge.HistoryMessage {
 	// Message records carry the author and timestamp. Turn items distinguish a
 	// final answer from provider commentary and asynchronous notifications.
+	humanRuns := map[string]bool{}
 	human := map[string]bool{}
 	finals := map[string]turnItem{}
 	for _, m := range p.Messages {
 		if m.ThreadID == p.Thread.ID && m.Role == "user" && m.CreatedBy == "user" && m.ScheduledTaskID == "" && m.SenderThreadID == "" && m.LinkedSender == nil && m.Notification == nil && !m.WorkflowScript && m.IdleCompaction == nil && m.DelegatedCompletion == nil {
 			human[m.ID] = true
+			if m.RunID != "" {
+				humanRuns[m.RunID] = true
+			}
 		}
 	}
 	for _, i := range p.TurnItems {
@@ -108,7 +112,7 @@ func (p projection) history() []bridge.HistoryMessage {
 	}
 	answers := map[string]bool{}
 	for _, r := range p.Runs {
-		if r.ThreadID == p.Thread.ID && r.Status == "completed" && human[r.UserMessageID] {
+		if r.ThreadID == p.Thread.ID && r.Status == "completed" && (human[r.UserMessageID] || humanRuns[r.ID]) {
 			answers[finals[r.ID].MessageID] = true
 		}
 	}

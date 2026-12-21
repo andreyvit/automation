@@ -63,9 +63,32 @@ func (c *Client) Submit(ctx context.Context, msg bridge.Message) (string, error)
 	// Keep chat identifiers out of the thread and T3 command logs.
 	key := fmt.Sprintf("automation-%x", sha256.Sum256([]byte(msg.ID)))
 	lookup := func() (string, error) {
-		p, err := ws.projection(ctx, msg.Thread, "runs")
+		fields := []string{"runs"}
+		if msg.Steer {
+			fields = append(fields, "turnItems", "messages")
+		}
+		p, err := ws.projection(ctx, msg.Thread, fields...)
 		if err != nil {
 			return "", err
+		}
+		if msg.Steer {
+			// T3 parks early steers until the active provider is ready.
+			for _, r := range p.Runs {
+				if r.ThreadID == msg.Thread && r.UserMessageID == key && r.SteerWhenReadyRunID != "" && r.Status == "queued" {
+					return r.SteerWhenReadyRunID, nil
+				}
+			}
+			// Steers have their own message ID but do not replace run.userMessageId.
+			for _, item := range p.TurnItems {
+				if item.Type == "user_message" && item.ThreadID == msg.Thread && item.MessageID == key && item.RunID != "" {
+					return item.RunID, nil
+				}
+			}
+			for _, m := range p.Messages {
+				if m.Role == "user" && m.ThreadID == msg.Thread && m.ID == key && m.RunID != "" {
+					return m.RunID, nil
+				}
+			}
 		}
 		var id string
 		for _, r := range p.Runs {
@@ -81,8 +104,11 @@ func (c *Client) Submit(ctx context.Context, msg bridge.Message) (string, error)
 		}
 		return id, nil
 	}
-	if id, err := lookup(); id != "" || err != nil {
-		return id, err
+	// Text steers go straight to T3. Its command receipt deduplicates retries.
+	if !msg.Steer || len(msg.Photos) > 0 {
+		if id, err := lookup(); id != "" || err != nil {
+			return id, err
+		}
 	}
 	attachments := make([]object, 0, len(msg.Photos))
 	for _, photo := range msg.Photos {
@@ -93,11 +119,18 @@ func (c *Client) Submit(ctx context.Context, msg bridge.Message) (string, error)
 		attachments = append(attachments, a)
 	}
 	var receipt struct{ Sequence *int64 }
-	err = ws.call(ctx, "orchestration.dispatchCommand", object{
+	command := object{
 		"type": "message.dispatch", "threadId": msg.Thread, "commandId": key, "messageId": key,
 		"createdBy": "user", "creationSource": "server", "dispatchMode": object{"type": "queue_after_active"}, "explicitQueue": true,
 		"text": msg.Text, "attachments": attachments,
-	}, &receipt)
+	}
+	if msg.Steer {
+		delete(command, "explicitQueue")
+		command["creationSource"] = "mobile"
+		command["dispatchMode"] = object{"type": "start_immediately"}
+		command["deliveryIntent"] = "steer"
+	}
+	err = ws.call(ctx, "orchestration.dispatchCommand", command, &receipt)
 	if err != nil {
 		return "", err
 	}

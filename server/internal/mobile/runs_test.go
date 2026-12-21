@@ -132,3 +132,23 @@ func TestNoWebFallback(t *testing.T) {
 		t.Fatal("unexpected navigation fallback")
 	}
 }
+
+func TestSameTurnSteer(t *testing.T) {
+	a := setup(t)
+	f := &fakeClient{}
+	a.client = f
+	a.Mint()
+	token, _, _, _ := a.redeem(a.code, "phone")
+	var id string
+	for _, v := range []string{"first", "next", "first"} {
+		w := request(a, "POST", "/v1/mobile/bots/planner/messages", `{"commandId":"`+v+`","messageId":"`+v+`","text":"`+v+`"}`, token)
+		result := decode(t, w.Body.String())
+		if w.Code != 200 || result["queued"] != false || id != "" && result["runId"] != id {
+			t.Fatal("inconsistent stream")
+		}
+		id = result["runId"].(string)
+	}
+	if len(f.sent) != 2 || !f.sent[0].Steer || !f.sent[1].Steer || f.sent[0].ID == f.sent[1].ID {
+		t.Fatal("steer replay")
+	}
+}

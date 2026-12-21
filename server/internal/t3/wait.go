@@ -13,6 +13,7 @@ import (
 
 type run struct {
 	ID, ThreadID, UserMessageID, Status string
+	SteerWhenReadyRunID                 string
 	QueueHeld                           bool
 }
 

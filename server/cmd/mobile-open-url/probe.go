@@ -11,8 +11,7 @@ import (
 )
 
 type probeInput struct {
-	URL    string `json:"url"`
-	RunKey string `json:"runKey"`
+	URL string `json:"url"`
 }
 type availability struct {
 	Status string `json:"status"`
@@ -20,7 +19,7 @@ type availability struct {
 
 func probe(ctx context.Context, _ *mcp.CallToolRequest, in probeInput) (*mcp.CallToolResult, availability, error) {
 	unknown := availability{"unknown"}
-	if len(in.RunKey) != 64 || !bridge.SafeLink(in.URL) {
+	if !bridge.SafeLink(in.URL) {
 		return nil, unknown, nil
 	}
 	conn, err := net.DialTimeout("unix", "/srv/automation-server/data/photos.sock", time.Second)
