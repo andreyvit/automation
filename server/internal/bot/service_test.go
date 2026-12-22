@@ -47,7 +47,7 @@ func (f *fake) Submit(ctx context.Context, m bridge.Message) (string, error) {
 	f.sent <- m
 	return m.ID, nil
 }
-func (f *fake) Wait(ctx context.Context, thread, id string) (bridge.Result, error) {
+func (f *fake) Wait(ctx context.Context, thread, id string, progress bridge.Progress) (bridge.Result, error) {
 	return bridge.Result{Status: "completed", Text: "answer " + id}, nil
 }
 func fixture(t *testing.T) (*Service, *fake) {

@@ -121,7 +121,8 @@ POST /v1/mobile/bots/{botID}/messages with commandId, messageId and text.
 Retry with the same three values. A successful response contains an opaque
 runId and queued=true (dispatch behind active work). GET
 /v1/mobile/bots/{botID}/runs/{runId} streams NDJSON. Ignore empty progress
-heartbeats. Reopen the same stream after an early EOF to recover the final
+heartbeats. A progress event with text carries a settled interim assistant
+message. Deduplicate by messageId within the run across reconnects. Reopen the same stream after an early EOF to recover the final
 completed or failed event. The server stores receipt metadata and reads
 answers from T3. Only the submitting installation and original bot can
 read that run. Phone requests never select a T3 thread directly.

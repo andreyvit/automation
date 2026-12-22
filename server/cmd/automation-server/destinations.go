@@ -59,12 +59,12 @@ func (d destinations) Submit(ctx context.Context, m bridge.Message) (string, err
 	m.Thread = dest.thread
 	return dest.client.Submit(ctx, m)
 }
-func (d destinations) Wait(ctx context.Context, target, id string) (bridge.Result, error) {
+func (d destinations) Wait(ctx context.Context, target, id string, progress bridge.Progress) (bridge.Result, error) {
 	dest, ok := d[target]
 	if !ok {
 		return bridge.Result{}, t3.ErrRejected
 	}
-	return dest.client.Wait(ctx, dest.thread, id)
+	return dest.client.Wait(ctx, dest.thread, id, progress)
 }
 
 func (d destinations) History(ctx context.Context, target string) ([]bridge.HistoryMessage, error) {

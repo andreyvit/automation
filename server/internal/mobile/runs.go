@@ -148,6 +148,7 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request) {
 }
 
 type event struct {
+	MessageID  string             `json:"messageId,omitempty"`
 	Navigation *bridge.Navigation `json:"navigation,omitempty"`
 	OpenURL    string             `json:"openURL,omitempty"`
 	Type       string             `json:"type"`
@@ -210,9 +211,15 @@ func (a *API) stream(w http.ResponseWriter, r *http.Request) {
 	// answer. Disconnecting cancels only this observer, never the submitted turn.
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+	updates := make(chan event)
 	done := make(chan event, 1)
 	go func() {
-		result, err := a.client.Wait(ctx, rec.Thread, rec.Run)
+		result, err := a.client.Wait(ctx, rec.Thread, rec.Run, func(id, text string) {
+			select {
+			case updates <- event{Type: "progress", MessageID: id, Text: text}:
+			case <-ctx.Done():
+			}
+		})
 		if err != nil {
 			a.record(rec, key, "wait_unavailable", "")
 			done <- event{}
@@ -242,6 +249,10 @@ func (a *API) stream(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-ctx.Done():
 			return
+		case e := <-updates:
+			if !a.stillEnrolled(r, device) || !send(e) {
+				return
+			}
 		case e := <-done:
 			// EOF without a terminal record tells Mobile to reconnect after a transport error.
 			if e.Type != "" && a.stillEnrolled(r, device) {

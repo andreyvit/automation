@@ -1,6 +1,7 @@
 package t3
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -62,6 +63,44 @@ func (i turnItem) blocked() bool {
 	return false
 }
 
+func (i turnItem) settled(thread, id string) bool {
+	return i.Type == "assistant_message" && i.ThreadID == thread && i.RunID == id && i.ParentItemID == "" &&
+		!i.Streaming && i.Status == "completed" && strings.TrimSpace(i.Text) != ""
+}
+
+func (i turnItem) replaces(best turnItem) bool {
+	return i.Delivery != "async" && (i.Phase == "" || i.Phase == "final_answer") &&
+		((i.Phase == "final_answer" && best.Phase == "") || (i.Phase == best.Phase && i.Ordinal >= best.Ordinal))
+}
+
+// Hold the latest unphased message until another answer supersedes it.
+// T3 may replay a live event in a later projection or after a reconnect.
+type observer struct {
+	thread, run string
+	report      bridge.Progress
+	seen        map[string]bool
+	best        turnItem
+}
+
+func (o *observer) observe(i turnItem) {
+	if o.report == nil || !i.settled(o.thread, o.run) {
+		return
+	}
+	if i.replaces(o.best) {
+		previous := o.best
+		o.best = i
+		i = previous
+	}
+	if i.MessageID == "" || i.MessageID == o.best.MessageID || o.seen[i.MessageID] {
+		return
+	}
+	if i.Delivery != "async" && i.Phase != "" && i.Phase != "commentary" && i.Phase != "partial_answer" {
+		return
+	}
+	o.seen[i.MessageID] = true
+	o.report(i.MessageID, i.Text)
+}
+
 func (p projection) result(thread, id string) (bridge.Result, error) {
 	var result bridge.Result
 	if p.Thread.ID != thread {
@@ -113,12 +152,7 @@ func (p projection) result(thread, id string) (bridge.Result, error) {
 		// phase. In that case take the latest settled top-level answer only.
 		var best turnItem
 		for _, item := range p.TurnItems {
-			if item.Type != "assistant_message" || item.ThreadID != thread || item.RunID != id || item.ParentItemID != "" ||
-				item.Streaming || item.Delivery == "async" || item.Status != "completed" || strings.TrimSpace(item.Text) == "" ||
-				(item.Phase != "" && item.Phase != "final_answer") {
-				continue
-			}
-			if (item.Phase == "final_answer" && best.Phase == "") || (item.Phase == best.Phase && item.Ordinal >= best.Ordinal) {
+			if item.settled(thread, id) && item.replaces(best) {
 				best = item
 			}
 		}
@@ -140,7 +174,7 @@ type streamItem struct {
 // A terminal event and the answer can be in different chunks of one commit.
 // Read the committed records when that happens. Never infer the answer from
 // the thread's latest message, or poll while work is running.
-func (item streamItem) refresh(thread, id string) (bool, error) {
+func (item streamItem) refresh(thread, id string, observer *observer) (bool, error) {
 	e := item.Event
 	if e.ThreadID != thread || e.Type == "" {
 		return false, ErrProtocol
@@ -166,6 +200,7 @@ func (item streamItem) refresh(thread, id string) (bool, error) {
 		if json.Unmarshal(e.Payload, &i) != nil {
 			return false, ErrProtocol
 		}
+		observer.observe(i)
 		return i.RunID == id && i.blocked(), nil
 	}
 	return false, nil
@@ -174,7 +209,7 @@ func (item streamItem) refresh(thread, id string) (bool, error) {
 // Wait subscribes from a fresh snapshot on every call, including after a
 // restart. On a disconnect the caller can safely call Wait with the same IDs.
 // Canceling ctx tears down the socket and subscription without stopping T3.
-func (c *Client) Wait(ctx context.Context, thread, id string) (bridge.Result, error) {
+func (c *Client) Wait(ctx context.Context, thread, id string, progress bridge.Progress) (bridge.Result, error) {
 	var zero bridge.Result
 	if strings.TrimSpace(thread) == "" || id == "" {
 		return zero, ErrRejected
@@ -192,6 +227,7 @@ func (c *Client) Wait(ctx context.Context, thread, id string) (bridge.Result, er
 	initial, stop := context.WithTimeout(ctx, 30*time.Second)
 	defer stop()
 	snapshot := false
+	obs := observer{thread: thread, run: id, report: progress, seen: make(map[string]bool)}
 	for {
 		var f frame
 		if len(ws.pending) > 0 {
@@ -232,7 +268,7 @@ func (c *Client) Wait(ctx context.Context, thread, id string) (bridge.Result, er
 				if !snapshot {
 					return zero, ErrProtocol
 				}
-				need, err := item.refresh(thread, id)
+				need, err := item.refresh(thread, id, &obs)
 				if err != nil {
 					return zero, err
 				}
@@ -249,6 +285,12 @@ func (c *Client) Wait(ctx context.Context, thread, id string) (bridge.Result, er
 			result, err := p.result(thread, id)
 			if err != nil {
 				return zero, err
+			}
+			if progress != nil {
+				slices.SortStableFunc(p.TurnItems, func(a, b turnItem) int { return cmp.Compare(a.Ordinal, b.Ordinal) })
+				for _, i := range p.TurnItems {
+					obs.observe(i)
+				}
 			}
 			if result.Status != "" {
 				// T3's v2 reader splits on the first slash and takes both IDs literally.

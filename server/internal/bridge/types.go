@@ -23,10 +23,13 @@ type Result struct {
 	Link       string
 }
 
+// Progress receives settled interim messages synchronously before Wait returns.
+type Progress func(messageID, text string)
+
 // Client separates durable acceptance from waiting for a run to finish.
 type Client interface {
 	Submit(context.Context, Message) (runID string, err error)
-	Wait(ctx context.Context, thread, runID string) (Result, error)
+	Wait(ctx context.Context, thread, runID string, progress Progress) (Result, error)
 }
 
 type HistoryMessage struct {

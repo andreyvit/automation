@@ -19,7 +19,7 @@ func (p *routeProbe) Submit(_ context.Context, m bridge.Message) (string, error)
 	p.submitted = m.Thread
 	return "run", p.err
 }
-func (p *routeProbe) Wait(_ context.Context, thread, run string) (bridge.Result, error) {
+func (p *routeProbe) Wait(_ context.Context, thread, run string, progress bridge.Progress) (bridge.Result, error) {
 	p.waited = thread
 	return bridge.Result{}, p.err
 }
@@ -39,7 +39,7 @@ func TestSplitDestinations(t *testing.T) {
 	d[therapy] = destination{server, d[therapy].thread}
 	for _, key := range []string{remote, therapy, "unconfigured"} {
 		_, err := d.Submit(t.Context(), bridge.Message{Thread: key})
-		_, waitErr := d.Wait(t.Context(), key, "run")
+		_, waitErr := d.Wait(t.Context(), key, "run", nil)
 		want := map[string]error{remote: offline, therapy: nil, "unconfigured": t3.ErrRejected}[key]
 		if err != want || waitErr != want {
 			t.Fatal("unexpected fallback", err, waitErr)

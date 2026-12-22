@@ -258,7 +258,7 @@ func (s *Service) process(ctx context.Context, id int64, j job) error {
 		var outage reconnect
 		for {
 			start := time.Now()
-			result, err = s.t3.Wait(ctx, s.Routes[j.Route], j.Run)
+			result, err = s.t3.Wait(ctx, s.Routes[j.Route], j.Run, nil)
 			if err == nil || ctx.Err() != nil {
 				break
 			}

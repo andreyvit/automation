@@ -369,7 +369,7 @@ func TestReplayAndWait(t *testing.T) {
 	if id != "run" || err != nil || f.uploads.Load() != 1 {
 		t.Fatalf("replay: %v", err)
 	}
-	result, err := restarted.Wait(t.Context(), msg.Thread, id)
+	result, err := restarted.Wait(t.Context(), msg.Thread, id, nil)
 	if err != nil || result.Status != "completed" || result.Text != "right" || result.Link != "t3-thread://v2/fixture/thread" {
 		t.Fatalf("wait: %+v, %v", result, err)
 	}
@@ -464,10 +464,10 @@ func TestWaitSnapshotAndReconnect(t *testing.T) {
 				p["turnItems"] = []object{answer("other", "unrelated", 7)}
 				w.chunk(snapshot(p))
 			})
-			if _, err := f.client.Wait(t.Context(), "thread", "target"); !errors.Is(err, ErrTransport) {
+			if _, err := f.client.Wait(t.Context(), "thread", "target", nil); !errors.Is(err, ErrTransport) {
 				t.Fatalf("disconnect: %v", err)
 			}
-			got, err := f.client.Wait(t.Context(), "thread", "target")
+			got, err := f.client.Wait(t.Context(), "thread", "target", nil)
 			if err != nil || got.Status != tc.want || got.Text != "" || got.Link == "" {
 				t.Fatalf("result %+v, %v", got, err)
 			}
@@ -489,7 +489,7 @@ func TestWaitCancellation(t *testing.T) {
 			t.Error("socket did not close on cancellation")
 		}
 	})
-	if _, err := f.client.Wait(ctx, "thread", "run"); !errors.Is(err, context.Canceled) {
+	if _, err := f.client.Wait(ctx, "thread", "run", nil); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 	<-closed
@@ -519,7 +519,7 @@ func TestFailClosed(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := setup(t, func(w *wire) { w.expect("orchestration.subscribeThread"); tc.reply(w) })
-			_, err := f.client.Wait(t.Context(), "thread", "run")
+			_, err := f.client.Wait(t.Context(), "thread", "run", nil)
 			if !errors.Is(err, tc.want) || strings.Contains(err.Error(), "private") {
 				t.Fatal("wrong failure category or disclosure")
 			}
@@ -551,7 +551,7 @@ func TestWaitInFlightEvent(t *testing.T) {
 		p["turnItems"] = []object{answer("run", "done", 1)}
 		w.success(p)
 	})
-	got, err := f.client.Wait(t.Context(), "thread", "run")
+	got, err := f.client.Wait(t.Context(), "thread", "run", nil)
 	if err != nil || got.Text != "done" {
 		t.Fatalf("missed completion: %+v %v", got, err)
 	}
@@ -581,7 +581,7 @@ func TestRecoverRunOutsideSnapshot(t *testing.T) {
 		full["turnItems"] = []object{answer("run", "recovered", 1), answer("later", "unrelated", 2)}
 		w.success(full)
 	})
-	r, err := f.client.Wait(t.Context(), "thread", "run")
+	r, err := f.client.Wait(t.Context(), "thread", "run", nil)
 	if err != nil || r.Status != "completed" || r.Text != "recovered" || !strings.HasSuffix(r.Link, "/thread") {
 		t.Fatal(r, err)
 	}
@@ -626,4 +626,70 @@ func TestMobileSteer(t *testing.T) {
 		}
 	}
 	f.contract(t)
+}
+
+func TestProgressReplay(t *testing.T) {
+	message := func(id, phase string, n int) object {
+		m := answer("run", "same", n)
+		m["messageId"], m["phase"] = id, phase
+		return m
+	}
+	first := message("a", "commentary", 1)
+	second := message("b", "partial_answer", 2)
+	async := message("c", "", 3)
+	async["delivery"] = "async"
+	unphased := message("d", "", 4)
+	final := message("e", "final_answer", 5)
+	final["text"] = "done"
+	finished := state(runRecord("run", "completed"))
+	finished["turnItems"] = []object{final, second, first, async, unphased}
+	var attempts atomic.Int32
+	live := make(chan struct{})
+	f := setup(t, func(w *wire) {
+		w.expect("orchestration.subscribeThread")
+		if attempts.Add(1) > 1 {
+			w.chunk(snapshot(finished))
+			return
+		}
+		p := state(runRecord("run", "running"))
+		p["turnItems"] = []object{first}
+		w.chunk(snapshot(p))
+		w.expect("Ack")
+		event := func(m object) object {
+			return object{"kind": "event", "event": object{"threadId": "thread", "runId": "run", "type": "turn-item.updated", "payload": m}}
+		}
+		for field, value := range (object{"threadId": "other", "runId": "other", "parentItemId": "child", "type": "reasoning", "streaming": true, "status": "running", "text": " ", "messageId": ""}) {
+			m := message("bad", "commentary", 2)
+			m[field] = value
+			w.chunk(event(m))
+			w.expect("Ack")
+		}
+		tool := message("tool", "commentary", 2)
+		tool["type"] = "dynamic_tool"
+		w.chunk(event(tool), event(first), event(second), event(async), event(unphased), event(final))
+		w.expect("Ack")
+		select {
+		case <-live:
+		case <-time.After(time.Second):
+			t.Error("progress delayed until completion")
+		}
+		w.chunk(object{"kind": "event", "event": object{"threadId": "thread", "runId": "run", "type": "run.updated", "payload": runRecord("run", "completed")}})
+		w.expect("orchestration.getThreadProjection")
+		w.success(finished)
+	})
+	for attempt := range 2 {
+		ids := ""
+		result, err := f.client.Wait(t.Context(), "thread", "run", func(id, text string) {
+			if text != "same" {
+				t.Errorf("unexpected text %q", text)
+			}
+			ids += id
+			if attempt == 0 && ids == "abcd" {
+				close(live)
+			}
+		})
+		if err != nil || ids != "abcd" || result.Text != "done" {
+			t.Fatalf("attempt %d: %q %+v %v", attempt, ids, result, err)
+		}
+	}
 }

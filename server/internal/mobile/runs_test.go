@@ -17,8 +17,9 @@ func (f *fakeClient) Submit(_ context.Context, m bridge.Message) (string, error)
 	f.sent = append(f.sent, m)
 	return "hidden-run", nil
 }
-func (f *fakeClient) Wait(_ context.Context, thread, id string) (bridge.Result, error) {
+func (f *fakeClient) Wait(_ context.Context, thread, id string, progress bridge.Progress) (bridge.Result, error) {
 	f.waits++
+	progress("id-1", "checking")
 	if thread != "private-planner" || id != "hidden-run" {
 		return bridge.Result{Status: "failed"}, nil
 	}
@@ -65,9 +66,10 @@ func TestMessageRouting(t *testing.T) {
 		if w.Code != 200 || w.Header().Get("Content-Type") != "application/x-ndjson" {
 			t.Fatal(w.Code)
 		}
-		var progress, final event
+		var heartbeat, progress, final event
 		d := json.NewDecoder(w.Body)
-		if d.Decode(&progress) != nil || progress.Type != "progress" || d.Decode(&final) != nil || final != (event{Type: "completed", Text: "hello\nworld"}) {
+		if d.Decode(&heartbeat) != nil || heartbeat != (event{Type: "progress"}) ||
+			d.Decode(&progress) != nil || progress != (event{Type: "progress", MessageID: "id-1", Text: "checking"}) || d.Decode(&final) != nil || final != (event{Type: "completed", Text: "hello\nworld"}) {
 			t.Fatal("missing terminal")
 		}
 	}
@@ -93,8 +95,8 @@ func TestVoiceOpenStream(t *testing.T) {
 	stream := path + "runs/" + decode(t, w.Body.String())["runId"].(string)
 	for range 2 {
 		d := json.NewDecoder(request(a, "GET", stream, "", token).Body)
-		var start, end event
-		if d.Decode(&start) != nil || start.OpenURL != "" || d.Decode(&end) != nil || end.Type != "completed" || end.OpenURL != "https://example.org" {
+		var start, update, end event
+		if d.Decode(&start) != nil || start.OpenURL != "" || d.Decode(&update) != nil || update.Type != "progress" || update.OpenURL != "" || d.Decode(&end) != nil || end.Type != "completed" || end.OpenURL != "https://example.org" {
 			t.Fatal("bad navigation stream")
 		}
 	}
