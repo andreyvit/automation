@@ -15,7 +15,7 @@ final class InputTests: XCTestCase {
     }
 
     func testDeckActions() {
-        let expected = ["astra", "fable", "neon", "sol", "opus", "grok"]
+        let expected = ["astra", "opus", "neon", "sol", "fable", "grok"]
         for (index, name) in expected.enumerated() {
             XCTAssertEqual(Action(.key(index)), .t3(name))
         }

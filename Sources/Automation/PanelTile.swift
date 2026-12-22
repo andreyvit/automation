@@ -1,8 +1,8 @@
 import AppKit
 
 enum PanelTile: String, CaseIterable {
-    case astra = "Astra", fable = "Fable", neon = "Neon"
-    case sol = "Sol", opus = "Opus", grok = "Grok"
+    case astra = "Astra", opus = "Opus", neon = "Neon"
+    case sol = "Sol", fable = "Fable", grok = "Grok"
 
     var provider: String {
         switch self {

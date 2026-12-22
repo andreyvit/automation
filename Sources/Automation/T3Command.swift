@@ -59,7 +59,7 @@ enum T3Command {
         case "astra": self = .model(Model(name: "GPT-6.3-Astra", provider: "Codex"))
         case "sol": self = .model(Model(name: "GPT-6.2-Sol", provider: "Codex"))
         case "fable": self = .model(Model(name: "Claude Fable 5.2", provider: "Claude"))
-        case "opus": self = .model(Model(name: "Claude Opus 5.5", provider: "Claude"))
+        case "opus": self = .model(Model(name: "Claude Opus 5.6", provider: "Claude"))
         case "neon": self = .model(Model(name: "Gemini Neon", provider: "Antigravity", aliases: ["Gemini 4 Neon"]))
         case "grok": self = .model(Model(name: "Grok 4.6", provider: "Grok"))
         case "grok-alt": self = .model(Model(name: "Grok 4.7", provider: "Grok"))

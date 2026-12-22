@@ -3,6 +3,8 @@
 A background Mac app for switching apps, controlling T3 Code and driving the AJAZZ AKP03E revision 2.
 Keyboard and deck events share one command queue. Shortcuts live in Swift.
 
+[Automation Mobile voice guide](docs/mobile-voice-guide.md) covers the mic, sending, pausing and stopping.
+
 ## Install
 
 Use macOS 14 or newer with the Swift toolchain. No third-party dependencies.
@@ -308,7 +310,7 @@ reasoning effort to T3.
 | Key | Action |
 | --- | --- |
 | Ctrl-A / S | GPT-6.3 Astra / GPT-6.2 Sol |
-| Ctrl-B / O | Claude Fable 5.2 / Opus 5.5 |
+| Ctrl-O / B | Claude Opus 5.6 / Fable 5.2 |
 | Ctrl-E | Gemini Neon |
 | Ctrl-G / Ctrl-Shift-G | Grok 4.6 / Grok 4.7 with Fast enabled |
 | Ctrl-L / M / H / X | Low / Medium / High / Extra High |
@@ -318,8 +320,8 @@ reasoning effort to T3.
 
 | AJAZZ | Left | Center | Right |
 | --- | --- | --- | --- |
-| Top row | Astra | Fable | Neon |
-| Bottom row | Sol | Opus | Grok 4.6 |
+| Top row | Astra | Opus | Neon |
+| Bottom row | Sol | Fable | Grok 4.6 |
 | Knob turn | Effort | System volume | Speed |
 | Knob press | Medium | Play or pause | Same as Ctrl-F |
 | Round buttons | Previous track | Mute | Next track |

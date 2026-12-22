@@ -162,7 +162,7 @@ enum ShortcutCatalog {
             return ShortcutRow(name: app.name, keys: chord(app.key, app.modifiers),
                                detail: installed ? action : "Not installed", icon: lookup.icon(app.name))
         }
-        let models = ["astra", "sol", "fable", "opus", "neon", "grok", "grok-alt"].compactMap { command -> ShortcutRow? in
+        let models = ["astra", "sol", "opus", "fable", "neon", "grok", "grok-alt"].compactMap { command -> ShortcutRow? in
             guard case .model(let model) = try? T3Command(command) else { return nil }
             return ai(command, model.name, command == "grok-alt" ? "Fast" : "")
         }

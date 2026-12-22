@@ -17,12 +17,13 @@ final class PanelTests: XCTestCase {
         {"id":"gemini","state":"ok","observed_at":"2025-01-01T00:00:00Z","remaining_percent":53.7},
         {"id":"grok","state":"ok","observed_at":"2025-01-01T00:00:00Z","remaining_percent":40}
         """)
-        XCTAssertEqual(PanelTile.allCases.map(\.rawValue), ["Astra", "Fable", "Neon", "Sol", "Opus", "Grok"])
+        XCTAssertEqual(PanelTile.allCases.map(\.rawValue), ["Astra", "Opus", "Neon", "Sol", "Fable", "Grok"])
         let values = PanelTile.allCases.map { snapshot.reading(for: $0, now: now) }
-        XCTAssertEqual(values.map { $0?.percent }, [0, 100, 54, 0, 25, 40])
+        XCTAssertEqual(values.map { $0?.percent }, [0, 25, 54, 0, 100, 40])
         XCTAssertEqual(values[0]?.pace, 0.5)
-        XCTAssertEqual(values[1]?.pace, 1)
+        XCTAssertNil(values[1]?.pace)
         XCTAssertNil(values[2]?.pace)
+        XCTAssertEqual(values[4]?.pace, 1)
     }
 
     func testFableIsIndependent() throws {

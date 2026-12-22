@@ -5,7 +5,7 @@ final class T3Tests: XCTestCase {
     func testFavorites() throws {
         for (command, name, provider) in [
             ("astra", "GPT-6.3-Astra", "Codex"), ("sol", "GPT-6.2-Sol", "Codex"),
-            ("opus", "Claude Opus 5.5", "Claude"), ("fable", "Claude Fable 5.2", "Claude"),
+            ("opus", "Claude Opus 5.6", "Claude"), ("fable", "Claude Fable 5.2", "Claude"),
             ("neon", "Gemini Neon", "Antigravity"), ("neon", "Gemini 4 Neon", "Antigravity"),
             ("grok", "Grok 4.6", "Grok"),
             ("grok-alt", "Grok 4.7", "Grok"),
@@ -59,7 +59,7 @@ final class T3Tests: XCTestCase {
         XCTAssertEqual(T3Command.displayedOption(.speed, trigger: label, choices: speed), 2)
         XCTAssertEqual(T3Command.displayedOption(.effort, trigger: label, choices: effort), 3)
         XCTAssertEqual(T3Command.displayedOption(.speed, trigger: "Grok 4.7 Fast, Medium", choices: speed), 0)
-        XCTAssertEqual(T3Command.displayedOption(.speed, trigger: "Claude Opus 5.5, Max Fast", choices: speed), 1)
+        XCTAssertEqual(T3Command.displayedOption(.speed, trigger: "Claude Opus 5.6, Max Fast", choices: speed), 1)
         XCTAssertNil(T3Command.displayedOption(.effort, trigger: "Claude Fable 5.2", choices: effort))
     }
 
