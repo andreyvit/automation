@@ -281,6 +281,12 @@ final class MeetingMonitorTests: XCTestCase {
         XCTAssertEqual(ZoomNameFilter.sanitize("John Smith, unmuted"), "John Smith")
         XCTAssertEqual(ZoomNameFilter.sanitize("John Smith, audio, video"), "John Smith")
         XCTAssertEqual(ZoomNameFilter.sanitize("John Smith (Host), audio muted, video off"), "John Smith")
+        XCTAssertEqual(ZoomNameFilter.sanitize("Mia Choi, Computer audio muted, Video off"), "Mia Choi")
+        XCTAssertEqual(ZoomNameFilter.sanitize("Ram Bhupal, Computer audio unmuted, Video on"), "Ram Bhupal")
+        XCTAssertEqual(ZoomNameFilter.sanitize("Anton K., Computer audio muted, Video off"), "Anton K.")
+        XCTAssertEqual(ZoomNameFilter.sanitize("Egor, Computer audio muted, Video off"), "Egor")
+        XCTAssertEqual(ZoomNameFilter.sanitize("Jane Doe, Phone audio muted, Video off"), "Jane Doe")
+        XCTAssertEqual(ZoomNameFilter.sanitize("Jane Doe, No audio, Video off"), "Jane Doe")
         XCTAssertEqual(ZoomNameFilter.sanitize("Speaking: Elena Ivanova"), "Elena Ivanova")
         XCTAssertEqual(ZoomNameFilter.sanitize("Елена Иванова (Host), muted"), "Елена Иванова")
         XCTAssertEqual(ZoomNameFilter.sanitize("Андрей Таранцов (Me)"), "Андрей Таранцов")
@@ -548,5 +554,134 @@ final class MeetingMonitorTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: tmp.appendingPathComponent("rec-123-zoom-ax-start.txt")), "# dump start\n")
         XCTAssertEqual(try String(contentsOf: tmp.appendingPathComponent("rec-123-zoom-ax-2m.txt")), "# dump 2m\n")
         XCTAssertEqual(try String(contentsOf: tmp.appendingPathComponent("rec-123-zoom-ax-10m.txt")), "# dump 10m\n")
+    }
+
+    func testExtractFromRealZoomAXTreesDec21Dec22Dec23() {
+        // Real Zoom Workplace AX tree from Dec 23 side-by-side gallery + screen share.
+        let dec23Nodes: [ZoomAXNode] = [
+            ZoomAXNode(role: "AXWindow", subrole: "AXStandardWindow", title: "Zoom Meeting", description: nil, value: nil, identifier: "zm.meeting.window.main", depth: 0, inParticipantContainer: false),
+            ZoomAXNode(role: "AXTabGroup", subrole: nil, title: nil, description: "Antonio Casas, Computer audio unmuted, Video off", value: nil, identifier: nil, depth: 1, inParticipantContainer: false),
+            ZoomAXNode(role: "AXImage", subrole: nil, title: nil, description: nil, value: nil, identifier: nil, depth: 2, inParticipantContainer: false),
+            ZoomAXNode(role: "AXButton", subrole: nil, title: nil, description: "Antonio Casas", value: nil, identifier: nil, depth: 2, inParticipantContainer: false),
+            ZoomAXNode(role: "AXTabGroup", subrole: nil, title: nil, description: "Andrey Tarantsov, Computer audio unmuted, Video off", value: nil, identifier: nil, depth: 1, inParticipantContainer: false),
+            ZoomAXNode(role: "AXTabGroup", subrole: nil, title: nil, description: "Ram Bhupal, Computer audio unmuted, Video on", value: nil, identifier: nil, depth: 1, inParticipantContainer: false),
+            ZoomAXNode(role: "AXButton", subrole: nil, title: nil, description: "Mute my audio", value: nil, identifier: "audio", depth: 1, inParticipantContainer: false),
+            ZoomAXNode(role: "AXButton", subrole: nil, title: nil, description: "Open participants panel, closed, 3 participants", value: nil, identifier: "participant", depth: 1, inParticipantContainer: false),
+            ZoomAXNode(role: "AXButton", subrole: nil, title: nil, description: "Bubble house discussion", value: nil, identifier: "MeetingTopBarInfoButton", depth: 1, inParticipantContainer: false),
+            ZoomAXNode(role: "AXUnknown", subrole: nil, title: nil, description: "Ram Bhupal's screen, selected", value: nil, identifier: nil, depth: 1, inParticipantContainer: false),
+            ZoomAXNode(role: "AXButton", subrole: nil, title: nil, description: "Ram Bhupal's screen, selected", value: nil, identifier: nil, depth: 2, inParticipantContainer: false),
+            ZoomAXNode(role: "AXButton", subrole: nil, title: "Start AI Notes", description: "Open Notes pop-up; My Notes is off", value: nil, identifier: nil, depth: 1, inParticipantContainer: false),
+            ZoomAXNode(role: "AXButton", subrole: nil, title: nil, description: "View options, Side-by-side: Gallery", value: nil, identifier: nil, depth: 1, inParticipantContainer: false),
+        ]
+        let dec23 = ZoomNameFilter.extractFromNodes(dec23Nodes, fallbackTitle: "Zoom Meeting")
+        XCTAssertEqual(dec23.names, ["Antonio Casas", "Andrey Tarantsov", "Ram Bhupal"])
+        XCTAssertEqual(dec23.title, "Bubble house discussion")
+
+        // Real Zoom Workplace AX tree from Dec 22 with profile buttons & Bubbleroom title.
+        let dec22Nodes: [ZoomAXNode] = [
+            ZoomAXNode(role: "AXTabGroup", subrole: nil, title: nil, description: "Mia Choi, Computer audio muted, Video off", value: nil, identifier: nil, depth: 1, inParticipantContainer: false),
+            ZoomAXNode(role: "AXButton", subrole: nil, title: nil, description: "View Mia Choi's profile", value: nil, identifier: nil, depth: 2, inParticipantContainer: false),
+            ZoomAXNode(role: "AXTabGroup", subrole: nil, title: nil, description: "Brian Mao, Computer audio unmuted, Video off", value: nil, identifier: nil, depth: 1, inParticipantContainer: false),
+            ZoomAXNode(role: "AXTabGroup", subrole: nil, title: nil, description: "Andrey Tarantsov, Computer audio unmuted, Video off", value: nil, identifier: nil, depth: 1, inParticipantContainer: false),
+            ZoomAXNode(role: "AXTabGroup", subrole: nil, title: nil, description: "Rohan Sinha, Computer audio unmuted, Video off", value: nil, identifier: nil, depth: 1, inParticipantContainer: false),
+            ZoomAXNode(role: "AXButton", subrole: nil, title: nil, description: "Bubbleroom", value: nil, identifier: "MeetingTopBarInfoButton", depth: 1, inParticipantContainer: false),
+        ]
+        let dec22 = ZoomNameFilter.extractFromNodes(dec22Nodes, fallbackTitle: "Zoom Meeting")
+        XCTAssertEqual(dec22.names, ["Mia Choi", "Brian Mao", "Andrey Tarantsov", "Rohan Sinha"])
+        XCTAssertEqual(dec22.title, "Bubbleroom")
+
+        // Real Zoom Workplace AX tree from Dec 21 with 10 gallery tiles (including single-word and initial names).
+        let dec21Descs = [
+            "read.ai meeting notes, Computer audio unmuted, Video off",
+            "Egor, Computer audio muted, Video off",
+            "Alexey Baranov, Computer audio muted, Video off",
+            "Tam Nguyen, Computer audio muted, Video off",
+            "June Kim, Computer audio muted, Video off",
+            "Brian Mao, Computer audio unmuted, Video off",
+            "Mia Choi, Computer audio unmuted, Video off",
+            "Anton K., Computer audio muted, Video off",
+            "Rohan Sinha, Computer audio unmuted, Video off",
+            "Andrey Tarantsov, Computer audio unmuted, Video off",
+        ]
+        let dec21Nodes = dec21Descs.map {
+            ZoomAXNode(role: "AXTabGroup", subrole: nil, title: nil, description: $0, value: nil, identifier: nil, depth: 1, inParticipantContainer: false)
+        }
+        let dec21 = ZoomNameFilter.extractFromNodes(dec21Nodes, fallbackTitle: "Zoom Meeting")
+        XCTAssertEqual(dec21.names, [
+            "read.ai meeting notes", "Egor", "Alexey Baranov", "Tam Nguyen",
+            "June Kim", "Brian Mao", "Mia Choi", "Anton K.", "Rohan Sinha", "Andrey Tarantsov",
+        ])
+        XCTAssertEqual(dec21.title, "Zoom Meeting")
+    }
+
+    func testSpeakerReaderPublishesNonGenericRoomTitleOnce() {
+        let reader = MeetingSpeakerReader(
+            initialDelay: 0.01,
+            repeatInterval: 0.05,
+            reader: { _, _ in (["Ram Bhupal"], "Bubble house discussion", nil) },
+            processAliveCheck: { _ in true }
+        )
+
+        var titles: [String] = []
+        let gotTitle = expectation(description: "got non-generic title")
+        reader.startSampling(
+            recordingId: "rec-title",
+            pid: 999,
+            writeDiagnostics: false,
+            onTitle: { title in
+                XCTAssertTrue(Thread.isMainThread)
+                titles.append(title)
+                if titles.count == 1 { gotTitle.fulfill() }
+            },
+            onSpeakers: { _ in }
+        )
+        wait(for: [gotTitle], timeout: 2.0)
+        reader.stopSampling()
+        XCTAssertEqual(titles, ["Bubble house discussion"])
+    }
+
+    func testMonitorSetRecordingActiveImmediatelyDetectsOngoingZoomCall() {
+        let lock = NSLock()
+        var currentAudio: [AudioProcessSignal] = []
+        var currentAssertions: [PowerAssertionSignal] = []
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+
+        let monitor = MeetingMonitor(
+            confirmationCount: 2,
+            minConfirmationInterval: 2.5,
+            boundedPollInterval: 5.0,
+            subscribeToSystemEvents: false,
+            audioProcessesProvider: { lock.lock(); defer { lock.unlock() }; return currentAudio },
+            powerAssertionsProvider: { lock.lock(); defer { lock.unlock() }; return currentAssertions },
+            windowTitlesProvider: { _ in ["Zoom Meeting"] },
+            safariRunningProvider: { true },
+            resolveByPID: { _ in nil },
+            resolveMainApp: { _ in nil },
+            nowProvider: { now }
+        )
+
+        let detected = expectation(description: "detected ongoing Zoom call when recording starts")
+        var received: DetectedMeeting?
+        monitor.onChange = { meeting in
+            if let meeting {
+                received = meeting
+                detected.fulfill()
+            }
+        }
+
+        monitor.start()
+
+        // Zoom is already active in a call, but no CoreAudio callback arrived.
+        lock.lock()
+        currentAudio = [AudioProcessSignal(bundleIdentifier: "us.zoom.xos", pid: 28901, isRunningInput: true, isRunningOutput: true)]
+        currentAssertions = [PowerAssertionSignal(pid: 28901, processName: "zoom.us", assertName: "Describe Activity Type", assertType: "NoDisplaySleepAssertion")]
+        lock.unlock()
+
+        monitor.setRecordingActive(true)
+        wait(for: [detected], timeout: 2.0)
+        XCTAssertEqual(received?.appName, "Zoom")
+        XCTAssertEqual(received?.pid, 28901)
+        monitor.setRecordingActive(false)
+        monitor.stop()
     }
 }

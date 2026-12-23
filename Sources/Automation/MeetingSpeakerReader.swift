@@ -190,6 +190,19 @@ enum ZoomNameFilter {
     ]
 
     private static let trailingCommaClauses: [String] = [
+        "computer audio muted",
+        "computer audio unmuted",
+        "computer audio on",
+        "computer audio off",
+        "computer audio",
+        "phone audio muted",
+        "phone audio unmuted",
+        "phone audio",
+        "dial-in audio muted",
+        "dial-in audio unmuted",
+        "no audio",
+        "connecting to audio",
+        "connecting audio",
         "audio muted",
         "audio unmuted",
         "audio on",
@@ -208,13 +221,17 @@ enum ZoomNameFilter {
         "microphone off",
         "screen sharing",
         "sharing screen",
+        "sharing",
         "hand raised",
         "raised hand",
+        "raising hand",
         "not muted",
         "unmuted",
         "muted",
         "audio",
         "video",
+        "active speaker",
+        "currently speaking",
         "speaking",
         "talking",
         "spotlighted",
@@ -419,6 +436,17 @@ enum ZoomNameFilter {
         return text
     }
 
+    static func isGenericMeetingTitle(_ title: String?) -> Bool {
+        guard let title else { return true }
+        let lower = collapseWhitespace(title).lowercased()
+        return lower.isEmpty
+            || lower == "zoom"
+            || lower == "zoom meeting"
+            || lower == "zoom webinar"
+            || lower == "zoom workplace"
+            || lower == "meeting"
+    }
+
     static func deduplicate(_ rawNames: [String]) -> [String] {
         var seen = Set<String>()
         var result: [String] = []
@@ -430,6 +458,70 @@ enum ZoomNameFilter {
             }
         }
         return result
+    }
+
+    /// Pure participant and meeting-title extractor over captured Zoom AX nodes.
+    static func extractFromNodes(_ nodes: [ZoomAXNode], fallbackTitle: String? = nil) -> (names: [String], title: String?) {
+        var rawCandidates: [String] = []
+        var topBarTitle: String?
+
+        for node in nodes {
+            if node.identifier == "MeetingTopBarInfoButton" {
+                let candidateTitle = collapseWhitespace(node.description ?? node.title ?? "")
+                if !isGenericMeetingTitle(candidateTitle) && !containsPrivacyWord(candidateTitle.lowercased()) {
+                    topBarTitle = candidateTitle
+                }
+                continue
+            }
+
+            let isStaticText = node.role == "AXStaticText"
+            if node.inParticipantContainer {
+                if isStaticText, let value = node.value { rawCandidates.append(value) }
+                if let title = node.title { rawCandidates.append(title) }
+                if let desc = node.description { rawCandidates.append(desc) }
+                continue
+            }
+
+            guard node.depth >= 1 else { continue }
+            let role = node.role ?? ""
+            let isCandidateRole = role == "AXTabGroup"
+                || role == "AXGroup"
+                || role == "AXCell"
+                || role == "AXLayoutItem"
+                || role == "AXButton"
+                || isStaticText
+            guard isCandidateRole else { continue }
+
+            let idLower = (node.identifier ?? "").lowercased()
+            let looksLikeTile = idLower.contains("video")
+                || idLower.contains("gallery")
+                || idLower.contains("participant")
+                || idLower.contains("attendee")
+                || idLower.contains("speaker")
+                || idLower.contains("avatar")
+                || idLower.contains("tile")
+            let combinedLower = "\(node.title ?? "") \(node.description ?? "") \(node.value ?? "")".lowercased()
+            let hasParticipantCue = combinedLower.contains("(host")
+                || combinedLower.contains("(me)")
+                || combinedLower.contains("(co-host")
+                || combinedLower.contains("(guest)")
+                || combinedLower.contains("(external)")
+                || combinedLower.contains(", computer audio")
+                || combinedLower.contains(", phone audio")
+                || combinedLower.contains(", no audio")
+                || combinedLower.contains(", connecting to audio")
+                || combinedLower.contains(", muted")
+                || combinedLower.contains(", unmuted")
+                || combinedLower.contains(", audio")
+                || combinedLower.contains(", video")
+            if looksLikeTile || hasParticipantCue {
+                if isStaticText, let value = node.value { rawCandidates.append(value) }
+                if let title = node.title { rawCandidates.append(title) }
+                if let desc = node.description { rawCandidates.append(desc) }
+            }
+        }
+
+        return (deduplicate(rawCandidates), topBarTitle ?? fallbackTitle)
     }
 
     // MARK: - Helpers
@@ -522,7 +614,18 @@ enum ZoomNameFilter {
     }
 }
 
-// MARK: - Zoom AX Speaker Reader
+// MARK: - Zoom AX Node Model & Speaker Reader
+
+struct ZoomAXNode: Equatable, Sendable {
+    var role: String?
+    var subrole: String?
+    var title: String?
+    var description: String?
+    var value: String?
+    var identifier: String?
+    var depth: Int
+    var inParticipantContainer: Bool
+}
 
 final class MeetingSpeakerReader {
     typealias ZoomReadResult = (names: [String], title: String?, rawDump: String?)
@@ -557,6 +660,7 @@ final class MeetingSpeakerReader {
     private var completedDumpTags: Set<String> = []
     private var accumulatedSpeakers: [String] = []
     private var accumulatedLower: Set<String> = []
+    private var lastPublishedTitle: String?
 
     convenience init() {
         self.init(
@@ -592,6 +696,7 @@ final class MeetingSpeakerReader {
         pid: Int32,
         diagnosticsRoot: URL = MeetingPaths.diagnosticsRoot,
         writeDiagnostics: Bool = true,
+        onTitle: ((String) -> Void)? = nil,
         onSpeakers: @escaping ([String]) -> Void
     ) {
         queue.async { [weak self] in
@@ -605,6 +710,7 @@ final class MeetingSpeakerReader {
             self.completedDumpTags.removeAll()
             self.accumulatedSpeakers.removeAll()
             self.accumulatedLower.removeAll()
+            self.lastPublishedTitle = nil
 
             let timer = DispatchSource.makeTimerSource(queue: self.queue)
             timer.schedule(
@@ -619,6 +725,7 @@ final class MeetingSpeakerReader {
                     pid: pid,
                     diagnosticsRoot: diagnosticsRoot,
                     writeDiagnostics: writeDiagnostics,
+                    onTitle: onTitle,
                     onSpeakers: onSpeakers
                 )
             }
@@ -647,6 +754,7 @@ final class MeetingSpeakerReader {
         pid: Int32,
         diagnosticsRoot: URL,
         writeDiagnostics: Bool,
+        onTitle: ((String) -> Void)?,
         onSpeakers: @escaping ([String]) -> Void
     ) {
         guard sessionToken == token else { return }
@@ -679,6 +787,17 @@ final class MeetingSpeakerReader {
         }
         if postElapsed >= 600 {
             stopSamplingLocked()
+        }
+
+        if let title = result.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !ZoomNameFilter.isGenericMeetingTitle(title),
+           title != lastPublishedTitle {
+            lastPublishedTitle = title
+            if let onTitle {
+                DispatchQueue.main.async {
+                    onTitle(title)
+                }
+            }
         }
 
         var addedAny = false
@@ -763,7 +882,7 @@ final class MeetingSpeakerReader {
             .first(where: { !$0.lowercased().hasPrefix("participants") }) ?? targetWindows.first?.title
 
         var visited = 0
-        var rawCandidates: [String] = []
+        var collectedNodes: [ZoomAXNode] = []
         var dumpLines: [String] = [
             "# Zoom AX Snapshot (pid=\(pid), windows=\(targetWindows.count))",
         ]
@@ -820,34 +939,16 @@ final class MeetingSpeakerReader {
                 appendDump(parts.joined(separator: " "))
             }
 
-            // Collect candidate participant/speaker names only from participant lists and explicit video/participant tiles.
-            if nextInParticipant {
-                if isStaticText, let valueText { rawCandidates.append(valueText) }
-                if let title { rawCandidates.append(title) }
-                if let desc { rawCandidates.append(desc) }
-            } else if depth >= 1 && (role == "AXGroup" || role == "AXCell" || role == "AXLayoutItem" || role == "AXButton" || isStaticText) {
-                let idLower = (identifier ?? "").lowercased()
-                let looksLikeTile = idLower.contains("video")
-                    || idLower.contains("gallery")
-                    || idLower.contains("participant")
-                    || idLower.contains("attendee")
-                    || idLower.contains("speaker")
-                    || idLower.contains("avatar")
-                    || idLower.contains("tile")
-                let combinedLower = "\(title ?? "") \(desc ?? "") \(valueText ?? "")".lowercased()
-                let hasParticipantCue = combinedLower.contains("(host")
-                    || combinedLower.contains("(me)")
-                    || combinedLower.contains("(co-host")
-                    || combinedLower.contains(", muted")
-                    || combinedLower.contains(", unmuted")
-                    || combinedLower.contains(", audio")
-                    || combinedLower.contains(", video")
-                if looksLikeTile || hasParticipantCue {
-                    if isStaticText, let valueText { rawCandidates.append(valueText) }
-                    if let title { rawCandidates.append(title) }
-                    if let desc { rawCandidates.append(desc) }
-                }
-            }
+            collectedNodes.append(ZoomAXNode(
+                role: role,
+                subrole: subrole,
+                title: title,
+                description: desc,
+                value: valueText,
+                identifier: identifier,
+                depth: depth,
+                inParticipantContainer: nextInParticipant
+            ))
 
             let children = copyElementArray(element, kAXChildrenAttribute)
             for child in children {
@@ -869,9 +970,9 @@ final class MeetingSpeakerReader {
             appendDump("\n# Stopped at time budget (\(effectiveBudget)s)")
         }
 
-        let names = ZoomNameFilter.deduplicate(rawCandidates)
+        let extracted = ZoomNameFilter.extractFromNodes(collectedNodes, fallbackTitle: bestTitle)
         let rawDump = dumpLines.joined(separator: "\n") + "\n"
-        return (names, bestTitle, rawDump)
+        return (extracted.names, extracted.title, rawDump)
     }
 
     // MARK: - Safe AX Helpers (Zero Force Casts, Zero Force Unwraps)

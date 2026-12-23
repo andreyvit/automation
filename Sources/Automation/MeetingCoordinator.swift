@@ -348,6 +348,7 @@ final class MeetingCoordinator {
                     self.store.recordingHealth = .idle
                     self.stopPromptState.startRecording(at: startedAt, hasActiveMeeting: initialMeeting != nil)
                     self.scheduleContinuousTimeout()
+                    self.monitor.setRecordingActive(true)
                     self.store.bumpRevision()
 
                     if let sender = self.pendingTerminateSender {
@@ -400,6 +401,7 @@ final class MeetingCoordinator {
 
         cancelStopTimersAndPrompt()
         stopZoomSpeakerSampling()
+        monitor.setRecordingActive(false)
 
         let finalSpeakers = store.recordingSpeakers
         let finalMeeting = store.recordingMeeting
@@ -453,29 +455,55 @@ final class MeetingCoordinator {
         guard samplingKey != key else { return }
         samplingKey = key
         let writeDiagnostics = UserDefaults.standard.bool(forKey: "ZoomAXDiagnostics")
-        speakerReader.startSampling(recordingId: recordingId, pid: pid, writeDiagnostics: writeDiagnostics) { [weak self] names in
-            Task { @MainActor [weak self] in
-                guard let self, self.activeRecordingId == recordingId else { return }
-                var seen = Set(self.store.recordingSpeakers.map { $0.lowercased() })
-                var changed = false
-                for name in names {
-                    let key = name.lowercased()
-                    if seen.insert(key).inserted {
-                        self.store.recordingSpeakers.append(name)
-                        changed = true
+        speakerReader.startSampling(
+            recordingId: recordingId,
+            pid: pid,
+            writeDiagnostics: writeDiagnostics,
+            onTitle: { [weak self] title in
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeRecordingId == recordingId else { return }
+                    self.updateActiveRecordingTitle(title)
+                }
+            },
+            onSpeakers: { [weak self] names in
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeRecordingId == recordingId else { return }
+                    var seen = Set(self.store.recordingSpeakers.map { $0.lowercased() })
+                    var changed = false
+                    for name in names {
+                        let key = name.lowercased()
+                        if seen.insert(key).inserted {
+                            self.store.recordingSpeakers.append(name)
+                            changed = true
+                        }
                     }
+                    guard changed else { return }
+                    let speakersSnapshot = self.store.recordingSpeakers
+                    if let dest = self.activeDestination {
+                        _ = self.updateMetadata(in: dest) { $0.mergeSpeakers(speakersSnapshot) }
+                    }
+                    if let liveDir = self.activeLiveDir {
+                        self.updateLiveManifest(in: liveDir) { $0.speakers = speakersSnapshot }
+                    }
+                    self.store.bumpRevision()
                 }
-                guard changed else { return }
-                let speakersSnapshot = self.store.recordingSpeakers
-                if let dest = self.activeDestination {
-                    _ = self.updateMetadata(in: dest) { $0.mergeSpeakers(speakersSnapshot) }
-                }
-                if let liveDir = self.activeLiveDir {
-                    self.updateLiveManifest(in: liveDir) { $0.speakers = speakersSnapshot }
-                }
-                self.store.bumpRevision()
             }
+        )
+    }
+
+    private func updateActiveRecordingTitle(_ title: String) {
+        guard !ZoomNameFilter.isGenericMeetingTitle(title) else { return }
+        if var meeting = store.recordingMeeting, meeting.title != title {
+            meeting.title = title
+            store.recordingMeeting = meeting
         }
+        if let dest = activeDestination {
+            _ = updateMetadata(in: dest) { $0.meetingTitle = title }
+        }
+        if let liveDir = activeLiveDir {
+            updateLiveManifest(in: liveDir) { $0.meetingTitle = title }
+        }
+        store.bumpRevision()
     }
 
     private func stopZoomSpeakerSampling() {
@@ -489,14 +517,20 @@ final class MeetingCoordinator {
             _ = updateMetadata(in: dest) { meta in
                 if meta.appName == nil { meta.appName = meeting.appName }
                 if meta.bundleIdentifier == nil { meta.bundleIdentifier = meeting.bundleIdentifier }
-                if let title = meeting.title, !title.isEmpty { meta.meetingTitle = title }
+                if let title = meeting.title, !title.isEmpty,
+                   ZoomNameFilter.isGenericMeetingTitle(meta.meetingTitle) || !ZoomNameFilter.isGenericMeetingTitle(title) {
+                    meta.meetingTitle = title
+                }
             }
         }
         if let liveDir = activeLiveDir {
             updateLiveManifest(in: liveDir) { manifest in
                 if manifest.appName == nil { manifest.appName = meeting.appName }
                 if manifest.bundleIdentifier == nil { manifest.bundleIdentifier = meeting.bundleIdentifier }
-                if let title = meeting.title, !title.isEmpty { manifest.meetingTitle = title }
+                if let title = meeting.title, !title.isEmpty,
+                   ZoomNameFilter.isGenericMeetingTitle(manifest.meetingTitle) || !ZoomNameFilter.isGenericMeetingTitle(title) {
+                    manifest.meetingTitle = title
+                }
             }
         }
         store.bumpRevision()
@@ -670,6 +704,7 @@ final class MeetingCoordinator {
     private func stopAndTerminate(_ sender: NSApplication) {
         cancelStopTimersAndPrompt()
         stopZoomSpeakerSampling()
+        monitor.setRecordingActive(false)
         let finalSpeakers = store.recordingSpeakers
         let finalMeeting = store.recordingMeeting
         activeRecordingId = nil

@@ -804,6 +804,7 @@ final class MeetingMonitor {
     private let subscribeToSystemEvents: Bool
 
     private var isRunning = false
+    private var isRecordingActive = false
     private var debounce: MeetingDebounceState
     private var lastEmitted: DetectedMeeting?
 
@@ -870,6 +871,18 @@ final class MeetingMonitor {
     func evaluateNow() {
         queue.async { [weak self] in
             self?.evaluateLocked()
+        }
+    }
+
+    func setRecordingActive(_ active: Bool) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.isRecordingActive = active
+            guard self.isRunning else { return }
+            if active && self.subscribeToSystemEvents {
+                self.refreshAudioProcessListenersLocked()
+            }
+            self.evaluateLocked()
         }
     }
 
@@ -957,7 +970,7 @@ final class MeetingMonitor {
             return false
         }
 
-        if active != nil || hasAudioActiveCandidate {
+        if active != nil || hasAudioActiveCandidate || isRecordingActive {
             ensureBoundedPollTimerLocked()
         } else {
             cancelBoundedPollTimerLocked()
@@ -1077,7 +1090,7 @@ final class MeetingMonitor {
         ) { [weak self] _ in
             self?.queue.async { [weak self] in
                 guard let self, self.isRunning else { return }
-                self.refreshAudioProcessListenersLocked()
+                self.reinstallCoreAudioListenersLocked()
                 self.evaluateLocked()
             }
         }
@@ -1094,6 +1107,11 @@ final class MeetingMonitor {
     }
 
     // MARK: - Core Audio Process Listeners (macOS 14.2+)
+
+    private func reinstallCoreAudioListenersLocked() {
+        removeCoreAudioListenersLocked()
+        installCoreAudioListenersLocked()
+    }
 
     private func installCoreAudioListenersLocked() {
         guard #available(macOS 14.2, *) else { return }
