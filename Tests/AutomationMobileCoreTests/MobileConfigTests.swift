@@ -80,6 +80,56 @@ final class MobileConfigTests: XCTestCase {
         XCTAssertThrowsError(try SetupBundle.decodeJSON(badMaxWordsJSON)) { error in
             XCTAssertEqual(error as? MobileConfigError, .invalidMaxWords(0))
         }
+
+        let slashBotIDJSON = """
+        {
+          "t3BaseURL": "https://example-host.ts.net",
+          "bots": [
+            { "id": "team/planner", "name": "Planner", "threadId": "t1", "environmentId": "e1", "voiceId": "v1", "accentHex": "#3B82F6", "turnPolicy": "brisk", "pinned": true }
+          ]
+        }
+        """
+        XCTAssertThrowsError(try SetupBundle.decodeJSON(slashBotIDJSON)) { error in
+            XCTAssertEqual(error as? MobileConfigError, .invalidBotField("Bot id 'team/planner' cannot contain '/'."))
+        }
+
+        let paddedBotIDJSON = """
+        {
+          "t3BaseURL": "https://example-host.ts.net",
+          "bots": [
+            { "id": "  planner  ", "name": " Planner ", "threadId": " thr_1 ", "environmentId": " env_1 ", "voiceId": " v1 ", "accentHex": " #3B82F6 ", "turnPolicy": "brisk", "pinned": true }
+          ]
+        }
+        """
+        let trimmedBundle = try? SetupBundle.decodeJSON(paddedBotIDJSON)
+        XCTAssertEqual(trimmedBundle?.bots.first?.id, "planner")
+        XCTAssertEqual(trimmedBundle?.bots.first?.name, "Planner")
+
+        let directUntrimmed = SetupBundle(
+            t3BaseURL: "https://example-host.ts.net",
+            skirosBaseURL: "",
+            skirosToken: "",
+            elevenLabsKey: "",
+            jevKey: "",
+            bots: [
+                BotProfile(
+                    id: " planner ",
+                    name: "Planner",
+                    threadId: "thr_1",
+                    environmentId: "env_1",
+                    voiceId: "v1",
+                    accentHex: "#3B82F6",
+                    turnPolicy: .brisk,
+                    pinned: true
+                ),
+            ]
+        )
+        XCTAssertThrowsError(try directUntrimmed.validate()) { error in
+            XCTAssertEqual(
+                error as? MobileConfigError,
+                .invalidBotField("Bot id ' planner ' must not have leading or trailing whitespace.")
+            )
+        }
     }
 
     func testPairingInputParsesWebURLsAppLinksCLIOutputAndManualHost() throws {
@@ -130,6 +180,34 @@ final class MobileConfigTests: XCTestCase {
         XCTAssertEqual(manualIP.pairingCode, "code-08")
     }
 
+    func testPairingInputHandlesPercentEncodedFragmentSpacesAndHostedHostParam() throws {
+        // Regression: percent-encoded space in fragment (#token=test%20code) must not crash URLComponents.
+        let spaced = try T3PairingInput.parse("https://example-host.ts.net/pair#token=test%20code")
+        XCTAssertEqual(spaced.baseURL.absoluteString, "https://example-host.ts.net")
+        XCTAssertEqual(spaced.pairingCode, "test code")
+
+        // Hosted web pairing URL with explicit `host=` query param pointing to target server.
+        let hostedQuery = try T3PairingInput.parse(
+            "https://web.example.com/pair?host=https%3A%2F%2Ftarget-node.ts.net%3A8443#token=pair-hosted-1"
+        )
+        XCTAssertEqual(hostedQuery.baseURL.absoluteString, "https://target-node.ts.net:8443")
+        XCTAssertEqual(hostedQuery.pairingCode, "pair-hosted-1")
+
+        // Hosted pairing URL with `host=` in fragment and schemeless hostname.
+        let hostedFragment = try T3PairingInput.parse(
+            "https://web.example.com/pair#host=target-node.ts.net&token=pair-hosted-2"
+        )
+        XCTAssertEqual(hostedFragment.baseURL.absoluteString, "https://target-node.ts.net")
+        XCTAssertEqual(hostedFragment.pairingCode, "pair-hosted-2")
+
+        // Hosted pairing URL with `origin=` query param and `code=` token param.
+        let hostedOrigin = try T3PairingInput.parse(
+            "https://web.example.com/pair?origin=https%3A%2F%2Fnode-b.ts.net&code=pair-hosted-3"
+        )
+        XCTAssertEqual(hostedOrigin.baseURL.absoluteString, "https://node-b.ts.net")
+        XCTAssertEqual(hostedOrigin.pairingCode, "pair-hosted-3")
+    }
+
     func testVoiceTextSplitterSeparatesScreenOnlyContent() {
         let raw = """
         Your next meeting is at 2 PM with Alex.
@@ -160,5 +238,20 @@ final class MobileConfigTests: XCTestCase {
         let split = VoiceTextSplitter.split(raw)
         XCTAssertEqual(split.spoken, "Done. Next step")
         XCTAssertEqual(split.full, "Done. ref A Next step ref B")
+    }
+
+    func testPassA_RejectsDuplicateThreadIDAcrossBots() {
+        let duplicateThreadJSON = """
+        {
+          "t3BaseURL": "https://example-host.ts.net",
+          "bots": [
+            { "id": "bot-a", "name": "Alpha", "threadId": "shared-thread-1", "environmentId": "e1", "voiceId": "v1", "accentHex": "#FFFFFF", "turnPolicy": "brisk", "pinned": true },
+            { "id": "bot-b", "name": "Beta", "threadId": "shared-thread-1", "environmentId": "e1", "voiceId": "v2", "accentHex": "#000000", "turnPolicy": "patient", "pinned": false }
+          ]
+        }
+        """
+        XCTAssertThrowsError(try SetupBundle.decodeJSON(duplicateThreadJSON)) { error in
+            XCTAssertEqual(error as? MobileConfigError, .duplicateThreadID("shared-thread-1"))
+        }
     }
 }

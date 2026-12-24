@@ -354,6 +354,240 @@ final class T3DPoPAuthTests: XCTestCase {
         ])
     }
 
+    func testStaggered401sOnlyTriggerSingleRenewal() async throws {
+        let store = InMemoryT3AuthStore()
+        let clock = MutableClock(Date(timeIntervalSince1970: 1_800_000_000))
+        try store.saveCredentials(
+            T3SessionCredentials(
+                baseURL: baseURL,
+                environmentId: "env-test-123",
+                environmentLabel: "Example Mac",
+                accessToken: "tok-stale-a",
+                expiresAt: clock.now().addingTimeInterval(3600),
+                sessionId: "sess-1"
+            )
+        )
+
+        let transport = MockHTTPTransport { req in
+            switch req.url.path {
+            case "/api/auth/websocket-ticket/rpc":
+                if req.headers["Authorization"] == "DPoP tok-stale-a" {
+                    // Stagger the second caller slightly so it hits 401 after the first has already rotated.
+                    try await Task.sleep(nanoseconds: 30_000_000)
+                    return HTTPResponse(statusCode: 401, body: Data("expired".utf8))
+                }
+                XCTAssertEqual(req.headers["Authorization"], "DPoP tok-fresh-b")
+                return HTTPResponse(statusCode: 200, body: Data(#"{"ticket":"ws-ok"}"#.utf8))
+
+            case "/oauth/token":
+                try await Task.sleep(nanoseconds: 20_000_000)
+                return HTTPResponse(
+                    statusCode: 200,
+                    body: Data(#"{"access_token":"tok-fresh-b","token_type":"DPoP","expires_in":3600}"#.utf8)
+                )
+
+            default:
+                return HTTPResponse(statusCode: 500, body: Data())
+            }
+        }
+
+        let auth = T3DPoPAuth(http: transport, store: store, now: { clock.now() })
+
+        async let plan1 = auth.mintWebSocketConnectPlan()
+        try await Task.sleep(nanoseconds: 10_000_000)
+        async let plan2 = auth.mintWebSocketConnectPlan()
+
+        let (p1, p2) = try await (plan1, plan2)
+        XCTAssertEqual(p1.ticket, "ws-ok")
+        XCTAssertEqual(p2.ticket, "ws-ok")
+
+        let renewalRequests = await transport.requests().filter { $0.url.path == "/oauth/token" }
+        XCTAssertEqual(renewalRequests.count, 1, "Staggered 401s on the same rejected token must trigger only one renewal")
+    }
+
+    func testDelayed401AfterRePairNeverSendsNewServerTokenToOldServer() async throws {
+        let store = InMemoryT3AuthStore()
+        let clock = MutableClock(Date(timeIntervalSince1970: 1_800_000_000))
+        let serverA = URL(string: "https://server-a.ts.net")!
+        let serverB = URL(string: "https://server-b.ts.net")!
+
+        try store.saveCredentials(
+            T3SessionCredentials(
+                baseURL: serverA,
+                environmentId: "env-a",
+                environmentLabel: "Server A",
+                accessToken: "tok-server-a",
+                expiresAt: clock.now().addingTimeInterval(3600),
+                sessionId: "sess-a"
+            )
+        )
+
+        let transport = MockHTTPTransport { req in
+            if req.url.host == "server-a.ts.net" && req.url.path == "/api/auth/websocket-ticket/rpc" {
+                // Delay 401 long enough for re-pair to server B to complete first.
+                try await Task.sleep(nanoseconds: 120_000_000)
+                return HTTPResponse(statusCode: 401, body: Data("expired".utf8))
+            }
+            if req.url.host == "server-b.ts.net" && req.url.path == "/.well-known/t3/environment" {
+                let json = #"{"environmentId":"env-b","label":"Server B","serverVersion":"0.1.16","orchestrationProtocolVersion":2}"#
+                return HTTPResponse(statusCode: 200, body: Data(json.utf8))
+            }
+            if req.url.host == "server-b.ts.net" && req.url.path == "/oauth/token" {
+                let json = #"{"access_token":"tok-server-b","token_type":"DPoP","expires_in":3600}"#
+                return HTTPResponse(statusCode: 200, body: Data(json.utf8))
+            }
+            if req.url.host == "server-b.ts.net" && req.url.path == "/api/auth/session" {
+                return HTTPResponse(statusCode: 200, body: Data(#"{"sessionId":"sess-b"}"#.utf8))
+            }
+            return HTTPResponse(statusCode: 404, body: Data())
+        }
+
+        let auth = T3DPoPAuth(http: transport, store: store, now: { clock.now() })
+
+        let stalePlanTask = Task {
+            try await auth.mintWebSocketConnectPlan()
+        }
+
+        try await Task.sleep(nanoseconds: 25_000_000)
+        let credsB = try await auth.pair(baseURL: serverB, pairingCode: "pair-b")
+        XCTAssertEqual(credsB.accessToken, "tok-server-b")
+
+        do {
+            _ = try await stalePlanTask.value
+            XCTFail("Expected stale plan minting to fail with sessionExpired after re-pair")
+        } catch let error as T3AuthError {
+            XCTAssertEqual(error, .sessionExpired)
+        }
+
+        // Verify server-a NEVER received server-b's token!
+        let requestsToA = await transport.requests().filter { $0.url.host == "server-a.ts.net" }
+        XCTAssertFalse(
+            requestsToA.contains { $0.headers["Authorization"] == "DPoP tok-server-b" },
+            "New server's token must NEVER be sent to the old server"
+        )
+    }
+
+    func testClearSessionDuringInFlightRenewalNeverRestoresClearedCredentials() async throws {
+        let store = InMemoryT3AuthStore()
+        let clock = MutableClock(Date(timeIntervalSince1970: 1_800_000_000))
+        try store.saveCredentials(
+            T3SessionCredentials(
+                baseURL: baseURL,
+                environmentId: "env-test-123",
+                environmentLabel: "Example Mac",
+                accessToken: "tok-expiring",
+                expiresAt: clock.now().addingTimeInterval(60),
+                sessionId: "sess-1"
+            )
+        )
+
+        let transport = MockHTTPTransport { _ in
+            try await Task.sleep(nanoseconds: 100_000_000)
+            return HTTPResponse(
+                statusCode: 200,
+                body: Data(#"{"access_token":"tok-resurrected","token_type":"DPoP","expires_in":3600}"#.utf8)
+            )
+        }
+
+        let auth = T3DPoPAuth(http: transport, store: store, now: { clock.now() })
+
+        let renewTask = Task {
+            try await auth.validAccessToken()
+        }
+
+        try await Task.sleep(nanoseconds: 20_000_000)
+        try await auth.clearSession()
+
+        do {
+            _ = try await renewTask.value
+            XCTFail("Expected renewal to fail after clearSession()")
+        } catch {
+            // Expected sessionExpired or CancellationError.
+        }
+
+        let cachedAfter = try await auth.currentCredentials()
+        let storedAfter = try store.loadCredentials()
+        XCTAssertNil(cachedAfter, "Cleared session must stay nil in cache")
+        XCTAssertNil(storedAfter, "Cleared session must stay nil in store")
+    }
+
+    func testVerifyPairedEnvironmentDetectsMismatch() async throws {
+        let store = InMemoryT3AuthStore()
+        try store.saveCredentials(
+            T3SessionCredentials(
+                baseURL: baseURL,
+                environmentId: "env-expected",
+                environmentLabel: "Example Mac",
+                accessToken: "tok-1",
+                expiresAt: Date().addingTimeInterval(3600)
+            )
+        )
+        let transport = MockHTTPTransport { _ in
+            let json = #"{"environmentId":"env-different","label":"Other Mac","serverVersion":"0.1.16","orchestrationProtocolVersion":2}"#
+            return HTTPResponse(statusCode: 200, body: Data(json.utf8))
+        }
+        let auth = T3DPoPAuth(http: transport, store: store)
+
+        do {
+            _ = try await auth.verifyPairedEnvironment()
+            XCTFail("Expected environmentMismatch error")
+        } catch let error as T3AuthError {
+            XCTAssertEqual(error, .environmentMismatch(expected: "env-expected", actual: "env-different"))
+        }
+    }
+
+    func testStoreSaveFailureDoesNotPublishUnpersistedCredentialsToCache() async throws {
+        struct SaveFailureError: Error {}
+        final class FailingSaveStore: T3AuthStore, @unchecked Sendable {
+            private let lock = NSLock()
+            private var keyData: Data?
+            private var credentials: T3SessionCredentials?
+            var failOnSave = false
+
+            init(credentials: T3SessionCredentials) {
+                self.credentials = credentials
+            }
+
+            func loadKeyData() throws -> Data? { lock.withLock { keyData } }
+            func saveKeyData(_ data: Data) throws { lock.withLock { keyData = data } }
+            func loadCredentials() throws -> T3SessionCredentials? { lock.withLock { credentials } }
+            func saveCredentials(_ credentials: T3SessionCredentials) throws {
+                if lock.withLock({ failOnSave }) { throw SaveFailureError() }
+                lock.withLock { self.credentials = credentials }
+            }
+            func clearCredentials() throws { lock.withLock { credentials = nil } }
+        }
+
+        let clock = MutableClock(Date(timeIntervalSince1970: 1_800_000_000))
+        let original = T3SessionCredentials(
+            baseURL: baseURL,
+            environmentId: "env-1",
+            environmentLabel: "Example Mac",
+            accessToken: "tok-original",
+            expiresAt: clock.now().addingTimeInterval(30)
+        )
+        let store = FailingSaveStore(credentials: original)
+        store.failOnSave = true
+
+        let transport = MockHTTPTransport { _ in
+            HTTPResponse(
+                statusCode: 200,
+                body: Data(#"{"access_token":"tok-unpersisted","token_type":"DPoP","expires_in":3600}"#.utf8)
+            )
+        }
+        let auth = T3DPoPAuth(http: transport, store: store, now: { clock.now() })
+
+        do {
+            _ = try await auth.validAccessToken()
+            XCTFail("Expected SaveFailureError")
+        } catch is SaveFailureError {
+            // Expected
+        }
+
+        let cached = try await auth.currentCredentials()
+        XCTAssertEqual(cached?.accessToken, "tok-original", "Failed Keychain save must not publish divergent in-memory token")
+    }
+
     func testDiscoverEnvironmentRejectsIncompatibleProtocol() async {
         let store = InMemoryT3AuthStore()
         let transport = MockHTTPTransport { _ in

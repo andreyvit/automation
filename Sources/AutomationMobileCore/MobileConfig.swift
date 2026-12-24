@@ -34,6 +34,22 @@ public struct BotProfile: Codable, Sendable, Equatable, Identifiable {
         self.turnPolicy = turnPolicy
         self.pinned = pinned
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, threadId, environmentId, voiceId, accentHex, turnPolicy, pinned
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id).trimmingCharacters(in: .whitespacesAndNewlines)
+        self.name = try container.decode(String.self, forKey: .name).trimmingCharacters(in: .whitespacesAndNewlines)
+        self.threadId = try container.decode(String.self, forKey: .threadId).trimmingCharacters(in: .whitespacesAndNewlines)
+        self.environmentId = try container.decode(String.self, forKey: .environmentId).trimmingCharacters(in: .whitespacesAndNewlines)
+        self.voiceId = try container.decode(String.self, forKey: .voiceId).trimmingCharacters(in: .whitespacesAndNewlines)
+        self.accentHex = try container.decode(String.self, forKey: .accentHex).trimmingCharacters(in: .whitespacesAndNewlines)
+        self.turnPolicy = try container.decode(TurnPolicy.self, forKey: .turnPolicy)
+        self.pinned = try container.decode(Bool.self, forKey: .pinned)
+    }
 }
 
 public enum MobileConfigError: Error, Sendable, Equatable, LocalizedError {
@@ -41,6 +57,7 @@ public enum MobileConfigError: Error, Sendable, Equatable, LocalizedError {
     case invalidURL(String)
     case missingBots
     case duplicateBotID(String)
+    case duplicateThreadID(String)
     case invalidBotField(String)
     case invalidMaxWords(Int)
     case invalidPairingInput(String)
@@ -55,6 +72,8 @@ public enum MobileConfigError: Error, Sendable, Equatable, LocalizedError {
             return "Setup bundle must include at least one bot profile."
         case .duplicateBotID(let id):
             return "Duplicate bot ID in setup bundle: \(id)"
+        case .duplicateThreadID(let threadId):
+            return "Duplicate threadId in setup bundle: \(threadId)"
         case .invalidBotField(let detail):
             return "Invalid bot profile: \(detail)"
         case .invalidMaxWords(let count):
@@ -140,10 +159,17 @@ public struct SetupBundle: Codable, Sendable, Equatable {
             throw MobileConfigError.missingBots
         }
         var seenIds = Set<String>()
+        var seenThreadIds = Set<String>()
         for bot in bots {
             let trimmedId = bot.id.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedId.isEmpty else {
                 throw MobileConfigError.invalidBotField("Bot id cannot be empty.")
+            }
+            guard bot.id == trimmedId else {
+                throw MobileConfigError.invalidBotField("Bot id '\(bot.id)' must not have leading or trailing whitespace.")
+            }
+            guard !trimmedId.contains("/") else {
+                throw MobileConfigError.invalidBotField("Bot id '\(trimmedId)' cannot contain '/'.")
             }
             guard seenIds.insert(trimmedId).inserted else {
                 throw MobileConfigError.duplicateBotID(trimmedId)
@@ -151,8 +177,12 @@ public struct SetupBundle: Codable, Sendable, Equatable {
             guard !bot.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw MobileConfigError.invalidBotField("Bot '\(trimmedId)' name cannot be empty.")
             }
-            guard !bot.threadId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            let trimmedThreadId = bot.threadId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedThreadId.isEmpty else {
                 throw MobileConfigError.invalidBotField("Bot '\(trimmedId)' threadId cannot be empty.")
+            }
+            guard seenThreadIds.insert(trimmedThreadId).inserted else {
+                throw MobileConfigError.duplicateThreadID(trimmedThreadId)
             }
         }
         guard maxWords > 0 else {
@@ -279,18 +309,23 @@ public struct T3PairingInput: Sendable, Equatable {
             return try parse(nested, fallbackBaseURL: fallbackBaseURL)
         }
 
-        // Handle HTTP(S) pairing URLs: https://host/pair#token=... or ?token=...
+        // Handle HTTP(S) pairing URLs:
+        // - https://host/pair#token=...
+        // - https://host/pair?token=...
+        // - Hosted web pairing URL with explicit host/origin/server param:
+        //   https://app.example.com/pair?host=https%3A%2F%2Ftarget.ts.net#token=...
         if trimmed.contains("://"),
            let components = URLComponents(string: trimmed),
            let scheme = components.scheme?.lowercased(),
            (scheme == "https" || scheme == "http"),
            let host = components.host,
            !host.isEmpty {
-            let token = extractToken(from: components)
+            let token = extractParam(from: components, keys: ["token", "code"])
             guard let token, !token.isEmpty else {
                 throw MobileConfigError.invalidPairingInput("Pairing URL does not contain a token parameter.")
             }
-            let origin = try SetupBundle.normalizeOriginURL(trimmed)
+            let targetHost = extractParam(from: components, keys: ["host", "origin", "server"])
+            let origin = try SetupBundle.normalizeOriginURL(targetHost ?? trimmed)
             return T3PairingInput(baseURL: origin, pairingCode: token)
         }
 
@@ -306,32 +341,51 @@ public struct T3PairingInput: Sendable, Equatable {
         throw MobileConfigError.invalidPairingInput("Provide a T3 pairing URL or specify a server host with the code.")
     }
 
-    private static func extractToken(from components: URLComponents) -> String? {
-        if let fragment = components.fragment, !fragment.isEmpty {
-            if let token = parseKeyValueList(fragment, keys: ["token", "code"]) {
-                return token
+    private static func extractParam(from components: URLComponents, keys: [String]) -> String? {
+        // Parse percentEncodedFragment directly instead of assigning decoded `fragment`
+        // to `URLComponents.percentEncodedQuery` (which crashes Foundation on decoded spaces).
+        if let encodedFragment = components.percentEncodedFragment, !encodedFragment.isEmpty {
+            if let value = parsePercentEncodedPairs(encodedFragment, keys: keys) {
+                return value
             }
         }
-        if let queryItems = components.queryItems {
-            for key in ["token", "code"] {
-                if let value = queryItems.first(where: { $0.name == key })?.value, !value.isEmpty {
-                    return value
-                }
+        if let encodedQuery = components.percentEncodedQuery, !encodedQuery.isEmpty {
+            if let value = parsePercentEncodedPairs(encodedQuery, keys: keys) {
+                return value
             }
         }
         return nil
     }
 
-    private static func parseKeyValueList(_ input: String, keys: [String]) -> String? {
-        var helper = URLComponents()
-        helper.percentEncodedQuery = input
-        guard let items = helper.queryItems else { return nil }
+    private static func parsePercentEncodedPairs(_ input: String, keys: [String]) -> String? {
+        var valuesByKey: [String: String] = [:]
+        for part in input.split(separator: "&", omittingEmptySubsequences: true) {
+            let rawPair = String(part)
+            let rawKey: String
+            let rawValue: String
+            if let eq = rawPair.firstIndex(of: "=") {
+                rawKey = String(rawPair[..<eq])
+                rawValue = String(rawPair[rawPair.index(after: eq)...])
+            } else {
+                continue
+            }
+            let decodedKey = decodeFormComponent(rawKey)
+            let decodedValue = decodeFormComponent(rawValue)
+            if !decodedValue.isEmpty, valuesByKey[decodedKey] == nil {
+                valuesByKey[decodedKey] = decodedValue
+            }
+        }
         for key in keys {
-            if let value = items.first(where: { $0.name == key })?.value, !value.isEmpty {
+            if let value = valuesByKey[key], !value.isEmpty {
                 return value
             }
         }
         return nil
+    }
+
+    private static func decodeFormComponent(_ value: String) -> String {
+        let withSpaces = value.replacingOccurrences(of: "+", with: " ")
+        return withSpaces.removingPercentEncoding ?? withSpaces
     }
 }
 

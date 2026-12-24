@@ -28,6 +28,7 @@ public extension Data {
 public enum T3AuthError: Error, Sendable, Equatable, LocalizedError {
     case invalidURL(String)
     case incompatibleProtocol(expected: Int, actual: Int)
+    case environmentMismatch(expected: String, actual: String)
     case missingEnvironmentID
     case notPaired
     case sessionExpired
@@ -41,6 +42,8 @@ public enum T3AuthError: Error, Sendable, Equatable, LocalizedError {
             return "Invalid T3 URL: \(url)"
         case .incompatibleProtocol(let expected, let actual):
             return "T3 server uses orchestration protocol \(actual), expected \(expected)."
+        case .environmentMismatch(let expected, let actual):
+            return "T3 server environmentId mismatch (expected \(expected), got \(actual)). Please re-pair."
         case .missingEnvironmentID:
             return "T3 environment descriptor did not include an environmentId."
         case .notPaired:
@@ -163,12 +166,20 @@ public struct HTTPRequest: Sendable, Equatable {
     public let url: URL
     public let headers: [String: String]
     public let body: Data?
+    public let timeoutInterval: TimeInterval?
 
-    public init(method: String, url: URL, headers: [String: String] = [:], body: Data? = nil) {
+    public init(
+        method: String,
+        url: URL,
+        headers: [String: String] = [:],
+        body: Data? = nil,
+        timeoutInterval: TimeInterval? = nil
+    ) {
         self.method = method
         self.url = url
         self.headers = headers
         self.body = body
+        self.timeoutInterval = timeoutInterval
     }
 }
 
@@ -195,10 +206,27 @@ public struct URLSessionHTTPTransport: HTTPTransport {
         self.session = session
     }
 
+    /// Finishes any in-flight tasks and invalidates the underlying `URLSession`, breaking
+    /// its strong reference to any custom `URLSessionDelegate`. No-op for `URLSession.shared`.
+    public func finishTasksAndInvalidate() {
+        guard session !== URLSession.shared else { return }
+        session.finishTasksAndInvalidate()
+    }
+
+    /// Cancels any in-flight tasks and invalidates the underlying `URLSession`, breaking
+    /// its strong reference to any custom `URLSessionDelegate`. No-op for `URLSession.shared`.
+    public func invalidateAndCancel() {
+        guard session !== URLSession.shared else { return }
+        session.invalidateAndCancel()
+    }
+
     public func send(_ request: HTTPRequest) async throws -> HTTPResponse {
         var urlRequest = URLRequest(url: request.url)
         urlRequest.httpMethod = request.method
         urlRequest.cachePolicy = .reloadIgnoringLocalCacheData
+        if let timeoutInterval = request.timeoutInterval {
+            urlRequest.timeoutInterval = timeoutInterval
+        }
         for (name, value) in request.headers {
             urlRequest.setValue(value, forHTTPHeaderField: name)
         }
@@ -356,9 +384,17 @@ public actor T3DPoPAuth {
     private let renewalBuffer: TimeInterval
     private let defaultClientLabel: String
 
+    private struct InFlightRenewal {
+        let id: UUID
+        let generation: UInt64
+        let sourceToken: String
+        let task: Task<T3SessionCredentials, Error>
+    }
+
     private var cachedKeyPair: T3DPoPKeyPair?
     private var cachedCredentials: T3SessionCredentials?
-    private var inFlightRenewal: Task<T3SessionCredentials, Error>?
+    private var sessionGeneration: UInt64 = 0
+    private var inFlightRenewal: InFlightRenewal?
 
     public init(
         http: any HTTPTransport = URLSessionHTTPTransport(),
@@ -384,10 +420,25 @@ public actor T3DPoPAuth {
     }
 
     public func clearSession() throws {
-        inFlightRenewal?.cancel()
+        sessionGeneration &+= 1
+        inFlightRenewal?.task.cancel()
         inFlightRenewal = nil
-        cachedCredentials = nil
         try store.clearCredentials()
+        cachedCredentials = nil
+    }
+
+    public func verifyPairedEnvironment() async throws -> T3EnvironmentDescriptor {
+        guard let credentials = try currentCredentials() else {
+            throw T3AuthError.notPaired
+        }
+        let descriptor = try await discoverEnvironment(baseURL: credentials.baseURL)
+        guard descriptor.environmentId == credentials.environmentId else {
+            throw T3AuthError.environmentMismatch(
+                expected: credentials.environmentId,
+                actual: descriptor.environmentId
+            )
+        }
+        return descriptor
     }
 
     public func discoverEnvironment(baseURL: URL) async throws -> T3EnvironmentDescriptor {
@@ -423,6 +474,7 @@ public actor T3DPoPAuth {
         pairingCode: String,
         clientLabel: String? = nil
     ) async throws -> T3SessionCredentials {
+        let startGeneration = sessionGeneration
         let origin = try normalizeOrigin(baseURL)
         let descriptor = try await discoverEnvironment(baseURL: origin)
         let keyPair = try loadOrCreateKeyPair()
@@ -469,6 +521,11 @@ public actor T3DPoPAuth {
             keyPair: keyPair
         )
 
+        // If clearSession() or a newer pair() occurred while this request was suspended, do not resurrect credentials.
+        guard sessionGeneration == startGeneration, !Task.isCancelled else {
+            throw T3AuthError.sessionExpired
+        }
+
         let credentials = T3SessionCredentials(
             baseURL: origin,
             environmentId: descriptor.environmentId,
@@ -478,58 +535,66 @@ public actor T3DPoPAuth {
             sessionId: sessionId,
             scope: tokenPayload.scope
         )
-        cachedCredentials = credentials
+
+        // Persist BEFORE publishing in-memory cache and invalidating prior session generation.
         try store.saveCredentials(credentials)
+        inFlightRenewal?.task.cancel()
+        inFlightRenewal = nil
+        sessionGeneration &+= 1
+        cachedCredentials = credentials
         return credentials
     }
 
     /// Returns a valid DPoP access token, performing actor-serialized single-flight renewal
     /// when within `renewalBuffer` of expiration or when `forceRefresh` is true.
     public func validAccessToken(forceRefresh: Bool = false) async throws -> String {
-        guard let current = try currentCredentials() else {
-            throw T3AuthError.notPaired
-        }
-        if !forceRefresh && now().addingTimeInterval(renewalBuffer) < current.expiresAt {
-            return current.accessToken
-        }
-
-        if let existingTask = inFlightRenewal {
-            let renewed = try await existingTask.value
-            return renewed.accessToken
-        }
-
-        let task = Task<T3SessionCredentials, Error> {
-            try await self.performTokenRenewal(current: current)
-        }
-        inFlightRenewal = task
-        defer { inFlightRenewal = nil }
-
-        let renewed = try await task.value
-        return renewed.accessToken
+        let (credentials, _) = try await validCredentials(
+            forceRefresh: forceRefresh,
+            expectedGeneration: nil,
+            expectedOrigin: nil,
+            rejectedAccessToken: nil
+        )
+        return credentials.accessToken
     }
 
     /// Mints a fresh single-use WebSocket ticket and constructs the two-proof DPoP WebSocket URL.
     public func mintWebSocketConnectPlan() async throws -> T3WebSocketConnectPlan {
-        guard let credentials = try currentCredentials() else {
-            throw T3AuthError.notPaired
-        }
         let keyPair = try loadOrCreateKeyPair()
-        var token = try await validAccessToken(forceRefresh: false)
+        let (initialCreds, generation) = try await validCredentials(
+            forceRefresh: false,
+            expectedGeneration: nil,
+            expectedOrigin: nil,
+            rejectedAccessToken: nil
+        )
+        let expectedOrigin = initialCreds.baseURL
+        let expectedEnvironmentId = initialCreds.environmentId
+        let initialToken = initialCreds.accessToken
 
         let ticketResponse: TicketResponse
         do {
             ticketResponse = try await requestWebSocketTicket(
-                origin: credentials.baseURL,
-                accessToken: token,
+                origin: expectedOrigin,
+                accessToken: initialToken,
                 keyPair: keyPair
             )
         } catch T3AuthError.httpError(let statusCode, _) where statusCode == 401 {
-            // Token may have been rotated/expired server-side; force one single-flight renewal and retry.
-            token = try await validAccessToken(forceRefresh: true)
+            // Only renew if this session generation is still active AND the rejected token is still current.
+            // If another caller already rotated `initialToken`, we reuse the rotated token without double-renewing.
+            let (refreshedCreds, refreshedGen) = try await validCredentials(
+                forceRefresh: false,
+                expectedGeneration: generation,
+                expectedOrigin: expectedOrigin,
+                rejectedAccessToken: initialToken
+            )
+            guard refreshedGen == generation,
+                  refreshedCreds.baseURL == expectedOrigin,
+                  refreshedCreds.environmentId == expectedEnvironmentId else {
+                throw T3AuthError.sessionExpired
+            }
             do {
                 ticketResponse = try await requestWebSocketTicket(
-                    origin: credentials.baseURL,
-                    accessToken: token,
+                    origin: expectedOrigin,
+                    accessToken: refreshedCreds.accessToken,
                     keyPair: keyPair
                 )
             } catch T3AuthError.httpError(let retryCode, _) where retryCode == 401 || retryCode == 403 {
@@ -537,8 +602,13 @@ public actor T3DPoPAuth {
             }
         }
 
+        // Ensure the session was not cleared or replaced while minting the ticket.
+        guard sessionGeneration == generation else {
+            throw T3AuthError.sessionExpired
+        }
+
         // Proof #2: GET https://.../ws with ath = base64url(SHA256(wsTicket))
-        let wsHtuURL = try endpointURL(origin: credentials.baseURL, path: "/ws")
+        let wsHtuURL = try endpointURL(origin: expectedOrigin, path: "/ws")
         let upgradeProof = try keyPair.makeProof(
             method: "GET",
             url: wsHtuURL,
@@ -570,11 +640,77 @@ public actor T3DPoPAuth {
             ticket: ticketResponse.ticket,
             ticketExpiresAt: ticketResponse.expiresAtDate,
             upgradeProof: upgradeProof,
-            environmentId: credentials.environmentId
+            environmentId: expectedEnvironmentId
         )
     }
 
     // MARK: - Internal Helpers
+
+    private func validCredentials(
+        forceRefresh: Bool,
+        expectedGeneration: UInt64?,
+        expectedOrigin: URL?,
+        rejectedAccessToken: String?
+    ) async throws -> (credentials: T3SessionCredentials, generation: UInt64) {
+        if let expectedGeneration, sessionGeneration != expectedGeneration {
+            throw T3AuthError.sessionExpired
+        }
+        guard let current = try currentCredentials() else {
+            throw T3AuthError.notPaired
+        }
+        let activeGeneration = sessionGeneration
+        if let expectedGeneration, activeGeneration != expectedGeneration {
+            throw T3AuthError.sessionExpired
+        }
+        if let expectedOrigin, current.baseURL != expectedOrigin {
+            throw T3AuthError.sessionExpired
+        }
+
+        let needsRenewal: Bool
+        if let rejectedAccessToken {
+            // If another caller already rotated away from `rejectedAccessToken`, reuse the fresh token.
+            if current.accessToken != rejectedAccessToken {
+                return (current, activeGeneration)
+            }
+            needsRenewal = true
+        } else {
+            needsRenewal = forceRefresh || now().addingTimeInterval(renewalBuffer) >= current.expiresAt
+        }
+
+        if !needsRenewal {
+            return (current, activeGeneration)
+        }
+
+        if let existing = inFlightRenewal, existing.generation == activeGeneration {
+            let renewed = try await existing.task.value
+            guard sessionGeneration == activeGeneration else {
+                throw T3AuthError.sessionExpired
+            }
+            return (renewed, activeGeneration)
+        }
+
+        let renewalID = UUID()
+        let task = Task<T3SessionCredentials, Error> {
+            try await self.performTokenRenewal(current: current, expectedGeneration: activeGeneration)
+        }
+        inFlightRenewal = InFlightRenewal(
+            id: renewalID,
+            generation: activeGeneration,
+            sourceToken: current.accessToken,
+            task: task
+        )
+        defer {
+            if self.inFlightRenewal?.id == renewalID {
+                self.inFlightRenewal = nil
+            }
+        }
+
+        let renewed = try await task.value
+        guard sessionGeneration == activeGeneration else {
+            throw T3AuthError.sessionExpired
+        }
+        return (renewed, activeGeneration)
+    }
 
     private func loadOrCreateKeyPair() throws -> T3DPoPKeyPair {
         if let cachedKeyPair {
@@ -591,7 +727,10 @@ public actor T3DPoPAuth {
         return fresh
     }
 
-    private func performTokenRenewal(current: T3SessionCredentials) async throws -> T3SessionCredentials {
+    private func performTokenRenewal(
+        current: T3SessionCredentials,
+        expectedGeneration: UInt64
+    ) async throws -> T3SessionCredentials {
         let keyPair = try loadOrCreateKeyPair()
         let tokenURL = try endpointURL(origin: current.baseURL, path: "/oauth/token")
         // WIRE_PROTOCOL.md: renewal MUST omit `ath` and MUST omit `scope`.
@@ -615,6 +754,11 @@ public actor T3DPoPAuth {
             )
         )
 
+        // Never resurrect credentials if session was cleared or re-paired while renewal was in flight.
+        guard sessionGeneration == expectedGeneration, !Task.isCancelled else {
+            throw T3AuthError.sessionExpired
+        }
+
         if response.statusCode == 401 || response.statusCode == 403 {
             throw T3AuthError.sessionExpired
         }
@@ -636,8 +780,14 @@ public actor T3DPoPAuth {
             sessionId: current.sessionId,
             scope: tokenPayload.scope ?? current.scope
         )
-        cachedCredentials = updated
+
+        guard sessionGeneration == expectedGeneration, !Task.isCancelled else {
+            throw T3AuthError.sessionExpired
+        }
+
+        // Persist to store BEFORE publishing in-memory cache so a Keychain write error never leaves divergent state.
         try store.saveCredentials(updated)
+        cachedCredentials = updated
         return updated
     }
 

@@ -10,17 +10,28 @@ public protocol WebSocketConnection: Sendable {
 
 public protocol WebSocketFactory: Sendable {
     func connect(url: URL) async throws -> any WebSocketConnection
+    func connect(url: URL, headers: [String: String]) async throws -> any WebSocketConnection
+}
+
+public extension WebSocketFactory {
+    func connect(url: URL, headers: [String: String]) async throws -> any WebSocketConnection {
+        try await connect(url: url)
+    }
 }
 
 public final class URLSessionWebSocketConnection: WebSocketConnection, @unchecked Sendable {
     private let session: URLSession
     private let task: URLSessionWebSocketTask
 
-    public init(url: URL, maximumMessageSize: Int = 16 * 1024 * 1024) {
+    public init(url: URL, headers: [String: String] = [:], maximumMessageSize: Int = 16 * 1024 * 1024) {
         let config = URLSessionConfiguration.ephemeral
         config.waitsForConnectivity = false
         let session = URLSession(configuration: config)
-        let task = session.webSocketTask(with: url)
+        var request = URLRequest(url: url)
+        for (name, value) in headers {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
+        let task = session.webSocketTask(with: request)
         task.maximumMessageSize = maximumMessageSize
         self.session = session
         self.task = task
@@ -55,6 +66,10 @@ public struct URLSessionWebSocketFactory: WebSocketFactory {
 
     public func connect(url: URL) async throws -> any WebSocketConnection {
         URLSessionWebSocketConnection(url: url)
+    }
+
+    public func connect(url: URL, headers: [String: String]) async throws -> any WebSocketConnection {
+        URLSessionWebSocketConnection(url: url, headers: headers)
     }
 }
 
@@ -92,11 +107,12 @@ public struct T3FrameReassembler: Sendable {
 // MARK: - Typed Run Events & Diagnostics
 
 public enum T3RunEvent: Sendable, Equatable {
-    case queued(runId: String, position: Int?, held: Bool)
-    case working(runId: String)
-    case waitingForApproval(runId: String)
-    case completed(runId: String, answerText: String)
-    case failed(runId: String, reason: String)
+    case queued(threadId: String, runId: String, userMessageId: String?, position: Int?, held: Bool)
+    case working(threadId: String, runId: String, userMessageId: String?)
+    case waitingForApproval(threadId: String, runId: String, userMessageId: String?)
+    case completed(threadId: String, runId: String, userMessageId: String?, answerText: String)
+    case failed(threadId: String, runId: String, userMessageId: String?, reason: String)
+    case disconnected(reason: String)
     case reconnected
     case authExpired
 }
@@ -172,6 +188,7 @@ public actor T3WebSocketClient {
     private struct AssistantTurnItem: Sendable {
         let id: String
         let ordinal: Int?
+        let insertionIndex: Int
         let text: String
     }
 
@@ -185,32 +202,49 @@ public actor T3WebSocketClient {
     private let connectPlanProvider: ConnectPlanProvider
     private let webSocketFactory: any WebSocketFactory
 
+    private var connectionGeneration: UInt64 = 0
     private var connection: (any WebSocketConnection)?
+    private var inFlightConnectGeneration: UInt64?
+    private var connectWaitersByGeneration: [UInt64: [UUID: CheckedContinuation<Void, Error>]] = [:]
     private var receiveTask: Task<Void, Never>?
     private var reassembler = T3FrameReassembler()
 
     private var nextRequestId: Int = 1
+    private var nextInsertionIndex: Int = 0
     private var pendingUnary: [String: CheckedContinuation<Data, Error>] = [:]
-    private var pendingPongs: [CheckedContinuation<Void, Error>] = []
+    private var pendingPongs: [UUID: CheckedContinuation<Void, Error>] = [:]
 
+    private struct DesiredSubscription {
+        var afterSequence: Int?
+    }
+
+    /// Desired thread subscriptions preserved across disconnects and failed reconnects.
+    private var desiredSubscriptions: [String: DesiredSubscription] = [:]
+    /// Live active Effect RPC subscription streams bound to the current socket only.
     private var subscriptionsByRequestId: [String: ActiveSubscription] = [:]
     private var requestIdByThreadId: [String: String] = [:]
     private var intentionallyInterruptedRequestIds: Set<String> = []
-    private var syncWaitersByThreadId: [String: [CheckedContinuation<Void, Error>]] = [:]
+    private var syncWaitersByThreadId: [String: [UUID: CheckedContinuation<Void, Error>]] = [:]
+
+    private static let maxCachedEntriesPerThread = 100
+    private static let maxTrackedUserMessages = 500
 
     private var latestSequenceByThreadId: [String: Int] = [:]
     private var trackedUserMessageIds: Set<String> = []
+    private var trackedUserMessageOrder: [String] = []
     private var trackedRunIds: Set<String> = []
     private var runThreadById: [String: String] = [:]
+    private var runUserMessageIdById: [String: String] = [:]
+    private var runOrderByThreadId: [String: [String]] = [:]
     private var lastEmittedPhaseByRunId: [String: RunPhaseEmitted] = [:]
     private var emittedTerminalRunIds: Set<String> = []
+    private var terminalRunOrderByThreadId: [String: [String]] = [:]
 
-    /// Collected eligible assistant `turn-item.updated` items per runId.
+    /// Strict voice-eligible `turn-item.updated` assistant messages per runId.
+    /// Raw unclassified `message.updated` payloads are never used for voice playback.
+    /// Bounded per-thread and cleared immediately when a run reaches a terminal state.
     private var eligibleAssistantItemsByRunId: [String: [AssistantTurnItem]] = [:]
-    /// Tracks whether ANY `turn-item.updated` with `type == "assistant_message"` was seen for a run.
-    private var sawAssistantTurnItemByRunId: Set<String> = []
-    /// Fallback non-streaming assistant `message.updated` text per runId (used only if zero assistant turn items existed).
-    private var fallbackAssistantMessagesByRunId: [String: [AssistantTurnItem]] = [:]
+    private var assistantRunOrderByThreadId: [String: [String]] = [:]
 
     private var eventContinuations: [UUID: AsyncStream<T3RunEvent>.Continuation] = [:]
 
@@ -263,53 +297,232 @@ public actor T3WebSocketClient {
         latestSequenceByThreadId[threadId]
     }
 
+    public func desiredThreadIDs() -> Set<String> {
+        Set(desiredSubscriptions.keys)
+    }
+
+    internal func cacheCounts() -> (eligibleAssistantRuns: Int, terminalRuns: Int, trackedRuns: Int) {
+        (
+            eligibleAssistantItemsByRunId.count,
+            emittedTerminalRunIds.count,
+            runThreadById.count
+        )
+    }
+
     public var isConnected: Bool {
         connection != nil
     }
 
+    /// Connects to the T3 WebSocket, coalescing concurrent `connect()` callers onto one
+    /// in-flight handshake so cold-launch races (e.g. `.task` + widget/Action Button launch)
+    /// share a single ticket and socket without superseding each other.
     public func connect() async throws {
-        await disconnect()
+        try await connectInternal(forceReconnect: false)
+    }
 
+    private func connectInternal(forceReconnect: Bool) async throws {
+        if !forceReconnect {
+            if connection != nil {
+                return
+            }
+            if let existingGeneration = inFlightConnectGeneration {
+                try await waitForConnect(generation: existingGeneration)
+                return
+            }
+        }
+
+        // Fail any superseded in-flight connect waiters before bumping generation so no caller is ever stranded.
+        failConnectWaiters(throughGeneration: connectionGeneration, with: CancellationError())
+
+        // Bump generation immediately so any racing older connect() or disconnect() is cleanly invalidated.
+        connectionGeneration &+= 1
+        let myGeneration = connectionGeneration
+        inFlightConnectGeneration = myGeneration
+        await tearDownActiveConnection(reason: "Reconnecting")
+
+        // If cancelled, disconnected, or superseded during teardown, wake EVERY coalesced waiter for `myGeneration`.
+        guard connectionGeneration == myGeneration, !Task.isCancelled else {
+            failConnectWaiters(forGeneration: myGeneration, with: CancellationError())
+            throw CancellationError()
+        }
+
+        try await waitForConnect(generation: myGeneration, startHandshake: true)
+    }
+
+    private func runConnectHandshake(generation myGeneration: UInt64) async {
         let plan: T3WebSocketConnectPlan
         do {
             plan = try await connectPlanProvider()
         } catch T3AuthError.sessionExpired {
-            emit(.authExpired)
-            throw T3WebSocketError.authExpired
+            if connectionGeneration == myGeneration {
+                emit(.authExpired)
+            }
+            finishConnect(generation: myGeneration, result: .failure(T3WebSocketError.authExpired))
+            return
         } catch T3AuthError.notPaired {
-            emit(.authExpired)
-            throw T3WebSocketError.authExpired
+            if connectionGeneration == myGeneration {
+                emit(.authExpired)
+            }
+            finishConnect(generation: myGeneration, result: .failure(T3WebSocketError.authExpired))
+            return
+        } catch {
+            finishConnect(generation: myGeneration, result: .failure(error))
+            return
         }
 
-        let ws = try await webSocketFactory.connect(url: plan.url)
+        // If disconnect() or a forced reconnect occurred while minting the plan, abort cleanly.
+        guard connectionGeneration == myGeneration else {
+            finishConnect(generation: myGeneration, result: .failure(CancellationError()))
+            return
+        }
+
+        let ws: any WebSocketConnection
+        do {
+            ws = try await webSocketFactory.connect(url: plan.url)
+        } catch {
+            finishConnect(generation: myGeneration, result: .failure(error))
+            return
+        }
+
+        // If disconnect() or a forced reconnect raced with socket setup, close this socket immediately.
+        guard connectionGeneration == myGeneration else {
+            await ws.close(code: 1000, reason: "Superseded")
+            finishConnect(generation: myGeneration, result: .failure(CancellationError()))
+            return
+        }
+
         connection = ws
         reassembler.reset()
         receiveTask = Task {
-            await self.receiveLoop(connection: ws)
+            await self.receiveLoop(connection: ws, generation: myGeneration)
+        }
+        finishConnect(generation: myGeneration, result: .success(()))
+    }
+
+    private func waitForConnect(generation: UInt64, startHandshake: Bool = false) async throws {
+        if !startHandshake, connectionGeneration == generation, connection != nil, inFlightConnectGeneration != generation {
+            return
+        }
+        let waiterId = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    if startHandshake {
+                        failConnectWaiters(forGeneration: generation, with: CancellationError())
+                    }
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                if !startHandshake, connectionGeneration == generation, connection != nil, inFlightConnectGeneration != generation {
+                    continuation.resume()
+                    return
+                }
+                guard inFlightConnectGeneration == generation else {
+                    if startHandshake {
+                        failConnectWaiters(forGeneration: generation, with: CancellationError())
+                    }
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                connectWaitersByGeneration[generation, default: [:]][waiterId] = continuation
+                if startHandshake {
+                    Task { [weak self] in
+                        await self?.runConnectHandshake(generation: generation)
+                    }
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelConnectWaiter(generation: generation, waiterId: waiterId) }
+        }
+    }
+
+    private func cancelConnectWaiter(generation: UInt64, waiterId: UUID) {
+        if let cont = connectWaitersByGeneration[generation]?.removeValue(forKey: waiterId) {
+            if connectWaitersByGeneration[generation]?.isEmpty == true {
+                connectWaitersByGeneration.removeValue(forKey: generation)
+            }
+            cont.resume(throwing: CancellationError())
+        }
+    }
+
+    private func failConnectWaiters(forGeneration generation: UInt64, with error: Error) {
+        if inFlightConnectGeneration == generation {
+            inFlightConnectGeneration = nil
+        }
+        guard let waiters = connectWaitersByGeneration.removeValue(forKey: generation) else {
+            return
+        }
+        for continuation in waiters.values {
+            continuation.resume(throwing: error)
+        }
+    }
+
+    private func failConnectWaiters(throughGeneration maxGeneration: UInt64, with error: Error) {
+        if let active = inFlightConnectGeneration, active <= maxGeneration {
+            inFlightConnectGeneration = nil
+        }
+        let abandonedKeys = connectWaitersByGeneration.keys.filter { $0 <= maxGeneration }
+        for key in abandonedKeys {
+            guard let waiters = connectWaitersByGeneration.removeValue(forKey: key) else { continue }
+            for continuation in waiters.values {
+                continuation.resume(throwing: error)
+            }
+        }
+    }
+
+    private func finishConnect(generation: UInt64, result: Result<Void, Error>) {
+        if inFlightConnectGeneration == generation {
+            inFlightConnectGeneration = nil
+        }
+        guard let waiters = connectWaitersByGeneration.removeValue(forKey: generation) else {
+            return
+        }
+        for continuation in waiters.values {
+            continuation.resume(with: result)
         }
     }
 
     public func disconnect() async {
-        receiveTask?.cancel()
-        receiveTask = nil
-        if let ws = connection {
-            connection = nil
-            await ws.close(code: 1000, reason: nil)
-        }
-        reassembler.reset()
-        failInFlightRequests(with: T3WebSocketError.connectionClosed("Disconnected"))
-        subscriptionsByRequestId.removeAll()
-        requestIdByThreadId.removeAll()
-        intentionallyInterruptedRequestIds.removeAll()
+        let abandonedGeneration = connectionGeneration
+        connectionGeneration &+= 1
+        failConnectWaiters(throughGeneration: abandonedGeneration, with: CancellationError())
+        await tearDownActiveConnection(reason: "Disconnected")
+        failConnectWaiters(throughGeneration: abandonedGeneration, with: CancellationError())
     }
 
-    /// Reconnects the socket with a freshly minted WS ticket and re-subscribes all previously active threads
-    /// using their tracked `afterSequence` cursors.
+    /// Tears down any active socket/in-flight connect and clears all per-server subscriptions,
+    /// cursors, and cached run projection state for a fresh server pairing.
+    public func resetForNewPairing() async {
+        await disconnect()
+        desiredSubscriptions.removeAll()
+        latestSequenceByThreadId.removeAll()
+        trackedUserMessageIds.removeAll()
+        trackedUserMessageOrder.removeAll()
+        trackedRunIds.removeAll()
+        runThreadById.removeAll()
+        runUserMessageIdById.removeAll()
+        runOrderByThreadId.removeAll()
+        lastEmittedPhaseByRunId.removeAll()
+        emittedTerminalRunIds.removeAll()
+        terminalRunOrderByThreadId.removeAll()
+        eligibleAssistantItemsByRunId.removeAll()
+        assistantRunOrderByThreadId.removeAll()
+    }
+
+    public func clearDesiredSubscriptions() {
+        desiredSubscriptions.removeAll()
+    }
+
+    /// Reconnects the socket with a freshly minted WS ticket and re-subscribes all desired threads
+    /// using their stored `afterSequence` cursors. A failed reconnect leaves `desiredSubscriptions` intact.
     public func reconnectAndResubscribe() async throws {
-        let threadsToRestore = Array(requestIdByThreadId.keys)
-        try await connect()
+        try await connectInternal(forceReconnect: true)
+        let threadsToRestore = Array(desiredSubscriptions.keys).sorted()
         for threadId in threadsToRestore {
-            let cursor = latestSequenceByThreadId[threadId]
+            guard let desired = desiredSubscriptions[threadId] else {
+                continue
+            }
+            let cursor = desired.afterSequence ?? latestSequenceByThreadId[threadId]
             _ = try await subscribeThread(threadId: threadId, afterSequence: cursor)
         }
         emit(.reconnected)
@@ -319,26 +532,48 @@ public actor T3WebSocketClient {
         guard connection != nil else {
             throw T3WebSocketError.notConnected
         }
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            pendingPongs.append(continuation)
-            Task {
-                do {
-                    try await self.sendEnvelope(["_tag": "Ping"])
-                } catch {
-                    self.failPendingPongs(with: error)
+        let waiterId = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                pendingPongs[waiterId] = continuation
+                Task {
+                    do {
+                        try await self.sendEnvelope(["_tag": "Ping"])
+                    } catch {
+                        self.failPendingPong(id: waiterId, with: error)
+                    }
                 }
             }
+        } onCancel: {
+            Task { await self.cancelPendingPong(id: waiterId) }
         }
     }
 
     @discardableResult
     public func subscribeThread(threadId: String, afterSequence: Int? = nil) async throws -> String {
+        let effectiveCursor: Int?
+        if let afterSequence {
+            effectiveCursor = afterSequence
+        } else {
+            effectiveCursor = desiredSubscriptions[threadId]?.afterSequence
+        }
+        desiredSubscriptions[threadId] = DesiredSubscription(afterSequence: effectiveCursor)
+
         guard connection != nil else {
             throw T3WebSocketError.notConnected
         }
-        if let existingReqId = requestIdByThreadId[threadId] {
-            try? await unsubscribeThread(threadId: threadId)
+
+        if let existingReqId = requestIdByThreadId.removeValue(forKey: threadId) {
             subscriptionsByRequestId.removeValue(forKey: existingReqId)
+            intentionallyInterruptedRequestIds.insert(existingReqId)
+            try? await sendEnvelope(["_tag": "Interrupt", "requestId": existingReqId])
+            guard desiredSubscriptions[threadId] != nil else {
+                throw CancellationError()
+            }
         }
 
         let reqId = allocateRequestId()
@@ -347,8 +582,8 @@ public actor T3WebSocketClient {
             "requestCompletionMarker": true,
             "acceptBoundedSnapshot": true,
         ]
-        if let afterSequence {
-            payload["afterSequence"] = afterSequence
+        if let effectiveCursor {
+            payload["afterSequence"] = effectiveCursor
         }
 
         let subscription = ActiveSubscription(
@@ -378,12 +613,33 @@ public actor T3WebSocketClient {
         if sub.isSynchronized {
             return
         }
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            syncWaitersByThreadId[threadId, default: []].append(continuation)
+        let waiterId = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                if let currentReqId = requestIdByThreadId[threadId],
+                   let currentSub = subscriptionsByRequestId[currentReqId],
+                   currentSub.isSynchronized {
+                    continuation.resume()
+                    return
+                }
+                guard connection != nil, requestIdByThreadId[threadId] != nil else {
+                    continuation.resume(throwing: T3WebSocketError.notConnected)
+                    return
+                }
+                syncWaitersByThreadId[threadId, default: [:]][waiterId] = continuation
+            }
+        } onCancel: {
+            Task { await self.cancelSyncWaiter(threadId: threadId, waiterId: waiterId) }
         }
     }
 
     public func unsubscribeThread(threadId: String) async throws {
+        desiredSubscriptions.removeValue(forKey: threadId)
+        failSyncWaiters(for: threadId, with: T3WebSocketError.connectionClosed("Unsubscribed"))
         guard let reqId = requestIdByThreadId.removeValue(forKey: threadId) else {
             return
         }
@@ -407,7 +663,7 @@ public actor T3WebSocketClient {
         }
 
         // Track messageId BEFORE dispatching so early stream events correlate immediately.
-        trackedUserMessageIds.insert(messageId)
+        recordTrackedUserMessage(messageId)
 
         let payload: [String: Any] = [
             "type": "message.dispatch",
@@ -438,7 +694,61 @@ public actor T3WebSocketClient {
 
     /// Explicitly tracks a user `messageId` (for instance, when recovering an in-flight message after restart).
     public func trackUserMessage(messageId: String) {
-        trackedUserMessageIds.insert(messageId)
+        recordTrackedUserMessage(messageId)
+    }
+
+    private func recordTrackedUserMessage(_ messageId: String) {
+        if trackedUserMessageIds.insert(messageId).inserted {
+            trackedUserMessageOrder.append(messageId)
+            while trackedUserMessageOrder.count > Self.maxTrackedUserMessages {
+                let oldest = trackedUserMessageOrder.removeFirst()
+                trackedUserMessageIds.remove(oldest)
+            }
+        }
+    }
+
+    // MARK: - Connection Teardown & Cancellation Helpers
+
+    private func tearDownActiveConnection(reason: String) async {
+        receiveTask?.cancel()
+        receiveTask = nil
+        let ws = connection
+        connection = nil
+        reassembler.reset()
+        failInFlightRequests(with: T3WebSocketError.connectionClosed(reason))
+        subscriptionsByRequestId.removeAll()
+        requestIdByThreadId.removeAll()
+        intentionallyInterruptedRequestIds.removeAll()
+        if let ws {
+            await ws.close(code: 1000, reason: nil)
+        }
+    }
+
+    private func cancelPendingPong(id: UUID) {
+        if let cont = pendingPongs.removeValue(forKey: id) {
+            cont.resume(throwing: CancellationError())
+        }
+    }
+
+    private func failPendingPong(id: UUID, with error: Error) {
+        if let cont = pendingPongs.removeValue(forKey: id) {
+            cont.resume(throwing: error)
+        }
+    }
+
+    private func cancelSyncWaiter(threadId: String, waiterId: UUID) {
+        if let cont = syncWaitersByThreadId[threadId]?.removeValue(forKey: waiterId) {
+            if syncWaitersByThreadId[threadId]?.isEmpty == true {
+                syncWaitersByThreadId.removeValue(forKey: threadId)
+            }
+            cont.resume(throwing: CancellationError())
+        }
+    }
+
+    private func cancelPendingUnary(requestId: String) {
+        if let cont = pendingUnary.removeValue(forKey: requestId) {
+            cont.resume(throwing: CancellationError())
+        }
     }
 
     // MARK: - Effect RPC Framing
@@ -462,17 +772,25 @@ public actor T3WebSocketClient {
             "headers": [] as [[String]],
         ]
 
-        return try await withCheckedThrowingContinuation { continuation in
-            pendingUnary[reqId] = continuation
-            Task {
-                do {
-                    try await self.sendEnvelope(frame)
-                } catch {
-                    if let cont = self.pendingUnary.removeValue(forKey: reqId) {
-                        cont.resume(throwing: error)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                pendingUnary[reqId] = continuation
+                Task {
+                    do {
+                        try await self.sendEnvelope(frame)
+                    } catch {
+                        if let cont = self.pendingUnary.removeValue(forKey: reqId) {
+                            cont.resume(throwing: error)
+                        }
                     }
                 }
             }
+        } onCancel: {
+            Task { await self.cancelPendingUnary(requestId: reqId) }
         }
     }
 
@@ -487,10 +805,12 @@ public actor T3WebSocketClient {
         try await ws.send(text: text)
     }
 
-    private func receiveLoop(connection ws: any WebSocketConnection) async {
+    private func receiveLoop(connection ws: any WebSocketConnection, generation: UInt64) async {
         while !Task.isCancelled {
             do {
                 let rawText = try await ws.receiveText()
+                guard self.connectionGeneration == generation else { break }
+
                 guard let fullFrame = reassembler.ingest(rawText) else {
                     continue
                 }
@@ -509,22 +829,36 @@ public actor T3WebSocketClient {
                 }
 
                 for envelope in envelopes {
-                    await handleEnvelope(envelope)
+                    guard self.connectionGeneration == generation else { break }
+                    try await handleEnvelope(envelope, generation: generation)
                 }
             } catch {
-                if !Task.isCancelled {
-                    // Only tear down if this is still the active connection.
-                    if let current = self.connection, ObjectIdentifier(current as AnyObject) == ObjectIdentifier(ws as AnyObject) {
-                        self.connection = nil
-                        failInFlightRequests(with: T3WebSocketError.connectionClosed(error.localizedDescription))
-                    }
+                if !Task.isCancelled && self.connectionGeneration == generation {
+                    await handleTransportFailure(error: error, connection: ws, generation: generation)
                 }
                 break
             }
         }
     }
 
-    private func handleEnvelope(_ envelope: [String: Any]) async {
+    private func handleTransportFailure(
+        error: Error,
+        connection ws: any WebSocketConnection,
+        generation: UInt64
+    ) async {
+        guard self.connectionGeneration == generation else { return }
+        let reason = error.localizedDescription
+        self.connection = nil
+        reassembler.reset()
+        subscriptionsByRequestId.removeAll()
+        requestIdByThreadId.removeAll()
+        intentionallyInterruptedRequestIds.removeAll()
+        failInFlightRequests(with: T3WebSocketError.connectionClosed(reason))
+        emit(.disconnected(reason: reason))
+        await ws.close(code: 1006, reason: nil)
+    }
+
+    private func handleEnvelope(_ envelope: [String: Any], generation: UInt64) async throws {
         guard let tag = envelope["_tag"] as? String else { return }
 
         switch tag {
@@ -533,21 +867,19 @@ public actor T3WebSocketClient {
             pongsReceived += 1
             let waiters = pendingPongs
             pendingPongs.removeAll()
-            for waiter in waiters {
+            for waiter in waiters.values {
                 waiter.resume()
             }
 
         case "Chunk":
             let reqId = stringValue(envelope["requestId"])
             chunksReceived += 1
-            // Mandatory Effect RPC Ack on every Chunk so server window never stalls past MAX_PENDING_CHUNKS = 8.
+            // Mandatory Effect RPC Ack on every Chunk; if Ack fails, propagate transport failure
+            // immediately and NEVER process stream values (including `synchronized`).
             if !reqId.isEmpty {
-                do {
-                    try await sendEnvelope(["_tag": "Ack", "requestId": reqId])
-                    acksSent += 1
-                } catch {
-                    // Connection teardown will handle transport failure on next receive.
-                }
+                try await sendEnvelope(["_tag": "Ack", "requestId": reqId])
+                guard self.connectionGeneration == generation else { return }
+                acksSent += 1
             }
             if let values = envelope["values"] as? [[String: Any]],
                let subscription = subscriptionsByRequestId[reqId] {
@@ -571,12 +903,11 @@ public actor T3WebSocketClient {
                 if requestIdByThreadId[sub.threadId] == reqId {
                     requestIdByThreadId.removeValue(forKey: sub.threadId)
                 }
-                if let waiters = syncWaitersByThreadId.removeValue(forKey: sub.threadId) {
-                    let detail = (envelope["exit"] as? [String: Any]).map(describeExitFailure) ?? "Stream exited"
-                    for waiter in waiters {
-                        waiter.resume(throwing: T3WebSocketError.rpcFailed(detail))
-                    }
-                }
+                let detail = (envelope["exit"] as? [String: Any]).map(describeExitFailure) ?? "Stream exited"
+                failSyncWaiters(for: sub.threadId, with: T3WebSocketError.rpcFailed(detail))
+                // Unexpected server-side stream close: notify listeners so they clear subscription
+                // state and trigger bounded reconnect/resubscribe instead of waiting forever.
+                emit(.disconnected(reason: "subscription stream ended (\(sub.threadId)): \(detail)"))
             }
 
         default:
@@ -588,18 +919,24 @@ public actor T3WebSocketClient {
 
     private func handleStreamValues(_ values: [[String: Any]], for subscription: ActiveSubscription) {
         let threadId = subscription.threadId
+        // Fence stream values and synchronization markers strictly by the thread's current requestId
+        // so a superseded subscription can NEVER satisfy a newer subscription's synchronization waiter!
+        guard requestIdByThreadId[threadId] == subscription.requestId else {
+            return
+        }
 
         for item in values {
-            let kind = item["kind"] as? String ?? ""
-            if let seq = item["sequence"] as? Int {
-                updateLatestSequence(seq, for: threadId)
+            guard requestIdByThreadId[threadId] == subscription.requestId else {
+                return
             }
+            let kind = item["kind"] as? String ?? ""
 
             switch kind {
             case "snapshot":
                 snapshotsReceived += 1
                 if let snapSeq = item["snapshotSequence"] as? Int {
-                    updateLatestSequence(snapSeq, for: threadId)
+                    // Replacement snapshot authoritative cursor: REPLACE rather than max().
+                    replaceLatestSequence(snapSeq, for: threadId)
                 }
                 handleReplacementSnapshot(item, threadId: threadId)
 
@@ -609,12 +946,15 @@ public actor T3WebSocketClient {
                     subscriptionsByRequestId[subscription.requestId] = active
                 }
                 if let waiters = syncWaitersByThreadId.removeValue(forKey: threadId) {
-                    for waiter in waiters {
+                    for waiter in waiters.values {
                         waiter.resume()
                     }
                 }
 
             case "event":
+                if let seq = item["sequence"] as? Int {
+                    advanceLatestSequence(seq, for: threadId)
+                }
                 guard let event = item["event"] as? [String: Any],
                       let eventType = event["type"] as? String,
                       let payload = event["payload"] as? [String: Any] else {
@@ -623,7 +963,9 @@ public actor T3WebSocketClient {
                 handleEntityEvent(type: eventType, payload: payload, threadId: threadId)
 
             default:
-                break
+                if let seq = item["sequence"] as? Int {
+                    advanceLatestSequence(seq, for: threadId)
+                }
             }
         }
     }
@@ -634,22 +976,19 @@ public actor T3WebSocketClient {
         let threadRunIds = runThreadById.compactMap { ($0.value == threadId) ? $0.key : nil }
         for runId in threadRunIds {
             eligibleAssistantItemsByRunId.removeValue(forKey: runId)
-            sawAssistantTurnItemByRunId.remove(runId)
-            fallbackAssistantMessagesByRunId.removeValue(forKey: runId)
+        }
+        if let bufferedRunIds = assistantRunOrderByThreadId.removeValue(forKey: threadId) {
+            for runId in bufferedRunIds {
+                eligibleAssistantItemsByRunId.removeValue(forKey: runId)
+            }
         }
 
         guard let projection = item["projection"] as? [String: Any] else { return }
 
-        // Hydrate turnItems and messages BEFORE runs so completed runs in a replacement snapshot
-        // have their assistant answer ready immediately.
+        // Hydrate ONLY classified `turnItems` (never unclassified raw `messages`) before processing `runs`.
         if let turnItems = projection["turnItems"] as? [[String: Any]] {
             for turnItem in turnItems {
-                processTurnItem(turnItem)
-            }
-        }
-        if let messages = projection["messages"] as? [[String: Any]] {
-            for message in messages {
-                processMessage(message)
+                processTurnItem(turnItem, threadId: threadId)
             }
         }
         if let runs = projection["runs"] as? [[String: Any]] {
@@ -666,79 +1005,113 @@ public actor T3WebSocketClient {
             processRun(payload, threadId: threadId)
 
         case "turn-item.updated", "turn-item.created":
-            processTurnItem(payload)
-
-        case "message.updated", "message.created":
-            processMessage(payload)
+            processTurnItem(payload, threadId: threadId)
 
         default:
             break
         }
     }
 
-    private func processTurnItem(_ payload: [String: Any]) {
+    private func processTurnItem(_ payload: [String: Any], threadId: String) {
+        let itemId = (payload["id"] as? String) ?? (payload["messageId"] as? String)
+        let runId = payload["runId"] as? String
         guard let itemType = payload["type"] as? String,
               itemType == "assistant_message",
-              let runId = payload["runId"] as? String,
+              let runId,
               !runId.isEmpty else {
+            if let itemId {
+                if let runId, !runId.isEmpty {
+                    evictItem(id: itemId, forRunId: runId)
+                } else {
+                    evictItemFromAllRuns(id: itemId)
+                }
+            }
             return
         }
 
-        sawAssistantTurnItemByRunId.insert(runId)
+        // Do not retain assistant item text for already-completed runs.
+        guard !emittedTerminalRunIds.contains(runId) else {
+            eligibleAssistantItemsByRunId.removeValue(forKey: runId)
+            return
+        }
 
         // Strict voice reply filter verified in WIRE_PROTOCOL.md:
-        // exclude commentary, async mid-turn deliveries, streaming chunks, and non-completed items.
+        // - explicit `streaming == false` (not nil, not true)
+        // - `status == "completed"`
+        // - `phase != "commentary"`
+        // - `delivery != "async"`
         let phase = payload["phase"] as? String
-        if phase == "commentary" { return }
-
         let delivery = payload["delivery"] as? String
-        if delivery == "async" { return }
-
-        let streaming = payload["streaming"] as? Bool ?? false
-        if streaming { return }
-
+        let streaming = payload["streaming"] as? Bool
         let status = payload["status"] as? String
-        guard status == "completed" else { return }
 
-        let text = payload["text"] as? String ?? ""
-        let itemId = payload["id"] as? String ?? payload["messageId"] as? String ?? UUID().uuidString
-        let ordinal = payload["ordinal"] as? Int
+        let isEligible = (phase != "commentary")
+            && (delivery != "async")
+            && (streaming == false)
+            && (status == "completed")
 
-        upsertItem(
-            AssistantTurnItem(id: itemId, ordinal: ordinal, text: text),
-            into: &eligibleAssistantItemsByRunId[runId, default: []]
-        )
-    }
-
-    private func processMessage(_ payload: [String: Any]) {
-        guard let role = payload["role"] as? String,
-              role == "assistant",
-              let runId = payload["runId"] as? String,
-              !runId.isEmpty else {
+        guard isEligible else {
+            // If a later update disqualifies a previously eligible item, evict it immediately.
+            if let itemId {
+                evictItem(id: itemId, forRunId: runId)
+            }
             return
         }
-        let streaming = payload["streaming"] as? Bool ?? false
-        guard !streaming else { return }
 
+        let resolvedId = itemId ?? UUID().uuidString
         let text = payload["text"] as? String ?? ""
-        let messageId = payload["id"] as? String ?? UUID().uuidString
+        let ordinal = payload["ordinal"] as? Int
+        let insertionIndex = nextInsertionIndex
+        nextInsertionIndex += 1
+
+        var items = eligibleAssistantItemsByRunId[runId] ?? []
         upsertItem(
-            AssistantTurnItem(id: messageId, ordinal: nil, text: text),
-            into: &fallbackAssistantMessagesByRunId[runId, default: []]
+            AssistantTurnItem(id: resolvedId, ordinal: ordinal, insertionIndex: insertionIndex, text: text),
+            into: &items
         )
+        if items.count > Self.maxCachedEntriesPerThread {
+            items.removeFirst(items.count - Self.maxCachedEntriesPerThread)
+        }
+        eligibleAssistantItemsByRunId[runId] = items
+
+        var runOrder = assistantRunOrderByThreadId[threadId] ?? []
+        if !runOrder.contains(runId) {
+            runOrder.append(runId)
+        }
+        while runOrder.count > Self.maxCachedEntriesPerThread {
+            let evictedRunId = runOrder.removeFirst()
+            eligibleAssistantItemsByRunId.removeValue(forKey: evictedRunId)
+        }
+        assistantRunOrderByThreadId[threadId] = runOrder
     }
 
     private func processRun(_ payload: [String: Any], threadId: String) {
         guard let runId = payload["id"] as? String, !runId.isEmpty else { return }
+        let isNewRun = (runThreadById[runId] == nil)
         runThreadById[runId] = threadId
-
-        if let userMessageId = payload["userMessageId"] as? String,
-           trackedUserMessageIds.contains(userMessageId) {
-            trackedRunIds.insert(runId)
+        if isNewRun {
+            recordRunOrder(runId: runId, threadId: threadId)
         }
 
-        guard trackedRunIds.contains(runId) else { return }
+        if let userMessageId = payload["userMessageId"] as? String, !userMessageId.isEmpty {
+            runUserMessageIdById[runId] = userMessageId
+            if trackedUserMessageIds.contains(userMessageId) {
+                trackedRunIds.insert(runId)
+            }
+        }
+
         guard let status = payload["status"] as? String else { return }
+
+        // Clear buffered assistant text even for untracked desktop runs once they finish!
+        let isTerminalStatus = (status == "completed" || status == "failed" || status == "interrupted" || status == "cancelled" || status == "rolled_back")
+        guard trackedRunIds.contains(runId) else {
+            if isTerminalStatus {
+                clearAssistantItems(forRunId: runId, threadId: threadId)
+            }
+            return
+        }
+
+        let userMessageId = runUserMessageIdById[runId]
 
         switch status {
         case "queued":
@@ -747,19 +1120,19 @@ public actor T3WebSocketClient {
             let phase = RunPhaseEmitted.queued(position: position, held: held)
             if lastEmittedPhaseByRunId[runId] != phase && !emittedTerminalRunIds.contains(runId) {
                 lastEmittedPhaseByRunId[runId] = phase
-                emit(.queued(runId: runId, position: position, held: held))
+                emit(.queued(threadId: threadId, runId: runId, userMessageId: userMessageId, position: position, held: held))
             }
 
         case "preparing", "starting", "running":
             if lastEmittedPhaseByRunId[runId] != .working && !emittedTerminalRunIds.contains(runId) {
                 lastEmittedPhaseByRunId[runId] = .working
-                emit(.working(runId: runId))
+                emit(.working(threadId: threadId, runId: runId, userMessageId: userMessageId))
             }
 
         case "waiting":
             if lastEmittedPhaseByRunId[runId] != .waitingForApproval && !emittedTerminalRunIds.contains(runId) {
                 lastEmittedPhaseByRunId[runId] = .waitingForApproval
-                emit(.waitingForApproval(runId: runId))
+                emit(.waitingForApproval(threadId: threadId, runId: runId, userMessageId: userMessageId))
             }
 
         case "completed":
@@ -767,34 +1140,87 @@ public actor T3WebSocketClient {
             guard emittedTerminalRunIds.insert(runId).inserted else { return }
             lastEmittedPhaseByRunId[runId] = .terminal
             let answer = assembledAnswer(for: runId)
-            emit(.completed(runId: runId, answerText: answer))
+            clearAssistantItems(forRunId: runId, threadId: threadId)
+            recordTerminalRun(runId: runId, threadId: threadId)
+            emit(.completed(threadId: threadId, runId: runId, userMessageId: userMessageId, answerText: answer))
 
         case "failed", "interrupted", "cancelled", "rolled_back":
             guard emittedTerminalRunIds.insert(runId).inserted else { return }
             lastEmittedPhaseByRunId[runId] = .terminal
+            clearAssistantItems(forRunId: runId, threadId: threadId)
+            recordTerminalRun(runId: runId, threadId: threadId)
             let reason = (payload["error"] as? String)
                 ?? (payload["failureReason"] as? String)
                 ?? (payload["reason"] as? String)
                 ?? status
-            emit(.failed(runId: runId, reason: reason))
+            emit(.failed(threadId: threadId, runId: runId, userMessageId: userMessageId, reason: reason))
 
         default:
             break
         }
     }
 
-    private func assembledAnswer(for runId: String) -> String {
-        let items: [AssistantTurnItem]
-        if sawAssistantTurnItemByRunId.contains(runId) {
-            items = eligibleAssistantItemsByRunId[runId] ?? []
-        } else {
-            items = fallbackAssistantMessagesByRunId[runId] ?? []
+    private func clearAssistantItems(forRunId runId: String, threadId: String) {
+        eligibleAssistantItemsByRunId.removeValue(forKey: runId)
+        if var order = assistantRunOrderByThreadId[threadId] {
+            order.removeAll { $0 == runId }
+            if order.isEmpty {
+                assistantRunOrderByThreadId.removeValue(forKey: threadId)
+            } else {
+                assistantRunOrderByThreadId[threadId] = order
+            }
         }
+    }
 
+    private func recordTerminalRun(runId: String, threadId: String) {
+        var order = terminalRunOrderByThreadId[threadId] ?? []
+        order.append(runId)
+        while order.count > Self.maxCachedEntriesPerThread {
+            let evicted = order.removeFirst()
+            emittedTerminalRunIds.remove(evicted)
+            lastEmittedPhaseByRunId.removeValue(forKey: evicted)
+            runThreadById.removeValue(forKey: evicted)
+            runUserMessageIdById.removeValue(forKey: evicted)
+            trackedRunIds.remove(evicted)
+            eligibleAssistantItemsByRunId.removeValue(forKey: evicted)
+        }
+        terminalRunOrderByThreadId[threadId] = order
+    }
+
+    private func recordRunOrder(runId: String, threadId: String) {
+        var order = runOrderByThreadId[threadId] ?? []
+        order.append(runId)
+        let cap = Self.maxCachedEntriesPerThread * 2
+        if order.count > cap {
+            var remaining: [String] = []
+            remaining.reserveCapacity(order.count)
+            var toDrop = order.count - cap
+            for candidate in order {
+                let isActiveTracked = trackedRunIds.contains(candidate) && !emittedTerminalRunIds.contains(candidate)
+                if toDrop > 0 && !isActiveTracked {
+                    runThreadById.removeValue(forKey: candidate)
+                    runUserMessageIdById.removeValue(forKey: candidate)
+                    lastEmittedPhaseByRunId.removeValue(forKey: candidate)
+                    trackedRunIds.remove(candidate)
+                    eligibleAssistantItemsByRunId.removeValue(forKey: candidate)
+                    toDrop -= 1
+                } else {
+                    remaining.append(candidate)
+                }
+            }
+            order = remaining
+        }
+        runOrderByThreadId[threadId] = order
+    }
+
+    private func assembledAnswer(for runId: String) -> String {
+        let items = eligibleAssistantItemsByRunId[runId] ?? []
         let ordered = items.sorted { lhs, rhs in
             switch (lhs.ordinal, rhs.ordinal) {
-            case let (l?, r?): return l < r
-            default: return false
+            case let (l?, r?) where l != r:
+                return l < r
+            default:
+                return lhs.insertionIndex < rhs.insertionIndex
             }
         }
         return ordered
@@ -805,19 +1231,51 @@ public actor T3WebSocketClient {
 
     private func upsertItem(_ item: AssistantTurnItem, into list: inout [AssistantTurnItem]) {
         if let index = list.firstIndex(where: { $0.id == item.id }) {
-            list[index] = item
+            let preservedIndex = list[index].insertionIndex
+            list[index] = AssistantTurnItem(
+                id: item.id,
+                ordinal: item.ordinal,
+                insertionIndex: preservedIndex,
+                text: item.text
+            )
         } else {
             list.append(item)
         }
     }
 
-    private func updateLatestSequence(_ sequence: Int, for threadId: String) {
-        if let existing = latestSequenceByThreadId[threadId] {
-            if sequence > existing {
-                latestSequenceByThreadId[threadId] = sequence
-            }
+    private func evictItem(id: String, forRunId runId: String) {
+        guard var list = eligibleAssistantItemsByRunId[runId] else { return }
+        list.removeAll { $0.id == id }
+        if list.isEmpty {
+            eligibleAssistantItemsByRunId.removeValue(forKey: runId)
         } else {
-            latestSequenceByThreadId[threadId] = sequence
+            eligibleAssistantItemsByRunId[runId] = list
+        }
+    }
+
+    private func evictItemFromAllRuns(id: String) {
+        for runId in Array(eligibleAssistantItemsByRunId.keys) {
+            evictItem(id: id, forRunId: runId)
+        }
+    }
+
+    private func replaceLatestSequence(_ sequence: Int, for threadId: String) {
+        latestSequenceByThreadId[threadId] = sequence
+        if desiredSubscriptions[threadId] != nil {
+            desiredSubscriptions[threadId] = DesiredSubscription(afterSequence: sequence)
+        }
+    }
+
+    private func advanceLatestSequence(_ sequence: Int, for threadId: String) {
+        let updated: Int
+        if let existing = latestSequenceByThreadId[threadId] {
+            updated = max(existing, sequence)
+        } else {
+            updated = sequence
+        }
+        latestSequenceByThreadId[threadId] = updated
+        if desiredSubscriptions[threadId] != nil {
+            desiredSubscriptions[threadId] = DesiredSubscription(afterSequence: updated)
         }
     }
 
@@ -827,27 +1285,33 @@ public actor T3WebSocketClient {
         }
     }
 
+    private func failSyncWaiters(for threadId: String, with error: Error) {
+        if let waiters = syncWaitersByThreadId.removeValue(forKey: threadId) {
+            for waiter in waiters.values {
+                waiter.resume(throwing: error)
+            }
+        }
+    }
+
     private func failInFlightRequests(with error: Error) {
-        failPendingPongs(with: error)
+        let pongs = pendingPongs
+        pendingPongs.removeAll()
+        for waiter in pongs.values {
+            waiter.resume(throwing: error)
+        }
+
         let unary = pendingUnary
         pendingUnary.removeAll()
         for continuation in unary.values {
             continuation.resume(throwing: error)
         }
-        let waiters = syncWaitersByThreadId
+
+        let waitersByThread = syncWaitersByThreadId
         syncWaitersByThreadId.removeAll()
-        for list in waiters.values {
-            for continuation in list {
+        for waiters in waitersByThread.values {
+            for continuation in waiters.values {
                 continuation.resume(throwing: error)
             }
-        }
-    }
-
-    private func failPendingPongs(with error: Error) {
-        let waiters = pendingPongs
-        pendingPongs.removeAll()
-        for waiter in waiters {
-            waiter.resume(throwing: error)
         }
     }
 
@@ -887,8 +1351,24 @@ public actor T3PairedClient {
         try await auth.discoverEnvironment(baseURL: baseURL)
     }
 
+    public func verifyPairedEnvironment() async throws -> T3EnvironmentDescriptor {
+        try await auth.verifyPairedEnvironment()
+    }
+
     public func pair(input: T3PairingInput, clientLabel: String? = nil) async throws -> T3SessionCredentials {
-        try await auth.pair(baseURL: input.baseURL, pairingCode: input.pairingCode, clientLabel: clientLabel)
+        let credentials = try await auth.pair(
+            baseURL: input.baseURL,
+            pairingCode: input.pairingCode,
+            clientLabel: clientLabel
+        )
+        await webSocket.resetForNewPairing()
+        return credentials
+    }
+
+    public var isConnected: Bool {
+        get async {
+            await webSocket.isConnected
+        }
     }
 
     public func connect() async throws {
@@ -900,11 +1380,16 @@ public actor T3PairedClient {
     }
 
     public func reconnectAndResubscribe() async throws {
+        _ = try await auth.verifyPairedEnvironment()
         try await webSocket.reconnectAndResubscribe()
     }
 
     public func subscribeThread(threadId: String, afterSequence: Int? = nil) async throws -> String {
         try await webSocket.subscribeThread(threadId: threadId, afterSequence: afterSequence)
+    }
+
+    public func waitUntilSynchronized(threadId: String) async throws {
+        try await webSocket.waitUntilSynchronized(threadId: threadId)
     }
 
     public func dispatchUserMessage(
@@ -919,6 +1404,10 @@ public actor T3PairedClient {
             commandId: commandId,
             messageId: messageId
         )
+    }
+
+    public func unsubscribeThread(threadId: String) async throws {
+        try await webSocket.unsubscribeThread(threadId: threadId)
     }
 
     public func makeEventStream() async -> AsyncStream<T3RunEvent> {

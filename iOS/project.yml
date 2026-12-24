@@ -25,23 +25,53 @@ targets:
       - path: App
         excludes:
           - Info.plist
+          - AutomationMobile.entitlements
+      - path: Widgets/PinnedBotsWidgetView.swift
+    dependencies:
+      - package: Automation
+        product: AutomationMobileCore
+      - target: AutomationMobileWidgets
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.andreyvit.AutomationMobile
+        INFOPLIST_FILE: App/Info.plist
+        CODE_SIGN_ENTITLEMENTS: App/AutomationMobile.entitlements
+        TARGETED_DEVICE_FAMILY: "1"
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS: YES
+
+  AutomationMobileWidgets:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: Widgets
+        excludes:
+          - Info.plist
+          - AutomationMobileWidgets.entitlements
+      - path: App/TalkToBotIntent.swift
     dependencies:
       - package: Automation
         product: AutomationMobileCore
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.andreyvit.AutomationMobile
-        INFOPLIST_FILE: App/Info.plist
+        PRODUCT_BUNDLE_IDENTIFIER: com.andreyvit.AutomationMobile.Widgets
+        INFOPLIST_FILE: Widgets/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Widgets/AutomationMobileWidgets.entitlements
         TARGETED_DEVICE_FAMILY: "1"
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
-        ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS: YES
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
 
 schemes:
   AutomationMobile:
     build:
       targets:
         AutomationMobile: all
+        AutomationMobileWidgets: all
     run:
       config: Debug
     test:
