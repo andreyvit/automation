@@ -1,6 +1,7 @@
 import AutomationMobileCore
 import AVFAudio
 import Foundation
+import UIKit
 
 /// Synthesizes the 4 crisp <300 ms PCM earcons (`ready`, `sent`, `preSpeechBeep`, `error`),
 /// the subtle soft wait tick, and wraps on-device `AVSpeechSynthesizer` for neutral narrator lines.
@@ -16,6 +17,9 @@ final class AudioCuePlayer: AudioCueSink, @unchecked Sendable {
     private let audioSession: LiveAudioSession
     private let narrator: OnDeviceNarrator
 
+    private let countdownBuffer = AudioCuePlayer.synthesizeSingleTone(frequency: 830, duration: 0.070, amplitude: 0.18)
+    private let stoppedBuffer = AudioCuePlayer.synthesizeTwoTone(freq1: 660, duration1: 0.08, freq2: 330, duration2: 0.13, amplitude: 0.21)
+    private let waitingBuffer = AudioCuePlayer.synthesizeTwoTone(freq1: 988, duration1: 0.045, freq2: 740, duration2: 0.065, amplitude: 0.14)
     private let readyBuffer: AVAudioPCMBuffer
     private let sentBuffer: AVAudioPCMBuffer
     private let preSpeechBeepBuffer: AVAudioPCMBuffer
@@ -57,6 +61,9 @@ final class AudioCuePlayer: AudioCueSink, @unchecked Sendable {
     func playEarcon(_ earcon: AudioEarcon) async {
         let buffer: AVAudioPCMBuffer
         switch earcon {
+        case .stopCountdown: buffer = countdownBuffer
+        case .sessionStopped: buffer = stoppedBuffer
+        case .replyWaiting: buffer = waitingBuffer
         case .ready:
             buffer = readyBuffer
         case .sent:

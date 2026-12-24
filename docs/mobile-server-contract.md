@@ -1,9 +1,5 @@
 # Automation Mobile ↔ Automation Server HTTP Contract
 
-Status: **Agreed with Automation Server at `76a5cc6`** (server implementation & deployment pending).
-
-> **Implementation status:** Contract terms — including the 2-step Rotating OTP Enrollment (`POST /v1/mobile/enroll`) & Config Sync (`GET /v1/mobile/config`) flow — are agreed between Automation Mobile and Automation Server (`automation/server/`). Server implementation and deployment remain pending; Automation Mobile client requests, origin pinning, no-redirect enforcement, error handling, and conflict reconciliation are verified against `URLProtocol` and in-memory transport stubs until `automation/server/` lands.
-
 This contract defines the HTTP interface between **Automation Mobile** (iOS) and **Automation Server** (running on a tailnet VPS) for:
 
 1. Health probe / reachability check (`GET /healthz`)
@@ -25,6 +21,7 @@ This contract defines the HTTP interface between **Automation Mobile** (iOS) and
   - `Authorization: Bearer <token>` is REQUIRED (non-empty) on every authenticated route.
   - **Unauthenticated bootstrap route:** `POST /v1/mobile/enroll` MUST NOT accept or require a Bearer token; it authenticates via a single-use rotating OTP code minted locally on Automation Server (see §7).
   - **Device token (`mobile:device` scope):** held by the iPhone (in iOS Keychain), minted per device via `POST /v1/mobile/enroll`. Authorized ONLY for:
+    - `POST /v1/mobile/bots/{botID}/messages` and `GET /v1/mobile/bots/{botID}/runs/{runId}`
     - `GET /v1/mobile/config`
     - `PUT /v1/mobile/devices/{installationID}`
     - `PUT /v1/health/days/{YYYY-MM-DD}`
@@ -66,7 +63,7 @@ All `4xx` / `5xx` responses return JSON:
 
 ## 2. Health Probe — `GET /healthz`
 
-Lightweight reachability endpoint used by Automation Mobile's voice engine (with an explicit **3-second client timeout**) to distinguish **"T3 host asleep"** (Automation Server reachable, T3 host unreachable) from **"Tailscale / network offline"** (neither reachable).
+The app checks Automation Server reachability here. Only the server connects to T3.
 
 - **Auth:** Optional (accepts unauthenticated tailnet requests or any valid Bearer token).
 - **Response (`200 OK`):**
@@ -93,7 +90,7 @@ Idempotently registers or refreshes an iOS installation's APNs device token.
 {
   "deviceToken": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
   "apnsEnvironment": "production",
-  "bundleId": "com.andreyvit.AutomationMobile",
+  "bundleId": "com.tarantsov.automation.mobile",
   "deviceName": "User iPhone",
   "appVersion": "0.1.0",
   "updatedAt": "2026-12-18T20:15:00Z"
@@ -103,7 +100,7 @@ Idempotently registers or refreshes an iOS installation's APNs device token.
 - **Field validation (`422` on violation):**
   - `deviceToken`: lowercase hex APNs token (64–200 hex chars, non-empty).
   - `apnsEnvironment`: `"sandbox"` or `"production"`.
-  - `bundleId`: non-empty reverse-DNS bundle identifier (e.g. `com.andreyvit.AutomationMobile`).
+  - `bundleId`: non-empty reverse-DNS bundle identifier (e.g. `com.tarantsov.automation.mobile`).
   - `deviceName`: non-empty human-readable device name.
   - `appVersion`: non-empty semantic/marketing version string.
   - `updatedAt`: valid RFC 3339 timestamp.
@@ -451,7 +448,6 @@ Single source of truth for the device's `SetupBundle`, called immediately after 
 
 ```json
 {
-  "t3BaseURL": "https://t3.example.ts.net",
   "skirosBaseURL": "https://server.example.ts.net:8444",
   "skirosToken": "synthetic-device-token",
   "elevenLabsKey": "synthetic-elevenlabs-key",
@@ -461,8 +457,6 @@ Single source of truth for the device's `SetupBundle`, called immediately after 
     {
       "id": "planner",
       "name": "Planner",
-      "threadId": "thr_planner_01",
-      "environmentId": "env_demo_01",
       "voiceId": "voice_planner_01",
       "accentHex": "#3B82F6",
       "turnPolicy": "brisk",
@@ -471,8 +465,6 @@ Single source of truth for the device's `SetupBundle`, called immediately after 
     {
       "id": "journal",
       "name": "Journal",
-      "threadId": "thr_journal_01",
-      "environmentId": "env_demo_01",
       "voiceId": "voice_journal_01",
       "accentHex": "#10B981",
       "turnPolicy": "patient",
@@ -481,8 +473,6 @@ Single source of truth for the device's `SetupBundle`, called immediately after 
     {
       "id": "support",
       "name": "Support",
-      "threadId": "thr_support_01",
-      "environmentId": "env_demo_01",
       "voiceId": "voice_support_01",
       "accentHex": "#F59E0B",
       "turnPolicy": "brisk",
@@ -501,3 +491,87 @@ Single source of truth for the device's `SetupBundle`, called immediately after 
 | `403 Forbidden` | `forbidden` | Valid token lacks `mobile:device` scope. Surface config error; preserve local `SetupBundle`. |
 | `429 Too Many Requests` | `rate_limited` | Transient throttle (`Retry-After` optional). Surface error; preserve local `SetupBundle`. |
 | `5xx` / network error | — | Transient server failure. Surface error; preserve local `SetupBundle`. |
+
+## 8. Bot messages
+
+The phone sends only the skill name, local ISO time to the minute with UTC offset, and the configured spoken word limit (default 80) in the header.
+
+```text
+<mobile_voice>
+$mobile-voice-message
+2026-12-22T14:05+04:00
+maxWords=80
+</mobile_voice>
+```
+
+Pass this header through unchanged. Two newlines separate it from the optional playback context and transcript. Preserve that body unchanged. For older clients the server can compact a recognized legacy header when the destination has the skill. Leave unknown headers intact.
+
+For live voice sessions, a `progress` event with a stable `messageId` and nonempty `text` carries a complete public assistant update. Ignore unmarked status and heartbeats. Speak updates once per run and message ID, then resume listening while the run continues. Skip stale updates and reserve one-shot playback for the final answer. Server agents read reminder routing from their private `~/.config/mobile-voice-message/reminders` file.
+
+
+Automation Server maps each bot ID to a T3 thread. The phone needs only the enrollment token and bot IDs. Both endpoints use device Bearer auth.
+
+- `POST /v1/mobile/bots/{botID}/messages` accepts JSON `{commandId,messageId,text}`. Reuse both IDs (1–256 bytes) and the exact text on ambiguous failure. HTTP 200 returns `{runId,queued}`. The opaque run ID belongs to this installation and bot. A follow-up steers active work. For a shared run ID, keep one stream and associate its answer with the latest accepted message.
+- `GET /v1/mobile/bots/{botID}/runs/{runId}` streams newline-delimited JSON objects with `type` and `text`. Ignore empty progress heartbeats. A terminal `completed` carries the full reply and `failed` carries the reason. On interrupted streams reopen the same GET. The server replays finished answers.
+
+## 9. Paired device requests
+
+Any configured agent can call `mobile_recent_photos`, `mobile_get_photo` or `mobile_can_open_url` without a voice turn or a run key. The app uses its existing device Bearer token and one long poll while open or in an active voice session. Older clients use the runId query.
+
+### GET /v1/mobile/photo-requests?device=1
+
+Long poll for up to 10 seconds. On `204`, poll again. On `404`, stop. A `200` response contains one JSON request, for example
+
+```json
+{"requestId":"q1","runId":"r1","limit":6,"maxPixel":320}
+```
+
+The Swift client requires a nonempty `requestId` on this device channel. The other fields are optional.
+
+- Without `assetId`, return recent images newest first. The server defaults to 6 thumbnails. Swift defaults to 5 if `limit` is absent and clamps the count to 1–10.
+- With `assetId`, return detail for an opaque ID from a recent listing on this phone. IDs expire after 10 minutes. The phone keeps PhotoKit identifiers local.
+- `maxPixel` limits the longest side. Swift clamps it to at least 64 px and defaults to the ceiling of 320 px for thumbnails or 1600 px for detail.
+
+The phone asks for Photos permission on first use while the app is active. It respects limited access and skips images it cannot load locally. PhotoKit network access is off.
+
+### POST /v1/mobile/photo-replies
+
+Send JSON under 8 MiB, including Base64 data. Echo the exact `requestId`. Each asset carries an opaque ID, ISO 8601 creation time, screenshot flag and Base64 JPEG. Example with abbreviated image data
+
+```json
+{"requestId":"q1","assets":[{"id":"a1","createdAt":"2026-12-20T10:00:00Z","screenshot":true,"jpegBase64":"…"}]}
+```
+
+On failure, send an empty array and an error string. Swift substitutes this reply if the encoded body reaches 8 MiB.
+
+```json
+{"requestId":"q1","assets":[],"error":"Request a smaller image."}
+```
+
+On `204`, the server accepted the reply and the phone resumes polling. On `404`, the request expired and the phone resumes polling.
+
+### Privacy and verification
+
+Automation Server keeps photo data in memory only. T3 and the model provider may retain explicitly requested images. The phone and server keep private diagnostics for 72 hours. Speech redaction is best effort. Diagnostics exclude raw audio and photos.
+
+Swift tests use a stub HTTP transport and a fake photo source to check authenticated listing, detail retrieval without an active voice run. They do not verify a live iPhone round trip through PhotoKit, Skiros and Acrux. That check remains open.
+
+### Standalone Yandex Navigator
+
+For an explicit navigation request, use `mobile_navigate(latitude, longitude)`.
+A successful matching live run may return `"navigation":{"latitude":41.7,"longitude":44.8}`
+on its completed event. Coordinates are finite JSON numbers in inclusive ranges
+−90…90 and −180…180. Navigation takes priority over `openURL`. Even malformed
+navigation suppresses the alternate URL. The foreground app builds the standalone
+`yandexnavi://build_route_on_map?lat_to=41.7&lon_to=44.8` link locally. Replay
+does not open it again. A successful handoff does not confirm active guidance.
+
+### App links and non-launching probes
+
+`mobile_open_url` accepts absolute URLs including custom schemes (4096 UTF-8 bytes,
+no userinfo, HTTP/S require a host). Clients supporting
+`mobile_can_open_url` send `X-Mobile-Probes: 1` when polling photo-requests.
+A request with `type: "canOpenURL"`, `requestId` and `url` receives only
+`requestId` and `status` (available, unavailable, unknown) via photo-replies.
+Unknown includes undeclared schemes. This checks a handler, not destination validity.
+Only untyped photo requests can reach PhotoKit. Never launch to probe.

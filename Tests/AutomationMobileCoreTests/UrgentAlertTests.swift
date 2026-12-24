@@ -273,6 +273,21 @@ private actor SignalGate {
 // MARK: - UrgentAlertTests
 
 final class UrgentAlertTests: XCTestCase {
+    func testWakeCategoryRequiresIncidentAndDeadline() {
+        var info: [String: Any] = [
+            "aps": ["category": "WAKE_UP", "interruption-level": "time-sensitive",
+                    "alert": ["title": "Wake now", "body": "Action required"]],
+            "botId": "chief", "threadId": "thread", "environmentId": "env", "alertId": "test",
+            "deepLink": "automationmobile://bot/chief?alert=test"
+        ]
+        XCTAssertNil(UrgentAlertParser.parseAPNsUserInfo(info))
+        info["wakeId"] = String(repeating: "a", count: 32)
+        info["wakeUntil"] = NSNumber(value: 2_000_000_000)
+        XCTAssertEqual(UrgentAlertParser.parseAPNsUserInfo(info)?.title, "Wake now")
+        info["wakeId"] = "bogus"
+        XCTAssertNil(UrgentAlertParser.parseAPNsUserInfo(info))
+    }
+
     private let fixedDate = Date(timeIntervalSince1970: 1_766_090_000)
 
     private var syntheticBots: [BotProfile] {
@@ -434,6 +449,24 @@ final class UrgentAlertTests: XCTestCase {
             "automationmobile://bot/planner?alert=alt_01JFK7Q8Z3M2N5P9R1T4V6W8X0"
         )
         XCTAssertEqual(alert.receivedAt, fixedDate)
+
+        var buffer = ColdLaunchNotificationBuffer()
+        let action = try XCTUnwrap(UrgentAlertAction.from(
+            notificationActionIdentifier: UrgentAlertAction.defaultNotificationActionIdentifier
+        ))
+        buffer.bufferUserAlertAction(alert, action: action)
+        let tap = try XCTUnwrap(buffer.drain().userAlertActions.first)
+        var store = UrgentAlertStore()
+        let effect = store.receiveUserAction(
+            tap.alert, action: tap.pendingAction, isVoiceSessionActive: false,
+            isSpeaking: false, isCapturingAudio: false, activeBotId: "journal",
+            outputRoute: .phoneSpeaker, bots: syntheticBots
+        )
+        guard case .presentCard(let card, let bot) = effect else {
+            return XCTFail("Expected a silent card for the tapped bot")
+        }
+        XCTAssertEqual(bot?.id, "planner")
+        XCTAssertEqual(card, alert)
     }
 
     func testParseAPNsUserInfoSupportsSnakeCaseAndStringAlertShorthand() throws {
@@ -830,7 +863,7 @@ final class UrgentAlertTests: XCTestCase {
         let payload = DeviceRegistrationRequest(
             deviceToken: syntheticToken,
             apnsEnvironment: .sandbox,
-            bundleId: "com.andreyvit.AutomationMobile",
+            bundleId: "com.tarantsov.automation.mobile",
             deviceName: "Synthetic iPhone",
             appVersion: "0.1.0",
             updatedAtRFC3339: "2026-12-18T20:15:00Z"
@@ -860,7 +893,7 @@ final class UrgentAlertTests: XCTestCase {
         let decoded = try XCTUnwrap(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
         XCTAssertEqual(decoded["deviceToken"] as? String, syntheticToken)
         XCTAssertEqual(decoded["apnsEnvironment"] as? String, "sandbox")
-        XCTAssertEqual(decoded["bundleId"] as? String, "com.andreyvit.AutomationMobile")
+        XCTAssertEqual(decoded["bundleId"] as? String, "com.tarantsov.automation.mobile")
         XCTAssertEqual(decoded["deviceName"] as? String, "Synthetic iPhone")
         XCTAssertEqual(decoded["appVersion"] as? String, "0.1.0")
         XCTAssertEqual(decoded["updatedAt"] as? String, "2026-12-18T20:15:00Z")
@@ -872,7 +905,7 @@ final class UrgentAlertTests: XCTestCase {
         let request = DeviceRegistrationRequest(
             deviceToken: String(repeating: "cd", count: 32),
             apnsEnvironment: .production,
-            bundleId: "com.andreyvit.AutomationMobile",
+            bundleId: "com.tarantsov.automation.mobile",
             deviceName: "Synthetic iPhone",
             appVersion: "0.1.0",
             updatedAtRFC3339: "2026-12-18T20:15:00Z"
@@ -906,6 +939,31 @@ final class UrgentAlertTests: XCTestCase {
     }
 
     // MARK: - PushRegistrationCoordinator Tests (Findings 1, 2, 3)
+
+    func testFirstLiveTokenRefreshesPersistedRegistrationOncePerLaunch() async {
+        let token = String(repeating: "ab", count: 32)
+        let server = "https://server.example.ts.net"
+        let persistence = InMemoryPushRegistrationPersistence(initial: PersistedPushRegistration(
+            lastUploadedToken: token, lastUploadedEnvironment: .sandbox, lastUploadedBaseURL: server
+        ))
+        let client = ScriptedPushClient { call in
+            .registered(DeviceRegistrationResponse(
+                installationID: call.installationID, apnsEnvironment: .sandbox, registeredAt: nil
+            ))
+        }
+        let coordinator = PushRegistrationCoordinator(
+            installationID: "550e8400-e29b-41d4-a716-446655440000",
+            apnsEnvironment: .sandbox, client: client, persistence: persistence
+        )
+        await coordinator.configure(skirosBaseURL: server, bearerToken: "fixture")
+        let beforeToken = await client.calls
+        XCTAssertTrue(beforeToken.isEmpty)
+        await coordinator.didRegisterDeviceToken(token, environment: .sandbox)
+        await coordinator.didRegisterDeviceToken(token, environment: .sandbox)
+        await coordinator.retryIfNeededOnForeground()
+        let calls = await client.calls
+        XCTAssertEqual(calls.map { $0.request.deviceToken }, [token])
+    }
 
     func testFinding1_InFlightServerAReconfigToServerBDiscardsStale401AndRegistersServerB() async {
         let serverAStarted = SignalGate()

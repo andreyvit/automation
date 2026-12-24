@@ -1,3 +1,4 @@
+import AlarmKit
 import AutomationMobileCore
 import SwiftUI
 import UIKit
@@ -5,9 +6,11 @@ import UserNotifications
 
 struct SettingsView: View {
     @Bindable var appState: AppState
+    @AppStorage(LiveAudioSession.speedKey) private var speedTenths = LiveAudioSession.defaultSpeedTenths
     @Environment(\.dismiss) private var dismiss
 
-    @State private var showRepairSheet = false
+    @State private var protectedAction: VoiceCommand?
+    @State private var showCommands = false
     @State private var showReenrollSheet = false
     @State private var statusMessage: String?
     @State private var errorMessage: String?
@@ -16,18 +19,11 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("T3 Server") {
-                    if let creds = appState.credentials {
-                        LabeledContent("Server", value: creds.environmentLabel)
-                        LabeledContent("Host", value: creds.baseURL.absoluteString)
-                        LabeledContent("Status", value: appState.connectionStatus.labelText)
-                    } else {
-                        Text("Not paired")
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Button("Re-pair T3") {
-                        showRepairSheet = true
+                Section {
+                    NavigationLink {
+                        VoiceCommandGuide(bots: appState.setupBundle?.bots ?? [])
+                    } label: {
+                        Label("Voice Commands · Голосовые команды", systemImage: "waveform")
                     }
                 }
 
@@ -107,6 +103,7 @@ struct SettingsView: View {
                     }
                 }
 
+                AudioDeviceControls(appState: appState)
                 Section("Audio & Voice") {
                     Picker(
                         "Default Audio Route",
@@ -129,8 +126,8 @@ struct SettingsView: View {
                         )
                     ) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Voice Barge-in")
-                            Text("Interrupt bot by speaking · Turn off if road noise false-triggers")
+                            Text("Interrupt by Voice")
+                            Text("Turn off if the bot hears itself or road noise. You can still tap to interrupt.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -138,6 +135,17 @@ struct SettingsView: View {
                 }
 
                 Section("Speech & Display") {
+                    Stepper(value: $speedTenths, in: 5...20) {
+                        LabeledContent("Speaking speed") {
+                            Text("\(Double(speedTenths) / 10, specifier: "%.1f")×")
+                                .monospacedDigit()
+                        }
+                    }
+                    .onChange(of: speedTenths) { _, value in
+                        appState.setVoiceSpeed(value)
+                    }
+
+
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
                             Text("Spoken reply length")
@@ -173,6 +181,15 @@ struct SettingsView: View {
 
                     LabeledContent("Time Sensitive", value: timeSensitiveLabel)
 
+                    Button(pushPermissionActionTitle) {
+                        isRefreshingPush = true
+                        Task {
+                            defer { isRefreshingPush = false }
+                            await appState.pushRegistrationManager.requestAuthorizationAndRegister()
+                        }
+                    }
+                    .disabled(isRefreshingPush)
+
                     Button(isRefreshingPush ? "Refreshing…" : "Refresh Push Registration") {
                         Task {
                             isRefreshingPush = true
@@ -181,7 +198,20 @@ struct SettingsView: View {
                             await appState.pushRegistrationManager.uploadTokenIfNeeded(force: true)
                         }
                     }
-                    .disabled(isRefreshingPush || appState.pushRegistrationManager.isRegistering)
+                    .disabled(!appState.pushRegistrationManager.canRegister || isRefreshingPush || appState.pushRegistrationManager.isRegistering)
+                }
+
+                Section("Emergency wake-ups") {
+                    Button("Enable Wake-up Alarms") {
+                        Task {
+                            do {
+                                let state = try await AlarmManager.shared.requestAuthorization()
+                                statusMessage = state == .authorized ? "Wake-up alarms allowed." : "Allow Alarms for Automation in iPhone Settings."
+                            } catch { errorMessage = error.localizedDescription }
+                        }
+                    }
+                    Text("Only emergency wake-ups repeat. Alarms can ring through Silent Mode and Focus if iOS runs the app in time. Tap I’m awake or stop the alarm to end retries.")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
 
                 Section("Apple Health") {
@@ -212,7 +242,6 @@ struct SettingsView: View {
                 Section("Setup Bundle") {
                     if let bundle = appState.setupBundle {
                         LabeledContent("Configured Bots", value: "\(bundle.bots.count)")
-                        LabeledContent("T3 URL", value: bundle.t3BaseURL)
                     }
 
                     Button("Re-import Setup Bundle from Clipboard") {
@@ -273,15 +302,42 @@ struct SettingsView: View {
             }
             .scrollContentBackground(.hidden)
             .background(Color.black)
+            .navigationDestination(isPresented: $showCommands) {
+                VoiceCommandGuide(bots: appState.setupBundle?.bots ?? [])
+            }
+            .onChange(of: appState.voicePresentation, initial: true) { _, command in
+                if let command, [.discardEnrollment, .importBundle, .onboarding].contains(command) {
+                    protectedAction = command
+                    appState.voicePresentation = nil
+                } else if command == .help {
+                    showCommands = true
+                    appState.voicePresentation = nil
+                } else if command == .setup {
+                    showReenrollSheet = true
+                    appState.voicePresentation = nil
+                }
+            }
+            .confirmationDialog("Confirm voice request", isPresented: Binding(
+                get: { protectedAction != nil }, set: { if !$0 { protectedAction = nil } }
+            ), titleVisibility: .visible, presenting: protectedAction) { action in
+                if action == .importBundle {
+                    Button("Import setup from clipboard") { reimportFromClipboard() }
+                } else if action == .onboarding {
+                    Button("Run onboarding again", role: .destructive) {
+                        Task { await appState.resetOnboarding(); dismiss() }
+                    }
+                } else if action == .discardEnrollment {
+                    Button("Discard pending enrollment", role: .destructive) { appState.discardPendingEnrollment() }
+                        .disabled(appState.isEnrolling || appState.pendingEnrolledCredentials == nil)
+                }
+                Button("Cancel", role: .cancel) {}
+            }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                 }
-            }
-            .sheet(isPresented: $showRepairSheet) {
-                RepairT3Sheet(appState: appState)
             }
             .sheet(isPresented: $showReenrollSheet) {
                 ReenrollServerSheet(appState: appState) { bundle in
@@ -312,14 +368,22 @@ struct SettingsView: View {
         return date.formatted(date: .abbreviated, time: .shortened)
     }
 
+    private var pushPermissionActionTitle: String {
+        switch appState.pushRegistrationManager.authorizationStatus {
+        case .denied, .authorized: "Open Notification Settings"
+        default: "Enable Notifications"
+        }
+    }
+
     private var pushStatusColor: Color {
+        guard appState.pushRegistrationManager.canRegister else { return .orange }
         if !appState.pushRegistrationManager.isConfigured {
             return .gray
         }
         if appState.pushRegistrationManager.lastRegistrationError != nil {
             return .orange
         }
-        if let token = appState.pushRegistrationManager.lastUploadedToken, !token.isEmpty {
+        if appState.pushRegistrationManager.hasRegisteredCurrentToken {
             return .green
         }
         return .blue
@@ -350,109 +414,6 @@ struct SettingsView: View {
             statusMessage = "Imported setup bundle (\(bundle.bots.count) bots)."
         } catch {
             errorMessage = error.localizedDescription
-        }
-    }
-}
-
-private struct RepairT3Sheet: View {
-    @Bindable var appState: AppState
-    @Environment(\.dismiss) private var dismiss
-
-    @State private var hostText: String
-    @State private var codeText: String = ""
-    @State private var isPairing = false
-    @State private var errorText: String?
-    @State private var showScanner = false
-
-    init(appState: AppState) {
-        self.appState = appState
-        self._hostText = State(initialValue: appState.setupBundle?.t3BaseURL ?? appState.credentials?.baseURL.absoluteString ?? "")
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("Quick Pair") {
-                    Button("Scan T3 Pairing QR") {
-                        showScanner = true
-                    }
-                    Button("Paste Pairing Link or Code") {
-                        if let raw = UIPasteboard.general.string, !raw.isEmpty {
-                            Task { await pair(raw: raw) }
-                        } else {
-                            errorText = "Clipboard is empty."
-                        }
-                    }
-                }
-
-                Section("Manual") {
-                    TextField("https://example-host.ts.net", text: $hostText)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    TextField("Pairing code or URL", text: $codeText)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    Button(isPairing ? "Pairing…" : "Connect & Pair") {
-                        Task { await pairManual() }
-                    }
-                    .disabled(isPairing || codeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-
-                if let errorText {
-                    Section {
-                        Text(errorText)
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                    }
-                }
-            }
-            .navigationTitle("Re-pair T3")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
-                }
-            }
-            .sheet(isPresented: $showScanner) {
-                QRScannerSheet(
-                    title: "Scan T3 Pairing QR",
-                    subtitle: "Scan a pairing QR code from T3"
-                ) { payload in
-                    Task { await pair(raw: payload) }
-                }
-            }
-        }
-        .preferredColorScheme(.dark)
-    }
-
-    private func pair(raw: String) async {
-        isPairing = true
-        errorText = nil
-        defer { isPairing = false }
-        do {
-            _ = try await appState.pairT3(rawInput: raw)
-            await appState.connectIfPaired()
-            dismiss()
-        } catch {
-            errorText = error.localizedDescription
-        }
-    }
-
-    private func pairManual() async {
-        let code = codeText.trimmingCharacters(in: .whitespacesAndNewlines)
-        isPairing = true
-        errorText = nil
-        defer { isPairing = false }
-        do {
-            if code.contains("://") {
-                _ = try await appState.pairT3(rawInput: code)
-            } else {
-                _ = try await appState.pairT3(host: hostText, code: code)
-            }
-            await appState.connectIfPaired()
-            dismiss()
-        } catch {
-            errorText = error.localizedDescription
         }
     }
 }
@@ -623,6 +584,86 @@ private struct ReenrollServerSheet: View {
             return
         } catch {
             errorText = EnrollmentErrorFormatter.message(for: error)
+        }
+    }
+}
+
+private struct VoiceCommandGuide: View {
+    let bots: [BotProfile]
+    @State private var query = ""
+
+    private struct Row: Identifiable {
+        let effect: String
+        let phrases: [String]
+        var id: String { effect }
+
+        func matches(_ query: String) -> Bool {
+            query.isEmpty || effect.localizedStandardContains(query)
+                || phrases.contains { $0.localizedStandardContains(query) }
+        }
+    }
+
+    var body: some View {
+        List {
+            if query.isEmpty {
+                Section {
+                    Text("Say one command at a time, then pause. Each line lists alternatives.")
+                    Text("Произнесите одну команду и сделайте паузу. В каждой строке — варианты одной команды.")
+                }
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            }
+            ForEach(VoiceCommand.guide.indices, id: \.self) { index in
+                let group = VoiceCommand.guide[index]
+                rows(group.title, group.entries.map { Row(effect: $0.effect, phrases: $0.phrases) })
+                if index == 0 {
+                    rows("Examples · Примеры", VoiceCommand.examples(bots: bots).map {
+                        Row(effect: $0.effect, phrases: $0.phrases)
+                    })
+                    if bots.isEmpty {
+                        rows("Bots · Собеседники", [
+                            Row(effect: "Switch by name or ID after setup · После настройки укажите имя или ID",
+                                phrases: ["switch to …", "switch me to …", "переключись на …", "переключи меня на …"]),
+                        ])
+                    }
+                    rows("Turn ending · Конец реплики", TurnEndRules.guide.map {
+                        Row(effect: $0.effect, phrases: $0.phrases)
+                    })
+                }
+            }
+            rows("During playback · Во время ответа", [
+                Row(effect: "Ask to hear it again · Попросить повторить ответ",
+                    phrases: ["repeat", "repeat please", "please repeat", "repeat that", "say that again",
+                              "repeat the last message", "repeat your last message", "повтори", "повтори пожалуйста"]),
+                Row(effect: "Acknowledge and keep playing · Слушать дальше",
+                    phrases: ["uh huh", "uhuh", "mm hmm", "mhm", "got it", "i got it", "ага", "угу"]),
+            ])
+        }
+        .navigationTitle("Voice Commands")
+        .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $query, prompt: "Phrase or effect · Фраза или действие")
+    }
+
+    @ViewBuilder
+    private func rows(_ title: String, _ entries: [Row]) -> some View {
+        let results = entries.filter { $0.matches(query) }
+        if !results.isEmpty {
+            Section(title) {
+                ForEach(results) { row in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(row.effect).font(.subheadline.weight(.semibold))
+                        ForEach([true, false], id: \.self) { english in
+                            let alternatives = row.phrases.filter { $0.first?.isASCII == english }
+                            if !alternatives.isEmpty {
+                                Text(alternatives.joined(separator: "  ·  "))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
         }
     }
 }

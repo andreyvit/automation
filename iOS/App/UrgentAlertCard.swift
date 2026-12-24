@@ -70,7 +70,7 @@ struct UrgentAlertCard: View {
                 .padding(.horizontal, 16)
                 .background(accentColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TactileButtonStyle(shape: RoundedRectangle(cornerRadius: 12)))
             .accessibilityLabel(isReadingAloud ? "Reading urgent alert aloud" : "Read urgent alert aloud")
             .accessibilityHint("Reads this alert aloud in \(botName)'s voice")
         }
@@ -124,7 +124,7 @@ struct UrgentAlertCard: View {
                     .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Circle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TactileButtonStyle(shape: Circle().inset(by: 6)))
             .accessibilityLabel("Dismiss urgent alert")
             .accessibilityHint("Hides this urgent alert card")
         }

@@ -202,7 +202,7 @@ public enum UrgentAlertParser {
     ///
     /// Strictly validates:
     /// - `aps.interruption-level == "time-sensitive"` (rejects `"active"`, `"passive"`, `"critical"`, missing, or unknown)
-    /// - `aps.category == "URGENT_BOT_ALERT"` (rejects missing or unrelated categories)
+    /// - Only normal urgent alerts and validated emergency wake-ups.
     /// - When `deepLink` is present, rejects invalid/untrusted URLs or contradictory `botId`/`alertId`/`threadId`/`environmentId`.
     public static func parseAPNsUserInfo(
         _ userInfo: [AnyHashable: Any],
@@ -218,7 +218,9 @@ public enum UrgentAlertParser {
             return nil
         }
         guard let category = nonEmptyTrimmed(aps["category"] as? String),
-              category == UrgentAlert.categoryIdentifier else {
+              category == UrgentAlert.categoryIdentifier || (category == "WAKE_UP" &&
+                  (userInfo["wakeId"] as? String).map({ $0.utf8.count == 32 && $0.allSatisfy { $0.isASCII && $0.isHexDigit } }) == true &&
+                  userInfo["wakeUntil"] is NSNumber) else {
             return nil
         }
 

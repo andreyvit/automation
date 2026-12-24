@@ -107,10 +107,11 @@ public struct T3FrameReassembler: Sendable {
 // MARK: - Typed Run Events & Diagnostics
 
 public enum T3RunEvent: Sendable, Equatable {
+    case commentary(threadId: String, runId: String, userMessageId: String, messageId: String, text: String)
     case queued(threadId: String, runId: String, userMessageId: String?, position: Int?, held: Bool)
     case working(threadId: String, runId: String, userMessageId: String?)
     case waitingForApproval(threadId: String, runId: String, userMessageId: String?)
-    case completed(threadId: String, runId: String, userMessageId: String?, answerText: String)
+    case completed(threadId: String, runId: String, userMessageId: String?, answerText: String, openURL: String? = nil, navigation: NavigatorDestination? = nil)
     case failed(threadId: String, runId: String, userMessageId: String?, reason: String)
     case disconnected(reason: String)
     case reconnected

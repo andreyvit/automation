@@ -82,14 +82,29 @@ final class PushRegistrationManager {
         skirosUploadError ?? apnsRegistrationError
     }
 
+    var canRegister: Bool {
+        switch authorizationStatus {
+        case .authorized, .provisional, .ephemeral: true
+        default: false
+        }
+    }
+
+    var hasRegisteredCurrentToken: Bool {
+        guard let currentDeviceToken else { return false }
+        return currentDeviceToken == lastUploadedToken && lastUploadedEnvironment == apnsEnvironment && !isRegistering
+    }
+
     var statusSummaryLine: String {
+        if authorizationStatus == .denied { return "Push · notifications disabled" }
+        if authorizationStatus == .notDetermined { return "Push · permission needed" }
         if !isConfigured {
             return "Push · not configured"
         }
         if let lastRegistrationError {
             return "Push · error (\(lastRegistrationError))"
         }
-        if let lastUploadedToken, !lastUploadedToken.isEmpty {
+        if isRegistering { return "Push · registering…" }
+        if hasRegisteredCurrentToken {
             return "Push · \(apnsEnvironment.rawValue) · registered"
         }
         return "Push · \(apnsEnvironment.rawValue) · waiting for token"
@@ -143,7 +158,7 @@ final class PushRegistrationManager {
             installationID: "debug-preview-installation",
             apnsEnvironment: .sandbox,
             metadata: PushDeviceMetadata(
-                bundleId: "com.andreyvit.AutomationMobile",
+                bundleId: "com.tarantsov.automation.mobile",
                 deviceName: "iPhone Simulator",
                 appVersion: "0.1.0"
             ),
@@ -173,7 +188,10 @@ final class PushRegistrationManager {
             intentIdentifiers: [],
             options: []
         )
-        UNUserNotificationCenter.current().setNotificationCategories([urgentCategory])
+        let wake = UNNotificationCategory(identifier: "WAKE_UP", actions: [
+            UNNotificationAction(identifier: "AWAKE", title: "I’m awake", options: [])
+        ], intentIdentifiers: [])
+        UNUserNotificationCenter.current().setNotificationCategories([urgentCategory, wake])
     }
 
     func registerNotificationCategories() {
@@ -191,28 +209,30 @@ final class PushRegistrationManager {
         }
     }
 
-    /// Checks notification authorization status, calls `registerForRemoteNotifications()` when
-    /// granted or provisional, and retries any pending/failed APNs token upload to Automation Server.
-    func registerForRemoteNotificationsIfAuthorized() async {
-        registerNotificationCategories()
-
+    func refreshNotificationSettings() async {
         let settings = await UNUserNotificationCenter.current().notificationSettings()
         authorizationStatus = settings.authorizationStatus
         timeSensitiveSetting = settings.timeSensitiveSetting
+    }
 
-        switch settings.authorizationStatus {
-        case .authorized, .provisional, .ephemeral:
-            UIApplication.shared.registerForRemoteNotifications()
-        default:
-            break
-        }
-
+    func registerForRemoteNotificationsIfAuthorized() async {
+        registerNotificationCategories()
+        await refreshNotificationSettings()
+        guard canRegister else { return }
+        UIApplication.shared.registerForRemoteNotifications()
         await coordinator.updateDeviceMetadata(Self.currentDeviceMetadata())
         await coordinator.retryIfNeededOnForeground(force: false)
     }
 
     @discardableResult
     func requestAuthorizationAndRegister() async -> Bool {
+        await refreshNotificationSettings()
+        if authorizationStatus == .denied || authorizationStatus == .authorized {
+            if let url = URL(string: UIApplication.openNotificationSettingsURLString) {
+                await UIApplication.shared.open(url)
+            }
+            return canRegister
+        }
         registerNotificationCategories()
         do {
             let granted = try await UNUserNotificationCenter.current().requestAuthorization(
@@ -251,6 +271,7 @@ final class PushRegistrationManager {
     }
 
     func uploadTokenIfNeeded(force: Bool = false) async {
+        guard canRegister else { return }
         await coordinator.updateDeviceMetadata(Self.currentDeviceMetadata())
         if force {
             await coordinator.retryIfNeededOnForeground(force: true)
@@ -321,7 +342,7 @@ final class PushRegistrationManager {
     }
 
     private static func currentDeviceMetadata() -> PushDeviceMetadata {
-        let bundleId = Bundle.main.bundleIdentifier ?? "com.andreyvit.AutomationMobile"
+        let bundleId = Bundle.main.bundleIdentifier ?? "com.tarantsov.automation.mobile"
         let rawDeviceName = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
         let deviceName = rawDeviceName.isEmpty ? "iPhone" : rawDeviceName
         let rawVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?

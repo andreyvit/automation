@@ -87,7 +87,10 @@ public actor ScribeLiveSession: ScribeSessionProtocol {
             URLQueryItem(name: "model_id", value: "scribe_v3_live"),
             URLQueryItem(name: "audio_format", value: "pcm_16000"),
             URLQueryItem(name: "commit_strategy", value: "manual"),
-            URLQueryItem(name: "multilang_mode", value: "true"),
+            // Restrict identification to this pair. Open-ended multilingual
+            // mode is prone to guessing other languages for short replies.
+            URLQueryItem(name: "language_code", value: "en"),
+            URLQueryItem(name: "secondary_languages", value: "ru"),
             URLQueryItem(name: "no_verbatim", value: "false"),
         ]
         guard let url = components.url else {
@@ -148,12 +151,20 @@ public actor ScribeLiveSession: ScribeSessionProtocol {
         case .idle, .stopped:
             return
         case .opening, .updatingKeyterms:
+            // A socket can stay open without ever completing the handshake.
+            // Let the engine replace it instead of silently dropping every new turn.
+            guard pcm16kMono.count <= Self.maxPreReadyBufferBytes - bufferedPCM.count else {
+                await handleUnexpectedDisconnect(reason: Self.handshakeOverflow, generation: generation)
+                return
+            }
             appendBoundedPCM(pcm16kMono)
         case .streaming:
             appendBoundedPCM(pcm16kMono)
             await flushBufferedAudio()
         }
     }
+
+    static let handshakeOverflow = "Speech recognition did not start in time. Some audio was lost."
 
     private func appendBoundedPCM(_ pcm16kMono: Data) {
         bufferedPCM.append(pcm16kMono)
@@ -365,12 +376,13 @@ public actor ScribeLiveSession: ScribeSessionProtocol {
     }
 
     private func handleUnexpectedDisconnect(reason: String?, generation myGeneration: UInt64) async {
-        guard self.generation == myGeneration, phase != .stopped else { return }
+        guard self.generation == myGeneration, phase != .stopped, phase != .idle else { return }
+        generation &+= 1
         phase = .idle
         bufferedPCM.removeAll(keepingCapacity: false)
         pendingCommit = false
-        await tearDownSocket(code: 1006, reason: nil)
         emit(.disconnected(reason))
+        await tearDownSocket(code: 1006, reason: nil)
     }
 
     private func tearDownSocket(code: Int, reason: String?) async {

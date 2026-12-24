@@ -80,6 +80,10 @@ private final class PCM16kConverterTap: @unchecked Sendable {
         }
     }
 
+    var pendingDuration: TimeInterval {
+        lock.withLock { Double(pending.count) / Double(PCMPreRollRingBuffer.bytesPerSecond) }
+    }
+
     func process(inputBuffer: AVAudioPCMBuffer) {
         let ratio = targetFormat.sampleRate / max(1, inputBuffer.format.sampleRate)
         let outputCapacity = AVAudioFrameCount(max(64, ceil(Double(inputBuffer.frameLength) * ratio) + 32))
@@ -137,6 +141,9 @@ private final class PCM16kConverterTap: @unchecked Sendable {
 /// `.grace`, `.holding`, or in-flight gatekeeper evaluations when the user resumes speaking.
 private final class CaptureOnsetDetectorBox: @unchecked Sendable {
     private let lock = NSLock()
+    // Compare level spikes against local speech activity before tuning send policy.
+    // Only the fraction of voiced frames is logged. Neither detector retains recordings.
+    private let voiceActivity = BackgroundSpeechDetector()
     private var detector = AdaptiveRMSOnsetDetector()
     private var wasTriggered = false
     private let onSpeechOnset: @Sendable () -> Void
@@ -146,7 +153,12 @@ private final class CaptureOnsetDetectorBox: @unchecked Sendable {
     }
 
     func process(pcm16kMono: Data) {
+        var voicedFraction: Double?
         let shouldNotify: Bool = lock.withLock {
+            let activity = voiceActivity?.process(pcm16kMono, endingAt: Date())
+            if case let .speechClassification(confidence, _, _)? = activity {
+                voicedFraction = confidence
+            }
             let result = detector.process(pcm16kMono: pcm16kMono, isSpeechActive: wasTriggered)
             if result.triggeredOnset {
                 let risingEdge = !wasTriggered
@@ -159,6 +171,9 @@ private final class CaptureOnsetDetectorBox: @unchecked Sendable {
         }
         if shouldNotify {
             onSpeechOnset()
+            if let voicedFraction {
+                VoiceDiagnostics.record("onset.voicedPercent", String(Int((100 * voicedFraction).rounded())))
+            }
         }
     }
 }
@@ -166,11 +181,11 @@ private final class CaptureOnsetDetectorBox: @unchecked Sendable {
 /// Non-MainActor `SoundAnalysis` observer bridge.
 /// Delivers `"speech"` confidence scores and runtime errors off the main actor without risking Swift 6 executor traps.
 private final class SpeechAnalysisObserver: NSObject, SNResultsObserving, @unchecked Sendable {
-    private let onSpeechConfidence: @Sendable (Double) -> Void
+    private let onSpeechConfidence: @Sendable (Double, Double, Double) -> Void
     private let onFailure: @Sendable (Error) -> Void
 
     init(
-        onSpeechConfidence: @escaping @Sendable (Double) -> Void,
+        onSpeechConfidence: @escaping @Sendable (Double, Double, Double) -> Void,
         onFailure: @escaping @Sendable (Error) -> Void
     ) {
         self.onSpeechConfidence = onSpeechConfidence
@@ -181,7 +196,8 @@ private final class SpeechAnalysisObserver: NSObject, SNResultsObserving, @unche
     func request(_ request: any SNRequest, didProduce result: any SNResult) {
         guard let classificationResult = result as? SNClassificationResult else { return }
         if let speech = classificationResult.classification(forIdentifier: "speech") {
-            onSpeechConfidence(speech.confidence)
+            let window = classificationResult.timeRange
+            onSpeechConfidence(speech.confidence, window.start.seconds, window.end.seconds)
         }
     }
 
@@ -324,13 +340,13 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
     }
 
     private static let logger = Logger(
-        subsystem: "com.andreyvit.AutomationMobile",
+        subsystem: "com.tarantsov.automation.mobile",
         category: "LiveAudioSession"
     )
 
-    private let queue = DispatchQueue(label: "com.andreyvit.AutomationMobile.LiveAudioSession")
+    private let queue = DispatchQueue(label: "com.tarantsov.automation.mobile.LiveAudioSession")
     private let analysisQueue = DispatchQueue(
-        label: "com.andreyvit.AutomationMobile.BargeInAnalysis",
+        label: "com.tarantsov.automation.mobile.BargeInAnalysis",
         qos: .userInitiated
     )
     private let callbacks = AudioSessionCallbacksBox()
@@ -338,9 +354,27 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
 
     // Owned exclusively on `queue`
     private var engine: AVAudioEngine?
+    static let speedKey = "mobile.speakingSpeedTenths"
+    static let defaultSpeedTenths = 15
+    private var speechTempo: AVAudioUnitTimePitch?
+    private var requestedSpeed: Float?
+    private var playbackClock = SpeechPlaybackClock()
+    private var finalSpeechPosition: Double?
+    private var playbackDrain: BufferDrainTracker?
+    private var playbackStart: Date?
+    private var coldStart = true
+    private var lastRoute: [String] = []
+
+    func setSpeakingSpeed(tenths: Int) {
+        queue.async { [self] in
+            let rate = Float(min(20, max(5, tenths))) / 10
+            requestedSpeed = rate
+            speechTempo?.rate = rate
+        }
+    }
+
     private var ttsPlayerNode: AVAudioPlayerNode?
     private var earconPlayerNode: AVAudioPlayerNode?
-    private var isVoiceProcessingEnabled = false
     private var isAudioSessionActive = false
     private var isPlayingTTS = false
     private var tapMode: TapMode = .none
@@ -351,15 +385,19 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
     private var playbackGeneration: UInt64 = 0
     private var duckRampGeneration: UInt64 = 0
     private var routeOverrideTracker: AudioRouteOverrideTracker
+    private var interruptionObserver: NSObjectProtocol?
     private var routeChangeObserver: NSObjectProtocol?
     private var engineConfigObserver: NSObjectProtocol?
 
     // Owned exclusively on `analysisQueue`
     private var bargeInGeneration: UInt64 = 0
     private var bargeInStateMachine = BargeInStateMachine(bargeInEnabled: true)
+    private var fallbackDetector: BackgroundSpeechDetector?
     private var soundAnalyzer: SNAudioStreamAnalyzer?
     private var speechObserver: SpeechAnalysisObserver?
-    private var analyzedFramePosition: AVAudioFramePosition = 0
+    private var analyzerOrigin: Date?
+    private var firstSampleTime: AVAudioFramePosition?
+    private var chunkTime: Date?
     private var confirmTimeoutWorkItem: DispatchWorkItem?
 
     private let pcm24kFloatFormat: AVAudioFormat = {
@@ -367,7 +405,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
     }()
 
     init(initialRoutePreference: AudioRoutePreference = .phone) {
-        let initialPorts = Self.currentSessionPortDescriptors().all
+        let initialPorts = Self.currentSessionPortDescriptors().inputs
         self.routeOverrideTracker = AudioRouteOverrideTracker(
             defaultPreference: initialRoutePreference,
             initialHardwarePorts: initialPorts
@@ -376,6 +414,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
     }
 
     deinit {
+        if let observer = interruptionObserver { NotificationCenter.default.removeObserver(observer) }
         if let observer = routeChangeObserver {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -421,6 +460,10 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
     /// connected hardware port set (`kind:uid`) changes.
     func selectRouteOverride(_ preference: AudioRoutePreference) {
         queue.async { [self] in
+            if preferredMicID != nil {
+                preferredMicID = nil
+                try? AVAudioSession.sharedInstance().setPreferredInput(nil)
+            }
             routeOverrideTracker.applyTemporaryOverride(preference)
             if isAudioSessionActive {
                 applyAudioRouteLocked()
@@ -456,12 +499,13 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
         let liveSink: @Sendable (Data) -> Void
         if let onLocalSpeechOnset {
             let onsetDetector = CaptureOnsetDetectorBox(onSpeechOnset: onLocalSpeechOnset)
-            liveSink = { chunk in
+            liveSink = { [micMeter] chunk in
+                micMeter.consume(chunk)
                 onsetDetector.process(pcm16kMono: chunk)
                 onPCM16k(chunk)
             }
         } else {
-            liveSink = onPCM16k
+            liveSink = { [micMeter] chunk in micMeter.consume(chunk); onPCM16k(chunk) }
         }
 
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -481,7 +525,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                             soundAnalyzer?.removeAllRequests()
                             soundAnalyzer = nil
                             speechObserver = nil
-                            analyzedFramePosition = 0
+                            analyzerOrigin = nil
                             let actions = bargeInStateMachine.handle(.completeHandoff)
                             for action in actions {
                                 if case .flushHandoffPCM(let chunks) = action {
@@ -570,6 +614,29 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
         }
     }
 
+    // A route change can invalidate the setup we made when creating the engine.
+    // Keep tap interruption available if the current graph cannot suppress echo.
+    var needsEchoProtection: Bool {
+        AudioRouteClassifier.needsEchoProtection(outputs:
+            AVAudioSession.sharedInstance().currentRoute.outputs.map(Self.makePortDescriptor))
+    }
+
+    private func updateVoiceProcessingBypass(_ engine: AVAudioEngine) {
+        let input = engine.inputNode
+        let bypass = !needsEchoProtection
+        if input.isVoiceProcessingEnabled, input.isVoiceProcessingBypassed != bypass {
+            input.isVoiceProcessingBypassed = bypass
+        }
+    }
+
+    private func canMonitorSpeechLocked(_ engine: AVAudioEngine) -> Bool {
+        guard needsEchoProtection else { return true }
+        let input = engine.inputNode
+        return input.isVoiceProcessingEnabled && engine.outputNode.isVoiceProcessingEnabled
+            && !input.isVoiceProcessingBypassed
+            && AVAudioSession.sharedInstance().mode == .voiceChat
+    }
+
     func startBargeInMonitoring(
         enabled: Bool,
         onConfirmed: @escaping @Sendable ([Data]) -> Void
@@ -588,7 +655,12 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
 
                     // Hardware AEC is mandatory for hands-free acoustic barge-in; without VPIO,
                     // speaker TTS would self-trigger barge-in, so fall back to physical/remote interrupts.
-                    guard isVoiceProcessingEnabled else {
+                    #if DEBUG
+                    if CommandLine.arguments.contains("--echo-test") {
+                        print("PROBE vpio", activeEngine.inputNode.isVoiceProcessingEnabled, activeEngine.outputNode.isVoiceProcessingEnabled, activeEngine.inputNode.isVoiceProcessingBypassed)
+                    }
+                    #endif
+                    guard canMonitorSpeechLocked(activeEngine) else {
                         Self.logger.notice(
                             "Acoustic barge-in skipped because hardware AEC is unavailable; physical interrupts remain active."
                         )
@@ -598,7 +670,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                     }
 
                     activeBargeInConfirmedHandler = onConfirmed
-                    try installBargeInMonitorTapLocked(on: activeEngine, resetStateMachine: true)
+                    try installBargeInMonitorTapLocked(on: activeEngine)
                 } catch {
                     Self.logger.warning(
                         "Barge-in monitoring start failed; restoring full playback volume: \(error.localizedDescription, privacy: .public)"
@@ -607,6 +679,14 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                 }
 
                 continuation.resume()
+            }
+        }
+    }
+
+    func pendingInterruptionAudio() async -> [Data] {
+        await withCheckedContinuation { continuation in
+            analysisQueue.async { [self] in
+                continuation.resume(returning: bargeInStateMachine.ringBuffer.pendingHandoffAudio)
             }
         }
     }
@@ -620,10 +700,10 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
         }
     }
 
-    private func installBargeInMonitorTapLocked(
-        on activeEngine: AVAudioEngine,
-        resetStateMachine: Bool
-    ) throws {
+    private func installBargeInMonitorTapLocked(on activeEngine: AVAudioEngine) throws {
+        activeMonitorGeneration = 0
+        duckRampGeneration &+= 1
+        ttsPlayerNode?.volume = 1
         let inputNode = activeEngine.inputNode
         if tapMode != .none {
             inputNode.removeTap(onBus: 0)
@@ -638,6 +718,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
 
         // SoundAnalysis classifier setup MUST succeed before installing acoustic onset ducking;
         // otherwise ambient noise could duck playback with no classifier to confirm.
+        let protect = needsEchoProtection
         let setupResult: Result<UInt64, Error> = analysisQueue.sync {
             bargeInGeneration &+= 1
             confirmTimeoutWorkItem?.cancel()
@@ -645,17 +726,18 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
             soundAnalyzer?.removeAllRequests()
             soundAnalyzer = nil
             speechObserver = nil
-            analyzedFramePosition = 0
+            analyzerOrigin = nil
 
             let gen = bargeInGeneration
+            fallbackDetector = nil
             do {
                 let analyzer = SNAudioStreamAnalyzer(format: inputFormat)
                 let request = try SNClassifySoundRequest(classifierIdentifier: .version1)
                 request.windowDuration = CMTime(seconds: 0.5, preferredTimescale: 600)
                 request.overlapFactor = 0.8 // 100 ms hops
                 let observer = SpeechAnalysisObserver(
-                    onSpeechConfidence: { [weak self] confidence in
-                        self?.handleSpeechClassification(confidence: confidence, generation: gen)
+                    onSpeechConfidence: { [weak self] confidence, start, end in
+                        self?.handleSpeechClassification(confidence: confidence, start: start, end: end, generation: gen)
                     },
                     onFailure: { [weak self] error in
                         self?.handleSpeechAnalysisFailure(error: error, generation: gen)
@@ -664,14 +746,15 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                 try analyzer.add(request, withObserver: observer)
                 soundAnalyzer = analyzer
                 speechObserver = observer
-                if resetStateMachine {
-                    bargeInStateMachine = BargeInStateMachine(bargeInEnabled: true)
-                    _ = bargeInStateMachine.handle(.startMonitoring)
-                }
+                bargeInStateMachine = BargeInStateMachine(bargeInEnabled: true, echoProtection: protect)
+                _ = bargeInStateMachine.handle(.startMonitoring)
                 return .success(gen)
             } catch {
-                _ = bargeInStateMachine.handle(.stopMonitoring)
-                return .failure(error)
+                guard let detector = BackgroundSpeechDetector() else { return .failure(error) }
+                fallbackDetector = detector
+                bargeInStateMachine = BargeInStateMachine(bargeInEnabled: true, echoProtection: protect)
+                bargeInStateMachine.handle(.startMonitoring)
+                return .success(gen)
             }
         }
 
@@ -683,23 +766,39 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
             self?.handleBargeInPCMChunk(pcmChunk, generation: currentGen)
         }
 
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, time in
+            let rate = buffer.format.sampleRate
+            let sample = time.isSampleTimeValid ? time.sampleTime : nil
+            let captured = time.isHostTimeValid
+                ? Self.audioTime(time.hostTime)
+                : Self.audioTime().addingTimeInterval(-Double(buffer.frameLength) / rate)
             guard let self, let copied = Self.copyPCMBuffer(buffer) else { return }
             let box = SendablePCMBufferBox(copied)
             self.analysisQueue.async {
+                // The converter can hold part of the preceding buffer or emit several chunks.
+                self.chunkTime = captured.addingTimeInterval(-converter.pendingDuration)
                 converter.process(inputBuffer: box.buffer)
-                guard self.bargeInGeneration == currentGen,
-                      let analyzer = self.soundAnalyzer else {
-                    return
+                guard self.bargeInGeneration == currentGen, let analyzer = self.soundAnalyzer else { return }
+                if self.analyzerOrigin == nil {
+                    self.analyzerOrigin = captured
+                    self.firstSampleTime = sample
                 }
-                let framePos = self.analyzedFramePosition
-                self.analyzedFramePosition += AVAudioFramePosition(box.buffer.frameLength)
-                analyzer.analyze(box.buffer, atAudioFramePosition: framePos)
+                guard let origin = self.analyzerOrigin else { return }
+                let position: AVAudioFramePosition
+                if let sample, let first = self.firstSampleTime {
+                    position = sample - first
+                } else {
+                    position = AVAudioFramePosition((captured.timeIntervalSince(origin) * rate).rounded())
+                }
+                if position >= 0 { analyzer.analyze(box.buffer, atAudioFramePosition: position) }
             }
         }
         activeConverterTap = converter
         activeMonitorGeneration = currentGen
         tapMode = .bargeInMonitor
+        if let playbackStart {
+            armMonitorLocked(at: coldStart ? Self.audioTime() : playbackStart)
+        }
 
         if !activeEngine.isRunning {
             activeEngine.prepare()
@@ -766,22 +865,48 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
             soundAnalyzer?.removeAllRequests()
             soundAnalyzer = nil
             speechObserver = nil
-            analyzedFramePosition = 0
+            analyzerOrigin = nil
+            fallbackDetector = nil
             _ = bargeInStateMachine.handle(.stopMonitoring)
+        }
+    }
+
+    // Mic timestamps, playback and ramp completion share Core Audio's monotonic host clock.
+    private static func audioTime(_ ticks: UInt64 = mach_absolute_time()) -> Date {
+        Date(timeIntervalSinceReferenceDate: AVAudioTime.seconds(forHostTime: ticks))
+    }
+
+    private func armMonitorLocked(at start: Date) {
+        let generation = activeMonitorGeneration
+        let cold = coldStart
+        coldStart = false
+        analysisQueue.async { [self] in
+            guard bargeInGeneration == generation else { return }
+            bargeInStateMachine.handle(.playbackStarted(at: start, coldStart: cold))
         }
     }
 
     private func handleBargeInPCMChunk(_ chunk: Data, generation: UInt64) {
         // Invoked synchronously inside `analysisQueue` from `converter.process`.
         guard bargeInGeneration == generation else { return }
-        let actions = bargeInStateMachine.handle(.pcmFrame(chunk, at: Date()))
+        let start = chunkTime ?? Self.audioTime()
+        chunkTime = start.addingTimeInterval(Double(chunk.count) / Double(PCMPreRollRingBuffer.bytesPerSecond))
+        let actions = bargeInStateMachine.handle(.pcmFrame(chunk, at: start))
         executeBargeInActions(actions, generation: generation)
+        if let end = chunkTime, let event = fallbackDetector?.process(chunk, endingAt: end) {
+            executeBargeInActions(bargeInStateMachine.handle(event), generation: generation)
+        }
     }
 
-    private func handleSpeechClassification(confidence: Double, generation: UInt64) {
+    private func handleSpeechClassification(confidence: Double, start: Double, end: Double, generation: UInt64) {
         analysisQueue.async { [self] in
-            guard bargeInGeneration == generation else { return }
-            let actions = bargeInStateMachine.handle(.speechConfirmed(confidence: confidence))
+            guard bargeInGeneration == generation, let analyzerOrigin,
+                  start.isFinite, end.isFinite, end > start else { return }
+            let actions = bargeInStateMachine.handle(.speechClassification(
+                confidence: confidence,
+                start: analyzerOrigin.addingTimeInterval(start),
+                end: analyzerOrigin.addingTimeInterval(end)
+            ))
             executeBargeInActions(actions, generation: generation)
         }
     }
@@ -789,16 +914,29 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
     private func handleSpeechAnalysisFailure(error: Error, generation: UInt64) {
         analysisQueue.async { [self] in
             guard bargeInGeneration == generation else { return }
-            Self.logger.warning(
-                "SoundAnalysis runtime failure; disabling acoustic barge-in and restoring volume: \(error.localizedDescription, privacy: .public)"
-            )
+            guard soundAnalyzer != nil else { return }
+            if let detector = BackgroundSpeechDetector() {
+                fallbackDetector = detector
+                soundAnalyzer?.removeAllRequests()
+                soundAnalyzer = nil
+                speechObserver = nil
+                analyzerOrigin = nil
+                Self.logger.notice("SoundAnalysis stopped. Using CPU speech detection.")
+                #if DEBUG
+                if CommandLine.arguments.contains("--echo-test") { print("PROBE CPU fallback") }
+                #endif
+                return
+            }
+            VoiceDiagnostics.record("audio.detectorUnavailable")
+            Self.logger.warning("Speech detection unavailable. Disabling voice interruption.")
             bargeInGeneration &+= 1
             confirmTimeoutWorkItem?.cancel()
             confirmTimeoutWorkItem = nil
             soundAnalyzer?.removeAllRequests()
             soundAnalyzer = nil
             speechObserver = nil
-            analyzedFramePosition = 0
+            analyzerOrigin = nil
+            fallbackDetector = nil
             _ = bargeInStateMachine.handle(.stopMonitoring)
 
             queue.async { [self] in
@@ -827,8 +965,14 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                 )
                 queue.async { [self] in
                     guard activeMonitorGeneration == generation,
-                          tapMode == .bargeInMonitor else { return }
-                    rampTTSVolumeLocked(to: volume)
+                          tapMode == .bargeInMonitor, playbackStart != nil else { return }
+                    rampTTSVolumeLocked(to: volume) { [self] in
+                        let effective = Self.audioTime().addingTimeInterval(presentationLatencyLocked())
+                        analysisQueue.async { [self] in
+                            guard bargeInGeneration == generation else { return }
+                            bargeInStateMachine.handle(.duckEffective(at: effective))
+                        }
+                    }
                 }
 
             case .freezePreRoll, .discardFrozenBuffer, .flushHandoffPCM:
@@ -843,6 +987,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                 }
 
             case .confirmBargeIn(let bufferedPCM):
+                fallbackDetector = nil
                 // Tear down ONLY SoundAnalysis; keep `bargeInStateMachine` in `.handoffBuffering`
                 // and keep the live input tap running so ZERO samples drop while Scribe connects!
                 confirmTimeoutWorkItem?.cancel()
@@ -853,7 +998,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
 
                 queue.async { [self] in
                     guard activeMonitorGeneration == generation,
-                          tapMode == .bargeInMonitor,
+                          tapMode == .bargeInMonitor, playbackStart != nil,
                           let handler = activeBargeInConfirmedHandler else {
                         return
                     }
@@ -880,6 +1025,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
     // MARK: - 24 kHz PCM Streaming TTS Playback
 
     func playPCM24kStream(_ stream: AsyncThrowingStream<Data, Error>) async throws {
+        let tracker = BufferDrainTracker()
         let myGen: UInt64 = try await withCheckedThrowingContinuation { continuation in
             queue.async { [self] in
                 do {
@@ -889,13 +1035,13 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                         activeEngine.prepare()
                         try activeEngine.start()
                     }
-                    playbackGeneration &+= 1
+                    endPlaybackLocked()
                     let gen = playbackGeneration
-                    duckRampGeneration &+= 1
+                    playbackClock = SpeechPlaybackClock()
+                    finalSpeechPosition = nil
+                    playbackDrain = tracker
                     isPlayingTTS = true
-                    ttsPlayerNode?.stop()
-                    ttsPlayerNode?.volume = 1.0
-                    ttsPlayerNode?.play()
+                    if let requestedSpeed { speechTempo?.rate = requestedSpeed }
                     remoteMedia.activateForPlayback(title: "Automation Mobile") { [weak self] in
                         self?.callbacks.onRemotePlayPause?()
                     }
@@ -906,7 +1052,6 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
             }
         }
 
-        let tracker = BufferDrainTracker()
         var carryByte: UInt8?
 
         do {
@@ -944,56 +1089,95 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                 Task { await self.stopPlayback(ifGenerationMatches: myGen) }
             }
 
-            await finishPlaybackCleanup(ifGenerationMatches: myGen)
+            try Task.checkCancellation()
+            try await finishPlaybackCleanup(ifGenerationMatches: myGen)
         } catch {
             await stopPlayback(ifGenerationMatches: myGen)
             throw error
         }
     }
 
+    private func playerTimeLocked() -> Double? {
+        // AVAudioPlayerNode raises an Objective-C exception for invalid render timestamps.
+        guard engine?.isRunning == true, let node = ttsPlayerNode, node.isPlaying, let render = node.lastRenderTime,
+              render.isSampleTimeValid, render.sampleRate > 0, render.sampleRate.isFinite,
+              let time = node.playerTime(forNodeTime: render), time.isSampleTimeValid,
+              time.sampleRate > 0, time.sampleRate.isFinite, time.sampleTime >= 0 else { return nil }
+        return Double(time.sampleTime) / time.sampleRate
+    }
+
+    private func presentationLatencyLocked() -> Double {
+        // The player's downstream latency already includes the effect and device when reported.
+        let latency = ttsPlayerNode?.outputPresentationLatency ?? 0
+        if latency > 0 && latency.isFinite { return latency }
+        let session = AVAudioSession.sharedInstance()
+        return session.outputLatency + session.ioBufferDuration + (speechTempo?.latency ?? 0)
+    }
+
+    func renderedSpeechSeconds() -> Double? {
+        queue.sync { isPlayingTTS ? speechPositionLocked() : finalSpeechPosition }
+    }
+
+    private func speechPositionLocked() -> Double? {
+        guard playbackClock.scheduled > 0 else { return nil }
+        return playbackClock.position(
+            playerTime: playerTimeLocked(),
+            presentationLatency: presentationLatencyLocked(),
+            rate: Double(speechTempo?.rate ?? 1)
+        )
+    }
+
     func stopPlayback() async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+        await stopPlayback(ifGenerationMatches: nil)
+    }
+
+    private func stopPlayback(ifGenerationMatches expectedGeneration: UInt64?) async {
+        await withCheckedContinuation { continuation in
             queue.async { [self] in
-                playbackGeneration &+= 1
-                duckRampGeneration &+= 1
-                isPlayingTTS = false
-                ttsPlayerNode?.stop()
-                ttsPlayerNode?.volume = 1.0
-                remoteMedia.clearNowPlayingOnly()
+                if expectedGeneration == nil || expectedGeneration == playbackGeneration {
+                    endPlaybackLocked()
+                }
                 continuation.resume()
             }
         }
     }
 
-    private func stopPlayback(ifGenerationMatches expectedGeneration: UInt64) async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            queue.async { [self] in
-                guard playbackGeneration == expectedGeneration else {
-                    continuation.resume()
-                    return
-                }
-                playbackGeneration &+= 1
-                duckRampGeneration &+= 1
-                isPlayingTTS = false
-                ttsPlayerNode?.stop()
-                ttsPlayerNode?.volume = 1.0
-                remoteMedia.clearNowPlayingOnly()
-                continuation.resume()
-            }
-        }
+    private func endPlaybackLocked() {
+        if isPlayingTTS { finalSpeechPosition = speechPositionLocked() }
+        playbackGeneration &+= 1
+        duckRampGeneration &+= 1
+        isPlayingTTS = false
+        playbackStart = nil
+        playbackDrain?.cancel()
+        playbackDrain = nil
+        ttsPlayerNode?.stop()
+        speechTempo?.reset()
+        ttsPlayerNode?.volume = 1
+        remoteMedia.clearNowPlayingOnly()
     }
 
-    private func finishPlaybackCleanup(ifGenerationMatches expectedGeneration: UInt64) async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+    /// A reset can release scheduled buffers before the engine notification reaches our queue.
+    /// Invalidate the generation, wake the drain waiter, and ask the owner to pause.
+    private func playbackGraphIsIntactLocked() -> Bool {
+        guard isPlayingTTS else { return true }
+        guard engine?.isRunning == true, playbackStart == nil || ttsPlayerNode?.isPlaying == true else {
+            stopBargeInMonitoringLocked()
+            endPlaybackLocked()
+            callbacks.onRouteDisconnected?()
+            return false
+        }
+        return true
+    }
+
+    private func finishPlaybackCleanup(ifGenerationMatches expectedGeneration: UInt64) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             queue.async { [self] in
                 guard playbackGeneration == expectedGeneration else {
-                    continuation.resume()
+                    continuation.resume(throwing: CancellationError())
                     return
                 }
-                duckRampGeneration &+= 1
-                isPlayingTTS = false
-                ttsPlayerNode?.volume = 1.0
-                remoteMedia.clearNowPlayingOnly()
+                // Keep the last completed cursor for residual echo checks until the next reply.
+                endPlaybackLocked()
                 continuation.resume()
             }
         }
@@ -1016,9 +1200,17 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                         return
                     }
                     node.stop()
-                    node.scheduleBuffer(box.buffer, completionCallbackType: .dataPlayedBack) { _ in
-                        continuation.resume()
+                    // Configuration changes can discard an earcon without a callback.
+                    let pending = OSAllocatedUnfairLock(initialState: true)
+                    let finish: @Sendable () -> Void = {
+                        let resume = pending.withLock { flag in
+                            defer { flag = false }
+                            return flag
+                        }
+                        if resume { continuation.resume() }
                     }
+                    node.scheduleBuffer(box.buffer, completionCallbackType: .dataPlayedBack) { _ in finish() }
+                    queue.asyncAfter(deadline: .now() + 1, execute: finish)
                     node.play()
                 } catch {
                     continuation.resume()
@@ -1030,9 +1222,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
     func deactivateSession() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             queue.async { [self] in
-                playbackGeneration &+= 1
-                duckRampGeneration &+= 1
-                isPlayingTTS = false
+                endPlaybackLocked()
                 teardownBargeInAnalyzerAsync()
                 if tapMode != .none, let activeEngine = engine {
                     activeEngine.inputNode.removeTap(onBus: 0)
@@ -1041,8 +1231,6 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                 activeConverterTap = nil
                 activeCaptureSink = nil
                 activeBargeInConfirmedHandler = nil
-                ttsPlayerNode?.stop()
-                ttsPlayerNode?.volume = 1.0
                 earconPlayerNode?.stop()
                 if let observer = engineConfigObserver {
                     NotificationCenter.default.removeObserver(observer)
@@ -1051,8 +1239,8 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                 engine?.stop()
                 engine = nil
                 ttsPlayerNode = nil
+                speechTempo = nil
                 earconPlayerNode = nil
-                isVoiceProcessingEnabled = false
                 isAudioSessionActive = false
                 remoteMedia.deactivateAll()
                 try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
@@ -1064,6 +1252,20 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
     // MARK: - Route Observation, Configuration Recovery & Hardware AEC Engine Helpers
 
     private func installRouteChangeObserver() {
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance(), queue: nil
+        ) { [weak self] notification in
+            guard let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber,
+                  raw.uintValue == AVAudioSession.InterruptionType.began.rawValue else { return }
+            self?.queue.async { [weak self] in
+                guard let self, self.isAudioSessionActive else { return }
+                self.isAudioSessionActive = false
+                self.stopBargeInMonitoringLocked()
+                self.endPlaybackLocked()
+                self.remoteMedia.deactivateAll()
+                self.callbacks.onRouteDisconnected?()
+            }
+        }
         routeChangeObserver = NotificationCenter.default.addObserver(
             forName: AVAudioSession.routeChangeNotification,
             object: AVAudioSession.sharedInstance(),
@@ -1076,6 +1278,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
     }
 
     private func handleRouteChange(reason: AVAudioSession.RouteChangeReason?) {
+        VoiceDiagnostics.record("audio.routeChange", String(reason?.rawValue ?? 0))
         queue.async { [self] in
             // Track ONLY connected hardware inputs (`availableInputs`), NOT the currently selected
             // output route, so switching between Speaker and already-connected AirPods keeps the
@@ -1088,32 +1291,35 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                 // Earbud/headset disconnected: clear override only if hardware set changed,
                 // tear down barge-in analyzer, disable remote targets, and pause cleanly.
                 stopBargeInMonitoringLocked()
+                endPlaybackLocked()
                 remoteMedia.deactivateAll()
                 callbacks.onRouteChanged?(makeRouteSnapshotLocked())
                 callbacks.onRouteDisconnected?()
 
-            case .newDeviceAvailable:
-                if isAudioSessionActive {
-                    applyAudioRouteLocked()
-                    rebuildActiveAudioPipelinesForCurrentFormatLocked()
-                }
-                callbacks.onRouteChanged?(makeRouteSnapshotLocked())
-
             default:
-                // Category reconfigurations do NOT clear temporaryOverride unless hardware ports actually changed.
-                if hardwareChanged && isAudioSessionActive {
-                    applyAudioRouteLocked()
-                    rebuildActiveAudioPipelinesForCurrentFormatLocked()
+                if isAudioSessionActive {
+                    if hardwareChanged || reason == .newDeviceAvailable {
+                        applyAudioRouteLocked()
+                    }
+                    if hardwareChanged || lastRoute != Self.activeRouteIDs() || reason == .routeConfigurationChange {
+                        rebuildActiveAudioPipelinesForCurrentFormatLocked()
+                    }
                 }
                 callbacks.onRouteChanged?(makeRouteSnapshotLocked())
             }
         }
     }
 
-    private func handleEngineConfigurationChange() {
+    private static func activeRouteIDs() -> [String] {
+        let route = AVAudioSession.sharedInstance().currentRoute
+        return (route.inputs + route.outputs).map { makePortDescriptor($0).hardwareIdentity }
+    }
+
+    private func handleEngineConfigurationChange(_ engineID: ObjectIdentifier) {
         queue.async { [self] in
-            guard isAudioSessionActive else { return }
+            guard isAudioSessionActive, let engine, ObjectIdentifier(engine) == engineID else { return }
             rebuildActiveAudioPipelinesForCurrentFormatLocked()
+            callbacks.onRouteChanged?(makeRouteSnapshotLocked())
         }
     }
 
@@ -1121,13 +1327,18 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
     /// current hardware input format, restarting `AVAudioEngine` ONLY if an active owner needs it.
     private func rebuildActiveAudioPipelinesForCurrentFormatLocked() {
         guard let activeEngine = engine, isAudioSessionActive else { return }
+        lastRoute = Self.activeRouteIDs()
+        coldStart = true
+        guard playbackGraphIsIntactLocked() else { return }
+        if !activeEngine.inputNode.isVoiceProcessingEnabled && !isPlayingTTS {
+            if activeEngine.isRunning { activeEngine.stop() }
+            enableVoiceProcessingLocked(on: activeEngine)
+        }
 
+        updateVoiceProcessingBypass(activeEngine)
         switch tapMode {
         case .none:
-            if isPlayingTTS, !activeEngine.isRunning {
-                activeEngine.prepare()
-                try? activeEngine.start()
-            }
+            break
 
         case .capture:
             guard let sink = activeCaptureSink else { return }
@@ -1161,12 +1372,12 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
             }
 
         case .bargeInMonitor:
-            guard isVoiceProcessingEnabled, activeBargeInConfirmedHandler != nil else {
+            guard canMonitorSpeechLocked(activeEngine), activeBargeInConfirmedHandler != nil else {
                 stopBargeInMonitoringLocked()
                 return
             }
             do {
-                try installBargeInMonitorTapLocked(on: activeEngine, resetStateMachine: false)
+                try installBargeInMonitorTapLocked(on: activeEngine)
             } catch {
                 Self.logger.warning(
                     "Barge-in tap rebuild failed after route/format change; restoring playback volume: \(error.localizedDescription, privacy: .public)"
@@ -1194,14 +1405,93 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
             mode: .voiceChat,
             options: [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP]
         )
+        try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
         try session.setActive(true)
         isAudioSessionActive = true
         applyAudioRouteLocked()
+        lastRoute = Self.activeRouteIDs()
         callbacks.onRouteChanged?(makeRouteSnapshotLocked())
+    }
+
+    // Only publish levels while a foreground view subscribes. Never retain PCM here.
+    let micMeter = MicMeter()
+    private var preferredMicID: String?
+
+    func selectQuickRoute(_ choice: QuickAudioRoute) {
+        if choice.mic == nil { selectRouteOverride(.phone); return }
+        queue.async { [self] in
+            let session = AVAudioSession.sharedInstance()
+            guard let mic = session.availableInputs?.first(where: { $0.uid == choice.mic }) else { return }
+            let headset = session.availableInputs?.first { $0.uid == choice.headset }
+            guard choice.headset == nil || headset != nil else { return }
+            if let headset {
+                let category = AudioRouteClassifier.classifyPort(Self.makePortDescriptor(headset))
+                routeOverrideTracker.applyTemporaryOverride(category == .car ? .car : .airpods)
+            } else if choice.useSpeaker {
+                routeOverrideTracker.applyTemporaryOverride(.phone)
+            }
+            preferredMicID = mic.uid
+            if isAudioSessionActive {
+                do {
+                    if let headset {
+                        try session.overrideOutputAudioPort(.none)
+                        if headset.uid != mic.uid { try session.setPreferredInput(headset) }
+                    } else if choice.useSpeaker {
+                        try session.overrideOutputAudioPort(.speaker)
+                    }
+                    try session.setPreferredInput(mic)
+                } catch {
+                    preferredMicID = nil
+                    VoiceDiagnostics.record("audio.error", String((error as NSError).code))
+                }
+            }
+            callbacks.onRouteChanged?(makeRouteSnapshotLocked())
+        }
+    }
+
+    func selectMicrophone(_ uid: String?) {
+        queue.async { [self] in
+            let session = AVAudioSession.sharedInstance()
+            let input = session.availableInputs?.first { $0.uid == uid }
+            guard uid == nil || input != nil else { return }
+            do {
+                try session.setPreferredInput(input)
+                preferredMicID = uid
+                if uid == nil { applyAudioRouteLocked() }
+            } catch {
+                VoiceDiagnostics.record("audio.error", String((error as NSError).code))
+                Self.logger.warning("Microphone selection failed")
+            }
+            callbacks.onRouteChanged?(makeRouteSnapshotLocked())
+        }
     }
 
     private func applyAudioRouteLocked() {
         let session = AVAudioSession.sharedInstance()
+        if let preferredMicID, let mic = session.availableInputs?.first(where: { $0.uid == preferredMicID }) {
+            if session.preferredInput?.uid != mic.uid { try? session.setPreferredInput(mic) }
+            return
+        }
+        preferredMicID = nil
+        // Keep the playback route chosen by iOS. Selecting the AirPods HFP
+        // input or forcing speaker output would displace the USB receiver.
+        let candidates = session.availableInputs ?? []
+        if let external = AudioRouteClassifier.automaticExternalMic(
+            inputs: candidates.map(Self.makePortDescriptor), override: routeOverrideTracker.temporaryOverride
+        ), let usb = candidates.first(where: { $0.uid == external.uid }) {
+            if session.preferredInput?.uid != usb.uid {
+                do { try session.setPreferredInput(usb) }
+                catch { Self.logger.warning("USB microphone unavailable") }
+            }
+            return
+        }
+        // Do not force a connected headset back onto the loudspeaker merely
+        // because Phone is the default. An explicit route-menu choice wins.
+        if Self.hasHeadphoneOutput,
+           routeOverrideTracker.effectivePreference == .airpods ||
+           (routeOverrideTracker.temporaryOverride == nil && routeOverrideTracker.defaultPreference == .phone) {
+            return
+        }
         let avInputs = session.availableInputs ?? []
         let descriptors = avInputs.map(Self.makePortDescriptor)
         let resolution = AudioRouteClassifier.resolveInput(
@@ -1213,29 +1503,50 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
             avInputs.first(where: { $0.uid == target.uid && Self.mapPortKind($0.portType) == target.kind })
         }
 
-        switch resolution.effectiveRoute {
-        case .phone:
-            // Mounted-phone default (and explicit fallback when requested BT route is absent):
-            // prefer built-in mic + phone speaker for hardware AEC and privacy.
-            try? session.setPreferredInput(selectedAVPort)
-            try? session.overrideOutputAudioPort(.speaker)
+        do {
+            switch resolution.effectiveRoute {
+            case .phone:
+                // Reapplying the current route can stop a newly started voice
+                // processing engine asynchronously during the first utterance.
+                if session.currentRoute.inputs.first?.uid != selectedAVPort?.uid {
+                    try session.setPreferredInput(selectedAVPort)
+                }
+                if session.currentRoute.outputs.first?.portType != .builtInSpeaker {
+                    try session.overrideOutputAudioPort(.speaker)
+                }
+            case .car, .airpods:
+                try session.overrideOutputAudioPort(.none)
+                try session.setPreferredInput(selectedAVPort)
+            }
+        } catch {
+            Self.logger.warning("Audio route selection failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
 
-        case .car, .airpods:
-            try? session.overrideOutputAudioPort(.none)
-            try? session.setPreferredInput(selectedAVPort)
+    private static var hasHeadphoneOutput: Bool {
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        return !outputs.isEmpty && outputs.allSatisfy {
+            $0.portType != .builtInReceiver &&
+            !AudioRouteClassifier.needsEchoProtection(outputs: [makePortDescriptor($0)])
         }
     }
 
     private func makeRouteSnapshotLocked() -> AudioRouteSnapshot {
         let session = AVAudioSession.sharedInstance()
         let ports = Self.currentSessionPortDescriptors()
-        let available = AudioRouteClassifier.availableRoutes(
+        var available = AudioRouteClassifier.availableRoutes(
             inputs: ports.inputs,
             outputs: ports.outputs
         )
 
-        let outputs = session.currentRoute.outputs
-        let effectivePref = routeOverrideTracker.effectivePreference
+        let route = session.currentRoute
+        let outputs = route.outputs
+        let headset = Self.hasHeadphoneOutput
+        if headset && !available.contains(.airpods) { available.append(.airpods) }
+        let effectivePref: AudioRoutePreference = headset ? .airpods : routeOverrideTracker.effectivePreference
+        let inputKind = route.inputs.first.map { Self.mapPortKind($0.portType).rawValue } ?? "none"
+        let outputKind = outputs.first.map { Self.mapPortKind($0.portType).rawValue } ?? "none"
+        Self.logger.info("Requested \(effectivePref.rawValue, privacy: .public), input \(inputKind, privacy: .public), output \(outputKind, privacy: .public)")
         let activeDescription: String
         if let primaryOutput = outputs.first {
             switch primaryOutput.portType {
@@ -1249,29 +1560,32 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                 activeDescription = primaryOutput.portName.isEmpty ? "Headset" : primaryOutput.portName
             default:
                 activeDescription = primaryOutput.portName.isEmpty
-                    ? effectivePref.displayName
+                    ? primaryOutput.portType.rawValue
                     : primaryOutput.portName
             }
         } else {
-            activeDescription = effectivePref.displayName
+            activeDescription = "No output"
         }
 
         return AudioRouteSnapshot(
             preference: effectivePref,
             availableRoutes: available,
-            activeDescription: activeDescription
+            activeDescription: activeDescription,
+            activeOutput: outputs.first.map(Self.makePortDescriptor),
+            inputs: ports.inputs,
+            activeInput: route.inputs.first.map(Self.makePortDescriptor),
+            preferredInputID: preferredMicID
         )
     }
 
     private static func currentSessionPortDescriptors() -> (
         inputs: [AudioPortDescriptor],
-        outputs: [AudioPortDescriptor],
-        all: [AudioPortDescriptor]
+        outputs: [AudioPortDescriptor]
     ) {
         let session = AVAudioSession.sharedInstance()
         let inputs = (session.availableInputs ?? []).map(makePortDescriptor)
         let outputs = session.currentRoute.outputs.map(makePortDescriptor)
-        return (inputs, outputs, inputs + outputs)
+        return (inputs, outputs)
     }
 
     private static func makePortDescriptor(_ port: AVAudioSessionPortDescription) -> AudioPortDescriptor {
@@ -1302,44 +1616,65 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
             return .headsetMic
         case .headphones:
             return .headphones
+        case .usbAudio:
+            return .usbAudio
         default:
             return .other
         }
     }
 
-    private func ensureEngineLocked() throws -> AVAudioEngine {
-        if let existing = engine {
-            return existing
-        }
-        let newEngine = AVAudioEngine()
-        // Enable hardware Voice Processing AEC BEFORE connecting/starting the engine.
-        // Guarded cleanly because simulator or certain routes can throw.
+    private func enableVoiceProcessingLocked(on engine: AVAudioEngine) {
+        guard !engine.isRunning, !engine.inputNode.isVoiceProcessingEnabled else { return }
         do {
-            try newEngine.inputNode.setVoiceProcessingEnabled(true)
-            isVoiceProcessingEnabled = true
+            try engine.inputNode.setVoiceProcessingEnabled(true)
         } catch {
-            isVoiceProcessingEnabled = false
             Self.logger.warning(
                 "Hardware AEC (VoiceProcessing) unavailable; acoustic barge-in disabled: \(error.localizedDescription, privacy: .public)"
             )
         }
+    }
+
+    private func ensureEngineLocked() throws -> AVAudioEngine {
+        if let existing = engine {
+            if !isPlayingTTS, tapMode == .none, !existing.inputNode.isVoiceProcessingEnabled, existing.isRunning {
+                existing.stop()
+            }
+            if !existing.isRunning {
+                coldStart = true
+                enableVoiceProcessingLocked(on: existing)
+            }
+            updateVoiceProcessingBypass(existing)
+            return existing
+        }
+        let newEngine = AVAudioEngine()
+        coldStart = true
+        enableVoiceProcessingLocked(on: newEngine)
+        updateVoiceProcessingBypass(newEngine)
 
         let ttsNode = AVAudioPlayerNode()
         let earconNode = AVAudioPlayerNode()
         newEngine.attach(ttsNode)
         newEngine.attach(earconNode)
-        newEngine.connect(ttsNode, to: newEngine.mainMixerNode, format: pcm24kFloatFormat)
+        // Adjust speech independently of the microphone and audio cues.
+        let tempo = AVAudioUnitTimePitch()
+        let tenths = UserDefaults.standard.object(forKey: Self.speedKey) as? Int ?? Self.defaultSpeedTenths
+        tempo.rate = requestedSpeed ?? Float(min(20, max(5, tenths))) / 10
+        newEngine.attach(tempo)
+        newEngine.connect(ttsNode, to: tempo, format: pcm24kFloatFormat)
+        newEngine.connect(tempo, to: newEngine.mainMixerNode, format: pcm24kFloatFormat)
+        speechTempo = tempo
         newEngine.connect(earconNode, to: newEngine.mainMixerNode, format: pcm24kFloatFormat)
 
         if let oldObserver = engineConfigObserver {
             NotificationCenter.default.removeObserver(oldObserver)
         }
+        let engineID = ObjectIdentifier(newEngine)
         engineConfigObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: newEngine,
             queue: nil
         ) { [weak self] _ in
-            self?.handleEngineConfigurationChange()
+            self?.handleEngineConfigurationChange(engineID)
         }
 
         self.engine = newEngine
@@ -1348,7 +1683,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
         return newEngine
     }
 
-    private func rampTTSVolumeLocked(to target: Float) {
+    private func rampTTSVolumeLocked(to target: Float, completion: (@Sendable () -> Void)? = nil) {
         duckRampGeneration &+= 1
         let myGen = duckRampGeneration
         guard let node = ttsPlayerNode else { return }
@@ -1357,6 +1692,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
         let startVolume = node.volume
         guard abs(startVolume - clampedTarget) > 0.01 else {
             node.volume = clampedTarget
+            completion?()
             return
         }
 
@@ -1368,6 +1704,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
             queue.asyncAfter(deadline: .now() + stepDuration * Double(step)) { [weak self] in
                 guard let self, self.duckRampGeneration == myGen else { return }
                 self.ttsPlayerNode?.volume = intermediate
+                if step == steps { completion?() }
             }
         }
     }
@@ -1380,16 +1717,28 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
         let box = SendablePCMBufferBox(buffer)
         return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
             queue.async { [self] in
-                guard playbackGeneration == generation, let node = ttsPlayerNode else {
+                guard playbackGeneration == generation, playbackGraphIsIntactLocked(), let node = ttsPlayerNode else {
                     continuation.resume(returning: false)
                     return
                 }
+                playbackClock.schedule(
+                    duration: Double(box.buffer.frameLength) / box.buffer.format.sampleRate,
+                    playerTime: playerTimeLocked()
+                )
+                let end = playbackClock.scheduled
                 tracker.increment()
-                node.scheduleBuffer(box.buffer, completionCallbackType: .dataPlayedBack) { _ in
-                    tracker.decrement()
+                node.scheduleBuffer(box.buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                    self?.queue.async { [weak self] in
+                        guard let self, self.playbackGeneration == generation, self.playbackGraphIsIntactLocked() else { return }
+                        self.playbackClock.didPlay(through: end)
+                        tracker.decrement()
+                    }
                 }
                 if !node.isPlaying {
                     node.play()
+                    let start = Self.audioTime().addingTimeInterval(presentationLatencyLocked())
+                    playbackStart = start
+                    if tapMode == .bargeInMonitor { armMonitorLocked(at: start) }
                 }
                 continuation.resume(returning: true)
             }
@@ -1480,6 +1829,15 @@ private final class BufferDrainTracker: @unchecked Sendable {
     private var inFlight: Int = 0
     private var waiter: CheckedContinuation<Void, Never>?
 
+    func cancel() {
+        let pending = lock.withLock {
+            inFlight = 0
+            defer { waiter = nil }
+            return waiter
+        }
+        pending?.resume()
+    }
+
     func increment() {
         lock.withLock { inFlight += 1 }
     }
@@ -1509,5 +1867,46 @@ private final class BufferDrainTracker: @unchecked Sendable {
                 continuation.resume()
             }
         }
+    }
+}
+
+#if DEBUG
+extension LiveAudioSession {
+    func debugEchoMonitorActive() -> Bool {
+        queue.sync {
+            print("PROBE status", tapMode, engine?.isRunning == true, activeMonitorGeneration)
+            return tapMode == .bargeInMonitor && engine?.isRunning == true && activeBargeInConfirmedHandler != nil
+        }
+    }
+
+    func debugEchoMixer() -> AVAudioMixerNode? {
+        queue.sync { engine?.mainMixerNode }
+    }
+}
+#endif
+
+final class MicMeter: Sendable {
+    private typealias Subscription = (id: UUID, sink: AsyncStream<Float>.Continuation)
+    private let subscription = OSAllocatedUnfairLock<Subscription?>(initialState: nil)
+
+    func levels() -> AsyncStream<Float> {
+        AsyncStream(bufferingPolicy: .bufferingNewest(2)) { sink in
+            let id = UUID()
+            sink.onTermination = { [weak self] _ in
+                self?.subscription.withLock { if $0?.id == id { $0 = nil } }
+            }
+            let old = subscription.withLock { current in
+                defer { current = (id, sink) }
+                return current
+            }
+            old?.sink.finish()
+        }
+    }
+
+    func consume(_ pcm: Data) {
+        guard let sink = subscription.withLock({ $0?.sink }) else { return }
+        let rms = AdaptiveRMSOnsetDetector.computeRMS(pcm16kMono: pcm)
+        let db = 20 * log10(max(0.0001, rms))
+        sink.yield(min(1, max(0, (db + 60) / 60)))
     }
 }

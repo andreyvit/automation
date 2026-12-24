@@ -34,12 +34,13 @@ targets:
         embed: true
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.andreyvit.AutomationMobile
+        PRODUCT_BUNDLE_IDENTIFIER: com.tarantsov.automation.mobile
         INFOPLIST_FILE: App/Info.plist
         CODE_SIGN_ENTITLEMENTS: App/AutomationMobile.entitlements
         TARGETED_DEVICE_FAMILY: "1"
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS: YES
 
   AutomationMobileWidgets:
@@ -57,7 +58,7 @@ targets:
         product: AutomationMobileCore
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.andreyvit.AutomationMobile.Widgets
+        PRODUCT_BUNDLE_IDENTIFIER: com.tarantsov.automation.mobile.widgets
         INFOPLIST_FILE: Widgets/Info.plist
         CODE_SIGN_ENTITLEMENTS: Widgets/AutomationMobileWidgets.entitlements
         TARGETED_DEVICE_FAMILY: "1"

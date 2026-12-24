@@ -1,0 +1,65 @@
+# Automation Mobile voice guide
+
+**To keep talking, tap Send. For one answer, tap Send once. For silence, swipe Stop left.** If you need time to think, hold the big button while your draft is visible. That saves the draft and pauses the mic.
+
+## What the big button does
+
+The agent can be working while the phone listens. Look at the small key in the top right of the big button. Its label says what tapping it will **do**. If it says **Mic off**, the mic is currently on.
+
+| What you see | What the phone does | Tap the big button | Hold for 0.6 seconds |
+| --- | --- | --- | --- |
+| Tap to talk | Stopped. No listening or automatic speech. | Start with the selected agent | — |
+| Listening, empty | Listens. The waveform measures sound level, including road noise. | Stop | — |
+| Listening, with text | Keeps your draft and checks when you finish. | Send now and keep listening | Pause and keep the draft |
+| Holding | Therapy is giving you more time. The mic stays on. | Send now | Pause and keep the draft |
+| Sending… | Brief countdown before automatic send. New words cancel it. | Send now | — |
+| Working or Queued | Normally listens for a follow-up. You can just speak. | Focus on dictation or turn the mic back on | — |
+| Speaking | Plays an update or answer. With voice interruption enabled, it checks for an intentional interruption. | Cut playback short and listen | — |
+| Paused | Mic off. The draft stays with this agent. | Resume | Discard the saved draft if present |
+| Undo available | You have five seconds to undo a paused discard. | Restore the draft, still paused. Tap again to resume. | — |
+| Needs you in T3 | The agent needs input or approval. | Open the thread in T3 | — |
+| Offline or Request failed | Keeps unsent text. | Retry the connection and any pending send | — |
+
+**Sending…** means the app is waiting for confirmation. **✓ Sent** means the server accepted the message. The send beep also follows acceptance. While the agent is working, a soft tick every five seconds lets you know the app is still waiting. It stops during approval waits. A tick does not confirm network connectivity.
+
+A dash means no separate hold action. When listening, inactivity pauses the mic after 45 seconds without a draft or five minutes with one. If the app says **Tap to review**, the first tap reveals uncertain speech for review.
+
+## Three ways to finish
+
+- **Send once** sends the draft, switches off the mic and plays only the final answer once. The session then stops.
+- **Mic off** does the same after you’ve already sent. It sends nothing extra. While Working or Queued, **Mic on** reverses that choice and resumes normal listening. If playback has already started, tap the big button to interrupt.
+- **Stop** ends listening and playback immediately. Drag left from Stop until it fires. Release short to cancel. It keeps your draft and leaves submitted work running. Late answers appear silently. Tap **Replay** for the latest assistant message or **Previous** for the one before it.
+
+**Clear** is different. Swipe right from Clear to discard only the current unsent dictation. During listening this is immediate, with no undo. While paused you have five seconds to undo. Neither action deletes chat history.
+
+## How to hand over the floor
+
+Say “Check my calendar. Over.” Leave a short pause. “That’s it, over”, “Send it”, “Go ahead and send that”, “Приём” and “Отправляй” can also hand over the floor. Jev uses context to distinguish these from “Don’t send it” or a request to send something else later. You don’t need a special word. Tap the big button if you want to send immediately.
+
+| Agents | When the app checks | What counts as finished |
+| --- | --- | --- |
+| Chief, BH, Automation | After 1.2 seconds without a transcript change | A complete request, question, answer or clear handoff. Background context alone may wait. |
+| Therapy | After 2.5 seconds | A direct question or explicit handoff. Reflection alone can continue. After eight seconds you may see Holding. |
+
+The app handles clear closing phrases locally. Jev judges ambiguous wording, including missing punctuation. “Think it over,” quoted examples and a bare “over” with no message are not radio commands. A send decision starts a 0.6-second grace period. Recognition, Jev and network time can add delay.
+
+After the agent asks a question, a short answer such as “Oh, yes. Absolutely. Over.” can go straight to the 0.6-second send countdown. This shortcut applies only within 90 seconds of a question played in the same chat. Keep talking to cancel the countdown. Without a recent question, the app still checks whether you are talking to the agent.
+
+A sound spike can postpone the check once per unchanged draft so the recognizer has time to catch up. Repeated spikes alone cannot keep resetting it. New recognized words or corrections restart the check. Noise that produces actual transcript changes can still delay sending.
+
+## Switching and shortcuts
+
+Slide two fingers up or down, then release on the agent you want. Double-tap with two fingers to return to the previous agent. Each agent keeps a separate draft. Switching does not send it.
+
+The **Talk to Bot** Action Button shortcut starts the configured default agent when stopped. During a session it stays with the current agent. It sends a visible listening draft, stops empty listening, interrupts speech, resumes from pause or returns to listening while work is pending. Use the on-screen Undo to restore a discarded draft.
+
+Say **“What can I say?”** or **“Voice commands”** to open the searchable command list in Settings. “Что я могу сказать?” and “Голосовые команды” also work.
+
+- **“Switch to Automation”**, **“Switch to Chief”**, **“Switch to Therapy”** or **“Switch to Bubblehouse”** parks the current draft. The phone announces the new agent. In Russian, try “Переключись на терапию”.
+- To clear unsent speech, pause, say **“Clear draft”** or **“Отмени диктовку”**, then pause again. For a command in the same segment as your notes, use a separate sentence, **“Voice command, clear draft.”** This clears the entire unsent draft immediately. You stay listening.
+
+The phone recognizes exact phrases first. For short variations it asks Jev whether you meant to switch to one of the configured agents or clear the unsent dictation. For example, “switched automation” can mean “switch to Automation.” The app waits for confirmed words before it acts. A switch parks earlier text. Clearing requires stronger evidence. For a long draft, pause before giving the clear command as a separate utterance. Other controls still use the listed phrases.
+
+## Audio choices
+
+Tap the route label for connected combinations or drag up and release over one. Audio settings lists individual microphones and the system output picker. The label shows the actual route. If iOS does not honor a mixed route, select the output in the system picker and then the microphone.

@@ -8,9 +8,12 @@ let package = Package(
         .library(name: "AutomationMobileCore", targets: ["AutomationMobileCore"]),
     ],
     targets: [
-        .executableTarget(name: "Automation"),
+        .target(name: "AutomationShared"),
+        .testTarget(name: "AutomationSharedTests", dependencies: ["AutomationShared"]),
+        .executableTarget(name: "Automation", dependencies: ["AutomationShared"]),
         .testTarget(name: "AutomationTests", dependencies: ["Automation"]),
-        .target(name: "AutomationMobileCore"),
+        .target(name: "CFvad", path: "Vendor/CFvad", sources: ["src"], publicHeadersPath: "include"),
+        .target(name: "AutomationMobileCore", dependencies: ["AutomationShared", "CFvad"]),
         .testTarget(name: "AutomationMobileCoreTests", dependencies: ["AutomationMobileCore"]),
     ]
 )

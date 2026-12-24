@@ -1,18 +1,34 @@
 import Foundation
 
-/// Wraps outgoing voice messages in the self-describing `<voice_mode>` contract
-/// so bots reply in concise spoken prose while keeping links/tables/code in `<screen_only>`.
+/// Selects the voice skill and supplies per-turn phone metadata.
 public enum VoicePromptBuilder {
+    static func mobileLink(_ value: String) -> URL? {
+        guard value.utf8.count <= 4096, let url = URL(string: value, encodingInvalidCharacters: false),
+              let scheme = url.scheme?.lowercased(),
+              !["http", "https"].contains(scheme) || url.host?.isEmpty == false,
+              url.user == nil, url.password == nil else { return nil }
+        return url
+    }
+
     public static func wrapUserMessage(
         _ userText: String,
-        maxWords: Int = SetupBundle.defaultMaxWords
+        maxWords: Int = SetupBundle.defaultMaxWords,
+        now: Date = Date(),
+        timeZone: TimeZone = .current
     ) -> String {
         let clampedWords = max(1, maxWords)
         let trimmedUser = userText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "yyyy-MM-dd'T'HH:mmxxx"
         let header = """
-        <voice_mode>
-        Reply for eyes-free listening. Answer first in one crisp spoken paragraph (about \(clampedWords) words max) using plain prose with no markdown formatting or raw URLs. Put links, tables, code, or reference details inside <screen_only>...</screen_only> so they display on screen without being read aloud. Confirm before hard-to-undo actions. Your own voice instructions win over these defaults.
-        </voice_mode>
+        <mobile_voice>
+        $mobile-voice-message
+        \(formatter.string(from: now))
+        maxWords=\(clampedWords)
+        </mobile_voice>
         """
         guard !trimmedUser.isEmpty else { return header }
         return "\(header)\n\n\(trimmedUser)"

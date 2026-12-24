@@ -3,7 +3,7 @@ import Foundation
 // MARK: - Widget Snapshot Models
 
 /// Compact, privacy-safe bot summary shared between the main app and WidgetKit
-/// through the App Group container (`group.com.andreyvit.AutomationMobile`).
+/// through the App Group container (`group.com.tarantsov.automation`).
 public struct WidgetBotItem: Codable, Sendable, Equatable, Identifiable {
     public let id: String
     public let name: String
@@ -80,7 +80,7 @@ public struct WidgetBotItem: Codable, Sendable, Equatable, Identifiable {
 /// Snapshot persisted as JSON inside the shared App Group so the Medium 3-bot widget
 /// renders up-to-date configured bots offline and on cold boot.
 public struct WidgetSnapshot: Codable, Sendable, Equatable {
-    public static let appGroupIdentifier = "group.com.andreyvit.AutomationMobile"
+    public static let appGroupIdentifier = "group.com.tarantsov.automation"
     public static let snapshotFileName = "widget-snapshot.json"
 
     public let bots: [WidgetBotItem]

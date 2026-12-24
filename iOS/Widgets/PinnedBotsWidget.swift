@@ -27,7 +27,7 @@ struct PinnedBotsTimelineProvider: TimelineProvider {
 
 /// Medium (4×2) 3-bot Home Screen widget for one-tap voice launch.
 struct PinnedBotsWidget: Widget {
-    static let kind = "com.andreyvit.AutomationMobile.Widgets.PinnedBots"
+    static let kind = "com.tarantsov.automation.mobile.widgets.PinnedBots"
 
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: Self.kind, provider: PinnedBotsTimelineProvider()) { entry in

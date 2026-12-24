@@ -7,6 +7,8 @@ import Foundation
 final class ActionButtonIntentCoordinator {
     static let shared = ActionButtonIntentCoordinator()
 
+    static let chief = ActionButtonIntentCoordinator()
+
     private let maxPendingAge: TimeInterval = 20.0
     private var handler: (@MainActor () -> Void)?
     private var pendingPressDate: Date?
@@ -48,6 +50,61 @@ struct TalkToBotIntent: AppIntent {
     @MainActor
     func perform() async throws -> some IntentResult {
         ActionButtonIntentCoordinator.shared.trigger()
+        return .result()
+    }
+}
+
+import ActivityKit
+
+struct WalkAttributes: ActivityAttributes {
+    struct ContentState: Codable, Hashable {
+        var status: String
+        var speed: Int
+    }
+}
+
+enum WalkError: LocalizedError {
+    case unavailable
+    var errorDescription: String? { "Open Automation and check Chief, microphone access and Live Activities." }
+}
+
+@MainActor
+enum WalkActions {
+    static var start: (() async throws -> Void)?
+    static var stop: (() async -> Void)?
+    static var changeSpeed: ((Int) async -> Void)?
+}
+
+struct WalkWithChiefIntent: AudioRecordingIntent {
+    static let title: LocalizedStringResource = "Walk with Chief"
+    static var authenticationPolicy: IntentAuthenticationPolicy { .alwaysAllowed }
+    static var openAppWhenRun: Bool { false }
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        guard let start = WalkActions.start else { throw WalkError.unavailable }
+        try await start()
+        return .result()
+    }
+}
+
+struct EndWalkIntent: AudioRecordingIntent {
+    static let title: LocalizedStringResource = "End voice session"
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        await WalkActions.stop?()
+        return .result()
+    }
+}
+
+struct WalkSpeedIntent: LiveActivityIntent {
+    static let title: LocalizedStringResource = "Change speaking speed"
+    @Parameter(title: "Faster") var faster: Bool
+    init() {}
+    init(faster: Bool) { self.faster = faster }
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        await WalkActions.changeSpeed?(faster ? 1 : -1)
         return .result()
     }
 }

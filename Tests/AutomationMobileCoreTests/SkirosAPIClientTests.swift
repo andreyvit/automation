@@ -112,7 +112,7 @@ final class SkirosAPIClientTests: XCTestCase {
         let regRequest = DeviceRegistrationRequest(
             deviceToken: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             apnsEnvironment: .production,
-            bundleId: "com.andreyvit.AutomationMobile",
+            bundleId: "com.tarantsov.automation.mobile",
             deviceName: "Test iPhone",
             appVersion: "0.1.0"
         )
@@ -131,7 +131,7 @@ final class SkirosAPIClientTests: XCTestCase {
         let request = DeviceRegistrationRequest(
             deviceToken: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             apnsEnvironment: .production,
-            bundleId: "com.andreyvit.AutomationMobile",
+            bundleId: "com.tarantsov.automation.mobile",
             deviceName: "Test iPhone",
             appVersion: "0.1.0",
             updatedAtRFC3339: "2026-06-16T00:05:00Z"
@@ -413,7 +413,7 @@ final class SkirosAPIClientTests: XCTestCase {
                 request: DeviceRegistrationRequest(
                     deviceToken: "aabbcc",
                     apnsEnvironment: .sandbox,
-                    bundleId: "com.andreyvit.AutomationMobile",
+                    bundleId: "com.tarantsov.automation.mobile",
                     deviceName: "Test",
                     appVersion: "1.0",
                     updatedAt: Date()

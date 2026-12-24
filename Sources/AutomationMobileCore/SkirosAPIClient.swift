@@ -175,7 +175,7 @@ public enum SkirosAPIError: Error, Sendable, Equatable, LocalizedError {
 
 /// Refuses all HTTP 3xx redirects so enrollment codes, bearer tokens, and config payloads
 /// are never redirected across origins or downgraded.
-private final class SkirosNoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+final class SkirosNoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, Sendable {
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,

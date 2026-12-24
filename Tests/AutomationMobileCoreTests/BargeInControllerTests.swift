@@ -4,6 +4,31 @@ import XCTest
 
 final class BargeInControllerTests: XCTestCase {
 
+    func testEchoProtectionUsesActiveOutputs() {
+        func port(_ kind: AudioPortKind, _ name: String = "") -> AudioPortDescriptor {
+            .init(uid: "test", name: name, kind: kind)
+        }
+        for output in [port(.headphones), port(.bluetoothHFP, "AirPods"), port(.bluetoothA2DP),
+                       port(.usbAudio), port(.bluetoothLE)] {
+            XCTAssertFalse(AudioRouteClassifier.needsEchoProtection(outputs: [output]))
+            XCTAssertTrue(AudioRouteClassifier.needsEchoProtection(outputs: [output, port(.builtInSpeaker)]))
+        }
+        for output in [port(.builtInSpeaker), port(.carAudio), port(.bluetoothHFP, "BMW")] {
+            XCTAssertTrue(AudioRouteClassifier.needsEchoProtection(outputs: [output]))
+        }
+        XCTAssertTrue(AudioRouteClassifier.needsEchoProtection(outputs: []))
+    }
+
+    func testHeadphonesConfirmSpeechWithoutDuckingOrEchoGate() {
+        var machine = BargeInStateMachine(echoProtection: false)
+        let start = Date()
+        machine.handle(.startMonitoring)
+        machine.handle(.playbackStarted(at: start, coldStart: true))
+        XCTAssertEqual(machine.handle(.acousticOnset(at: start)), [.freezePreRoll])
+        XCTAssertEqual(machine.handle(.speechClassification(confidence: 0.9, start: start,
+            end: start.addingTimeInterval(0.25))), [.confirmBargeIn(bufferedPCM: [])])
+    }
+
     // MARK: - Helpers
 
     /// Generates a synthetic 16 kHz mono Int16 PCM frame with a constant little-endian amplitude.
@@ -85,6 +110,17 @@ final class BargeInControllerTests: XCTestCase {
     ]
 
     // MARK: - AudioRoutePreference & AudioInput Seam Tests
+
+    func testUSBReceiverWinsOverAirPodsMicUnlessSpeakerOrCarExplicitlySelected() {
+        let pods = AudioPortDescriptor(uid: "bt", name: "AirPods Pro", kind: .bluetoothHFP)
+        let receiver = AudioPortDescriptor(uid: "usb", name: "Wireless Receiver", kind: .usbAudio)
+        let inputs = [pods, receiver]
+        XCTAssertEqual(AudioRouteClassifier.automaticExternalMic(inputs: inputs, override: nil), receiver)
+        XCTAssertEqual(AudioRouteClassifier.automaticExternalMic(inputs: inputs, override: .airpods), receiver)
+        XCTAssertNil(AudioRouteClassifier.automaticExternalMic(inputs: inputs, override: .phone))
+        XCTAssertNil(AudioRouteClassifier.automaticExternalMic(inputs: inputs, override: .car))
+        XCTAssertNil(AudioRouteClassifier.automaticExternalMic(inputs: [pods], override: nil))
+    }
 
     func testAudioRoutePreferenceCodableAndCaseIterable() throws {
         XCTAssertEqual(AudioRoutePreference.allCases, [.phone, .car, .airpods])
@@ -270,6 +306,117 @@ final class BargeInControllerTests: XCTestCase {
 
     // MARK: - BargeInStateMachine Tests
 
+    func testColdPlaybackCollectsPreRollBeforePCMAndDuringGuard() {
+        var sm = BargeInStateMachine()
+        let start = Date(timeIntervalSinceReferenceDate: 400)
+        let loud = Self.makeConstantPCM(sampleCount: 1024, amplitude: 3200)
+        sm.handle(.startMonitoring)
+        for i in -3..<0 {
+            XCTAssertEqual(sm.handle(.pcmFrame(loud, at: start.addingTimeInterval(Double(i) * 0.064))), [])
+        }
+        sm.handle(.playbackStarted(at: start, coldStart: true))
+        for i in 0..<6 {
+            XCTAssertEqual(sm.handle(.pcmFrame(loud, at: start.addingTimeInterval(Double(i) * 0.064))), [])
+        }
+        XCTAssertEqual(sm.handle(.pcmFrame(loud, at: start.addingTimeInterval(0.384))),
+                       [.duckPlayback(volume: 0.3), .freezePreRoll])
+        XCTAssertEqual(sm.ringBuffer.currentPreRollByteCount, 10 * loud.count)
+    }
+
+    func testSpeechNeedsPostDuckAudioAndMatchingClassifierWindow() {
+        var sm = BargeInStateMachine()
+        let onset = Date(timeIntervalSinceReferenceDate: 500)
+        let loud = Self.makeConstantPCM(sampleCount: 1024, amplitude: 3200)
+        let echo = Self.makeConstantPCM(sampleCount: 1024, amplitude: 960)
+        func classification(endingAt offset: Double) -> BargeInEvent {
+            .speechClassification(confidence: 0.99, start: onset.addingTimeInterval(offset - 0.5),
+                                  end: onset.addingTimeInterval(offset))
+        }
+        sm.handle(.startMonitoring)
+        sm.handle(.playbackStarted(at: onset.addingTimeInterval(-0.1), coldStart: false))
+        sm.handle(.pcmFrame(loud, at: onset.addingTimeInterval(-0.064)))
+        sm.handle(.pcmFrame(loud, at: onset))
+        XCTAssertEqual(sm.state, .provisionalDuck(onsetAt: onset))
+
+        // The ramp and output pipeline are still delivering full-level speaker audio.
+        sm.handle(.pcmFrame(loud, at: onset.addingTimeInterval(0.064)))
+        sm.handle(.pcmFrame(loud, at: onset.addingTimeInterval(0.128)))
+        XCTAssertEqual(sm.handle(classification(endingAt: 0.19)), [])
+        sm.handle(.duckEffective(at: onset.addingTimeInterval(0.19)))
+        for i in 3...7 {
+            sm.handle(.pcmFrame(echo, at: onset.addingTimeInterval(Double(i) * 0.064)))
+        }
+        XCTAssertEqual(sm.handle(classification(endingAt: 0.51)), [], "Echo collapsed with speaker gain")
+        sm.handle(.pcmFrame(loud, at: onset.addingTimeInterval(0.512)))
+        XCTAssertEqual(sm.handle(classification(endingAt: 0.58)), [], "One transient")
+        sm.handle(.pcmFrame(loud, at: onset.addingTimeInterval(0.576)))
+        XCTAssertEqual(sm.handle(classification(endingAt: 0.51)), [], "Delayed result from before the user spoke")
+        guard case .confirmBargeIn = sm.handle(classification(endingAt: 0.67)).first else {
+            return XCTFail("Expected continuing post-duck speech to interrupt")
+        }
+    }
+
+    func testLoudSpeakerEchoStaysAboveFloorButTracksDuckGain() {
+        var sm = BargeInStateMachine()
+        let start = Date(timeIntervalSinceReferenceDate: 200)
+        let loud = Self.makeConstantPCM(sampleCount: 1024, amplitude: 16_000)
+        let ducked = Self.makeConstantPCM(sampleCount: 1024, amplitude: 4_800)
+        sm.handle(.startMonitoring)
+        sm.handle(.playbackStarted(at: start, coldStart: false))
+        sm.handle(.pcmFrame(loud, at: start))
+        sm.handle(.pcmFrame(loud, at: start.addingTimeInterval(0.064)))
+        sm.handle(.duckEffective(at: start.addingTimeInterval(0.2)))
+        for i in 4...10 {
+            sm.handle(.pcmFrame(ducked, at: start.addingTimeInterval(Double(i) * 0.064)))
+        }
+        XCTAssertEqual(sm.handle(.speechClassification(confidence: 1,
+            start: start.addingTimeInterval(0.2), end: start.addingTimeInterval(0.7))).count, 0)
+        XCTAssertEqual(sm.handle(.confirmTimeout), [.restorePlaybackVolume, .discardFrozenBuffer])
+    }
+
+    func testRestartDiscardsDuckAndOldAnalysis() {
+        var sm = BargeInStateMachine()
+        let start = Date(timeIntervalSinceReferenceDate: 300)
+        let loud = Self.makeConstantPCM(sampleCount: 1024, amplitude: 5000)
+        sm.handle(.startMonitoring)
+        sm.handle(.playbackStarted(at: start, coldStart: false))
+        sm.handle(.acousticOnset(at: start))
+        sm.handle(.duckEffective(at: start))
+        sm.handle(.pcmFrame(loud, at: start))
+        sm.handle(.pcmFrame(loud, at: start.addingTimeInterval(0.064)))
+        sm.handle(.startMonitoring)
+        XCTAssertEqual(sm.ringBuffer.currentPreRollByteCount, 0)
+        XCTAssertEqual(sm.handle(.speechClassification(confidence: 1, start: start, end: start.addingTimeInterval(0.5))), [])
+        XCTAssertEqual(sm.state, .monitoring)
+    }
+
+    func testPlaybackCursorExcludesStallsAndConvertsOnlyLatencyAtSpeechRate() {
+        var clock = SpeechPlaybackClock()
+        func position(_ seconds: Double?) -> Double {
+            clock.position(playerTime: seconds, presentationLatency: 0.1, rate: 1.5)
+        }
+        XCTAssertEqual(position(12), 0)
+        clock.schedule(duration: 0.4, playerTime: nil)
+        XCTAssertEqual(position(0.1), 0)
+        XCTAssertEqual(position(0.35), 0.2, accuracy: 0.0001)
+        XCTAssertEqual(position(1.2), 0.4)
+        clock.schedule(duration: 0.5, playerTime: 1.2)
+        XCTAssertEqual(position(1.3), 0.4)
+        XCTAssertEqual(position(1.45), 0.5, accuracy: 0.0001)
+        clock.didPlay(through: 0.4)
+        XCTAssertEqual(position(nil), 0.4)
+        clock.schedule(duration: 0.2, playerTime: 1.5)
+        XCTAssertEqual(position(1.9), 0.95, accuracy: 0.0001)
+        clock.didPlay(through: clock.scheduled)
+        XCTAssertEqual(position(nil), 1.1, accuracy: 0.0001)
+    }
+
+    func testUSBMicrophoneIsDistinctFromHeadsetAndBuiltInMic() {
+        let usb = AudioPortDescriptor(uid: "usb", name: "USB Audio", kind: .usbAudio)
+        XCTAssertEqual(AudioRouteClassifier.classifyPort(usb), .unknown)
+        XCTAssertNil(AudioRouteClassifier.resolveInput(for: .airpods, from: [usb]).selectedInput)
+    }
+
     func testStateMachineTwoStageConfirmEmitsFrozenPreRollBeforePostOnset() {
         let t0 = Date(timeIntervalSince1970: 1_700_000_000)
         var sm = BargeInStateMachine(
@@ -335,7 +482,7 @@ final class BargeInControllerTests: XCTestCase {
 
     func testStateMachineProvisionalDuckTimeoutAndRejectionRestoreVolume() {
         let t0 = Date(timeIntervalSince1970: 1_700_000_000)
-        var sm = BargeInStateMachine(bargeInEnabled: true)
+        var sm = BargeInStateMachine(config: BargeInConfig(confirmTimeout: 0.65))
         _ = sm.handle(.startMonitoring)
 
         // 1. Timeout via explicit event
@@ -378,7 +525,7 @@ final class BargeInControllerTests: XCTestCase {
 
     // MARK: - VoiceSessionEngine Integration Tests
 
-    func testConfirmedBargeInCancelsTTSWithoutKillingT3RunFlushesPreRollBeforeLiveAndStopsOnStopWord() async {
+    func testConfirmedBargeInCancelsTTSWithoutKillingT3RunFlushesPreRollBeforeLiveAndStopsOnFinalCommand() async {
         let harness = BargeInEngineHarness(gatekeeper: JevTurnEndGatekeeper(apiKey: ""))
         await harness.engine.startObservingTransport()
 
@@ -450,14 +597,16 @@ final class BargeInControllerTests: XCTestCase {
         let sentChunks = await bargeInScribe.sentAudioChunks
         XCTAssertEqual(Array(sentChunks.prefix(3)), [preRollChunk, postOnsetChunk, liveMicChunk])
 
-        // 3. Follow up with short stop-only utterance ("stop") -> afterBargeIn=true -> cleanly ends session!
-        await bargeInScribe.emit(.partial("stop"))
-        await harness.clock.waitUntil { await harness.engine.currentState().liveDraftText == "stop" }
-        await harness.clock.advance(by: 1.3) // > 1.2 s brisk silence threshold -> triggers gatekeeper rule `.stopOnly`
+        // 3. Follow up with finalized stop-listening command -> afterBargeIn=true -> cleanly ends session!
+        await bargeInScribe.emit(.committed("stop listening"))
+        await harness.clock.waitUntil { await harness.engine.currentState().liveDraftText == "stop listening" }
+        await harness.clock.advance(by: 1.3) // Beyond the 1.2 s brisk silence threshold.
 
+        // The engine blocks new callbacks by switching to idle before async audio teardown.
         await harness.clock.waitUntil {
             let phase = await harness.engine.currentState().phase
-            return phase == .idle
+            let deactivated = await harness.audioIO.deactivateCount
+            return phase == .idle && deactivated > 0
         }
         let finalState = await harness.engine.currentState()
         XCTAssertEqual(finalState.phase, .idle)
@@ -697,7 +846,7 @@ final class BargeInControllerTests: XCTestCase {
         onConfirmed(initialBuffered)
 
         // Wait until the new Scribe session is created and suspended in `start()`.
-        await harness.clock.waitUntil { harness.scribeFactory.sessionCount == 2 }
+        await harness.clock.waitUntil { harness.scribeFactory.sessionCount == 3 }
         let bargeInScribe = harness.scribeFactory.latestSession()
         await harness.clock.waitUntil { await bargeInScribe.isWaitingOnStart }
 
@@ -708,7 +857,9 @@ final class BargeInControllerTests: XCTestCase {
         guard case .flushHandoffPCM(let handoffBuffered) = handoffActions.first else {
             return XCTFail("Expected handoff PCM chunks")
         }
-        await harness.audioIO.setPendingHandoffChunks(handoffBuffered)
+        // The engine now adopts the tap before starting Scribe, so samples
+        // arriving during startup go straight into the new FIFO.
+        for chunk in handoffBuffered { await harness.audioIO.emitLiveCapturePCM(chunk) }
 
         // Resume Scribe startup -> engine adopts live capture and drains handoff chunks before live frames!
         await bargeInScribe.resumeStart()
@@ -826,7 +977,7 @@ final class BargeInControllerTests: XCTestCase {
             await harness.engine.handleBargeInSpeechConfirmed(bufferedPCM: [Data([1, 2, 3, 4])])
         }
 
-        await harness.clock.waitUntil { harness.scribeFactory.sessionCount == 2 }
+        await harness.clock.waitUntil { harness.scribeFactory.sessionCount == 3 }
         let bargeScribe = harness.scribeFactory.latestSession()
         await harness.clock.waitUntil { await bargeScribe.isWaitingOnStart }
 
@@ -916,6 +1067,10 @@ final class BargeInControllerTests: XCTestCase {
             userMessageId: msgId,
             answerText: "Analysis finished silently while disconnected."
         ))
+        // Advancing virtual time alone does not drain the transport's event stream.
+        await harness.clock.waitUntil {
+            await harness.engine.currentState().bots.first(where: { $0.id == "planner" })?.hasUnreadReply == true
+        }
         await harness.clock.advance(by: 0.5)
 
         let earconsAfter = await harness.audioCues.earcons.count
@@ -1541,5 +1696,36 @@ private struct BargeInEngineHarness {
             gatekeeper: gatekeeper,
             bargeInEnabled: bargeInEnabled
         )
+    }
+}
+
+final class QuickAudioRouteTests: XCTestCase {
+    func testCompactRoutes() {
+        func port(_ kind: AudioPortKind, _ name: String) -> AudioPortDescriptor {
+            .init(uid: kind.rawValue + name, name: name, kind: kind)
+        }
+        let phone = port(.builtInMic, "iPhone Microphone")
+        let usb = port(.usbAudio, "USB Audio Device")
+        let speaker = port(.builtInSpeaker, "Phone Speaker")
+        for (device, title) in [("Dre’s AirPods Pro 3", "AirPods"), ("Generic", "Bluetooth")] {
+            let output = port(.bluetoothA2DP, device)
+            let headset = port(.bluetoothHFP, device)
+            func route(_ out: AudioPortDescriptor, _ input: AudioPortDescriptor?) -> AudioRouteSnapshot {
+                .init(preference: .phone, availableRoutes: [.phone], activeDescription: out.name,
+                      activeOutput: out, inputs: [phone, headset, usb, port(.usbAudio, "USB 2")], activeInput: input)
+            }
+            XCTAssertEqual(route(output, headset).compactLabel, title)
+            XCTAssertEqual(route(output, phone).compactLabel, title + " + iPhone")
+            XCTAssertEqual(route(output, usb).compactLabel, title + " + USB Mic")
+            XCTAssertEqual(route(output, usb).quickChoices.map(\.title), ["Speaker", title, title + " + iPhone", title + " + USB Mic", "Speaker + USB Mic"])
+            XCTAssertEqual(route(speaker, phone).compactLabel, "Speaker")
+            XCTAssertEqual(route(speaker, usb).compactLabel, "Speaker + USB Mic")
+            XCTAssertEqual(route(speaker, nil).compactLabel, "Speaker · Mic off")
+            let fromSpeaker = route(speaker, phone).quickChoices
+            XCTAssertEqual(fromSpeaker.map(\.title), route(output, usb).quickChoices.map(\.title))
+            let mixed = fromSpeaker.first { $0.title == title + " + USB Mic" }
+            XCTAssertEqual(mixed?.headset, headset.uid)
+            XCTAssertEqual(mixed?.mic, usb.uid)
+        }
     }
 }

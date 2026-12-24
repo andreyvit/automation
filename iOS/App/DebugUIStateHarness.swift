@@ -244,7 +244,7 @@ enum DebugUIStateHarness {
                 statusBanner: nil,
                 isBusy: false,
                 canUndoDiscard: false,
-                activeError: nil
+                activeError: nil, lastSpokenTurnID: sampleBotReply.id, isCapturing: true
             )
 
         case "holding":
@@ -294,7 +294,7 @@ enum DebugUIStateHarness {
                 statusBanner: nil,
                 isBusy: true,
                 canUndoDiscard: false,
-                activeError: nil
+                activeError: nil, isCapturing: true
             )
 
         case "queued":
@@ -515,6 +515,39 @@ enum DebugUIStateHarness {
         if let image = renderer.uiImage, let data = image.pngData() {
             try? data.write(to: url, options: [.atomic])
         }
+    }
+}
+#endif
+
+#if DEBUG && targetEnvironment(simulator)
+import ActivityKit
+
+extension DebugUIStateHarness {
+    @MainActor
+    static func checkWalkActivity() async {
+        guard CommandLine.arguments.contains("-walkCheck") else { return }
+        let url = URL.documentsDirectory.appending(path: "walk-check.txt")
+        do {
+            let initial = WalkAttributes.ContentState(status: "Listening", speed: 15)
+            let activity = try Activity.request(attributes: WalkAttributes(),
+                content: ActivityContent(state: initial, staleDate: nil), pushType: nil)
+            let id = activity.id
+            let result = await checkActivityUpdates(id: id)
+            try result.write(to: url, atomically: true, encoding: .utf8)
+        } catch {
+            try? String(describing: error).write(to: url, atomically: true, encoding: .utf8)
+        }
+    }
+
+    nonisolated private static func checkActivityUpdates(id: String) async -> String {
+        guard let activity = Activity<WalkAttributes>.activities.first(where: { $0.id == id }) else { return "Missing activity" }
+        let next = WalkAttributes.ContentState(status: "Speaking", speed: 16)
+        await activity.update(ActivityContent(state: next, staleDate: nil))
+        // ActivityKit publishes changes asynchronously, even after update returns.
+        try? await Task.sleep(for: .seconds(1))
+        let updated = activity.content.state == next
+        await activity.end(nil, dismissalPolicy: .immediate)
+        return "updated=\(updated) ended=\(activity.activityState)"
     }
 }
 #endif

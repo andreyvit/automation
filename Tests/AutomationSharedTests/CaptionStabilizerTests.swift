@@ -1,5 +1,5 @@
 import XCTest
-@testable import Automation
+@testable import AutomationShared
 
 final class CaptionStabilizerTests: XCTestCase {
     func testScenario3And4HaveNoEarlyPrefixRewritesOrSilenceFlicker() {

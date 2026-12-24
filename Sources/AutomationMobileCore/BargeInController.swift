@@ -36,16 +36,28 @@ public enum AudioRoutePreference: String, Codable, Sendable, Equatable, CaseIter
 public struct AudioRouteSnapshot: Sendable, Equatable {
     public let preference: AudioRoutePreference
     public let availableRoutes: [AudioRoutePreference]
+    public let activeOutput: AudioPortDescriptor?
     public let activeDescription: String
+    public let inputs: [AudioPortDescriptor]
+    public let activeInput: AudioPortDescriptor?
+    public let preferredInputID: String?
 
     public init(
         preference: AudioRoutePreference,
         availableRoutes: [AudioRoutePreference],
-        activeDescription: String
+        activeDescription: String,
+        activeOutput: AudioPortDescriptor? = nil,
+        inputs: [AudioPortDescriptor] = [],
+        activeInput: AudioPortDescriptor? = nil,
+        preferredInputID: String? = nil
     ) {
         self.preference = preference
         self.availableRoutes = availableRoutes
+        self.activeOutput = activeOutput
         self.activeDescription = activeDescription
+        self.inputs = inputs
+        self.activeInput = activeInput
+        self.preferredInputID = preferredInputID
     }
 }
 
@@ -60,6 +72,7 @@ public enum AudioPortKind: String, Codable, Sendable, Equatable, Hashable {
     case bluetoothLE
     case headsetMic
     case headphones
+    case usbAudio
     case other
 }
 
@@ -103,6 +116,25 @@ public struct AudioRouteResolution: Sendable, Equatable {
 /// Never matches substrings like `"audi"` inside `"audio"`, and never falls back from `.airpods`
 /// to a car Bluetooth device (falls back explicitly to `.phone` when the requested device is absent).
 public enum AudioRouteClassifier {
+    /// A receiver can expose both an input and an output. Only select its
+    /// input. Explicit speaker and car selections still take precedence.
+    public static func automaticExternalMic(inputs: [AudioPortDescriptor],
+                                            override: AudioRoutePreference?) -> AudioPortDescriptor? {
+        guard override == nil || override == .airpods else { return nil }
+        return inputs.first { $0.kind == .usbAudio }
+    }
+
+    /// Use actual outputs. A USB mic or a paired headset alone says nothing about echo.
+    public static func needsEchoProtection(outputs: [AudioPortDescriptor]) -> Bool {
+        outputs.isEmpty || outputs.contains { port in
+            switch port.kind {
+            case .headphones, .builtInReceiver, .usbAudio: return false
+            case .bluetoothHFP, .bluetoothA2DP, .bluetoothLE: return classifyPort(port) == .car
+            default: return true
+            }
+        }
+    }
+
     private static let personalHeadsetTokens: Set<String> = [
         "airpods", "airpod", "beats", "powerbeats", "earbuds", "earbud",
         "earphones", "earphone", "headset", "headphones", "headphone",
@@ -153,7 +185,7 @@ public enum AudioRouteClassifier {
                 return .car
             }
             return .unknown
-        case .other:
+        case .usbAudio, .other:
             return .unknown
         }
     }
@@ -346,6 +378,7 @@ public struct PCMPreRollRingBuffer: Sendable {
 
     public var currentPreRollByteCount: Int { storedCount }
     public var isFrozen: Bool { frozenPreRoll != nil }
+    public var pendingHandoffAudio: [Data] { postOnsetChunks }
     public var postOnsetBytes: Int { postOnsetByteCount }
 
     /// Appends live 16 kHz mono Int16 PCM bytes into the rolling circular pre-roll buffer.
@@ -644,7 +677,7 @@ public struct BargeInConfig: Sendable, Equatable {
     public init(
         duckVolume: Float = 0.3,
         speechConfidenceThreshold: Double = 0.55,
-        confirmTimeout: TimeInterval = 0.65,
+        confirmTimeout: TimeInterval = 1.0,
         preRollBytes: Int = PCMPreRollRingBuffer.defaultPreRollBytes,
         maxPostOnsetBytes: Int = PCMPreRollRingBuffer.defaultMaxPostOnsetBytes,
         onsetConfig: AdaptiveRMSOnsetConfig = AdaptiveRMSOnsetConfig()
@@ -670,11 +703,15 @@ public enum BargeInState: Sendable, Equatable {
 
 public enum BargeInEvent: Sendable, Equatable {
     case startMonitoring
+    case playbackStarted(at: Date, coldStart: Bool)
+    case duckEffective(at: Date)
+    case speechClassification(confidence: Double, start: Date, end: Date)
     case stopMonitoring
     case setEnabled(Bool)
     case pcmFrame(Data, at: Date)
     case acousticOnset(at: Date)
     case postOnsetPCM(Data)
+    /// Already verified speech, never a raw SoundAnalysis result.
     case speechConfirmed(confidence: Double)
     case speechRejected
     case confirmTimeout
@@ -701,11 +738,18 @@ public struct BargeInStateMachine: Sendable {
     public private(set) var bargeInEnabled: Bool
     public private(set) var ringBuffer: PCMPreRollRingBuffer
     public private(set) var onsetDetector: AdaptiveRMSOnsetDetector
+    private let echoProtection: Bool
+    private var armedAt: Date?
+    private var duckEffectiveAt: Date?
+    private var onsetRMS: Float = 0
+    private var postDuckFrames: [DateInterval] = []
 
     public init(
         bargeInEnabled: Bool = true,
-        config: BargeInConfig = BargeInConfig()
+        config: BargeInConfig = BargeInConfig(),
+        echoProtection: Bool = true
     ) {
+        self.echoProtection = echoProtection
         self.config = config
         self.bargeInEnabled = bargeInEnabled
         self.ringBuffer = PCMPreRollRingBuffer(
@@ -719,6 +763,7 @@ public struct BargeInStateMachine: Sendable {
     public mutating func handle(_ event: BargeInEvent) -> [BargeInAction] {
         switch event {
         case .startMonitoring:
+            armedAt = nil
             ringBuffer.reset()
             onsetDetector.reset()
             guard bargeInEnabled else {
@@ -727,6 +772,31 @@ public struct BargeInStateMachine: Sendable {
             }
             state = .monitoring
             return []
+
+        case .playbackStarted(let start, let coldStart):
+            guard state == .monitoring else { return [] }
+            armedAt = start.addingTimeInterval(coldStart && echoProtection ? 0.30 : 0)
+            return []
+
+        case .duckEffective(let time):
+            guard case .provisionalDuck = state else { return [] }
+            duckEffectiveAt = time
+            return []
+
+        case .speechClassification(let confidence, let start, let end):
+            if !echoProtection {
+                guard case .provisionalDuck(let onset) = state, end > onset,
+                      end.timeIntervalSince(onset) < config.confirmTimeout else { return [] }
+                return handle(.speechConfirmed(confidence: confidence))
+            }
+            // A 500 ms classifier window may still describe loud playback from before the ramp.
+            // Require its second half and two audible 64 ms frames to be under the new gain.
+            guard case .provisionalDuck(let onset) = state, let duckEffectiveAt,
+                  end.timeIntervalSince(onset) < config.confirmTimeout,
+                  end.timeIntervalSince(duckEffectiveAt) >= end.timeIntervalSince(start) / 2,
+                  postDuckFrames.filter({ $0.start >= start && $0.end <= end }).count >= 2
+            else { return [] }
+            return handle(.speechConfirmed(confidence: confidence))
 
         case .stopMonitoring:
             let wasDucked: Bool
@@ -764,11 +834,11 @@ public struct BargeInStateMachine: Sendable {
 
             case .monitoring:
                 ringBuffer.append(pcm)
+                guard let armedAt, timestamp >= armedAt else { return [] }
                 let result = onsetDetector.process(pcm16kMono: pcm, isSpeechActive: false)
                 if result.triggeredOnset {
-                    ringBuffer.freezeSnapshot()
-                    state = .provisionalDuck(onsetAt: timestamp)
-                    return [.duckPlayback(volume: config.duckVolume), .freezePreRoll]
+                    onsetRMS = result.rms
+                    return handle(.acousticOnset(at: timestamp))
                 }
                 return []
 
@@ -776,9 +846,18 @@ public struct BargeInStateMachine: Sendable {
                 // Buffer post-onset audio for Scribe while keeping rolling ring fresh for false alarms.
                 ringBuffer.appendPostOnset(pcm)
                 ringBuffer.append(pcm)
-                _ = onsetDetector.process(pcm16kMono: pcm, isSpeechActive: true)
                 if timestamp.timeIntervalSince(onsetAt) >= config.confirmTimeout {
                     return cancelProvisionalDuck()
+                }
+                if let duckEffectiveAt, timestamp >= duckEffectiveAt {
+                    let rms = AdaptiveRMSOnsetDetector.computeRMS(pcm16kMono: pcm)
+                    // Even loud echo can stay well above the noise floor. Allow some
+                    // variation around the predicted residual at the new speaker gain.
+                    let residual = onsetRMS * config.duckVolume
+                    if rms >= max(onsetDetector.currentThreshold * 0.65, residual * 1.5) {
+                        let duration = Double(pcm.count) / Double(PCMPreRollRingBuffer.bytesPerSecond)
+                        postDuckFrames.append(DateInterval(start: timestamp, duration: duration))
+                    }
                 }
                 return []
 
@@ -790,9 +869,11 @@ public struct BargeInStateMachine: Sendable {
 
         case .acousticOnset(let timestamp):
             guard bargeInEnabled, state == .monitoring else { return [] }
+            duckEffectiveAt = nil
+            postDuckFrames.removeAll(keepingCapacity: true)
             ringBuffer.freezeSnapshot()
             state = .provisionalDuck(onsetAt: timestamp)
-            return [.duckPlayback(volume: config.duckVolume), .freezePreRoll]
+            return echoProtection ? [.duckPlayback(volume: config.duckVolume), .freezePreRoll] : [.freezePreRoll]
 
         case .postOnsetPCM(let pcm):
             guard bargeInEnabled else { return [] }
@@ -832,5 +913,117 @@ public struct BargeInStateMachine: Sendable {
         onsetDetector.resetConsecutiveCount()
         state = .monitoring
         return [.restorePlaybackVolume, .discardFrozenBuffer]
+    }
+}
+
+// MARK: - Source position during streaming playback
+
+/// Maps the upstream player's sample clock to speech, excluding silence while the network stalls.
+/// All positions are in source seconds. Only the downstream delay uses wall-clock seconds.
+public struct SpeechPlaybackClock: Sendable {
+    private struct Segment: Sendable {
+        var playerStart: Double
+        var sourceStart: Double
+    }
+
+    private var segments: [Segment] = []
+    public private(set) var scheduled: Double = 0
+    private var played: Double = 0
+
+    public init() {}
+
+    public mutating func schedule(duration: Double, playerTime: Double?) {
+        if let last = segments.last {
+            let expected = last.playerStart + (scheduled - last.sourceStart)
+            if let playerTime, playerTime > expected {
+                segments.append(Segment(playerStart: playerTime, sourceStart: scheduled))
+            }
+        } else {
+            segments.append(Segment(playerStart: 0, sourceStart: 0))
+        }
+        scheduled += duration
+    }
+
+    public mutating func didPlay(through position: Double) {
+        played = min(scheduled, max(played, position))
+        while segments.count > 1, segments[1].sourceStart <= played {
+            segments.removeFirst()
+        }
+    }
+
+    public func position(playerTime: Double?, presentationLatency: Double, rate: Double) -> Double {
+        guard let playerTime, playerTime.isFinite else { return played }
+        let cursor = playerTime - max(0, presentationLatency) * rate
+        var ceiling = scheduled
+        for segment in segments.reversed() {
+            if cursor >= segment.playerStart {
+                return max(played, min(ceiling, segment.sourceStart + (cursor - segment.playerStart)))
+            }
+            ceiling = segment.sourceStart
+        }
+        return played
+    }
+}
+
+public struct QuickAudioRoute: Equatable, Sendable {
+    public let title: String
+    public let headset: String?
+    public let mic: String?
+    public var useSpeaker = false
+}
+
+extension AudioRouteSnapshot {
+    private func shortName(_ port: AudioPortDescriptor) -> String {
+        switch port.kind {
+        case .bluetoothA2DP, .bluetoothHFP, .bluetoothLE:
+            if port.name.localizedCaseInsensitiveContains("AirPods") { return "AirPods" }
+            return AudioRouteClassifier.classifyPort(port) == .car ? "Car" : "Bluetooth"
+        case .builtInSpeaker: return "Speaker"
+        case .builtInReceiver: return "Earpiece"
+        case .builtInMic: return "iPhone"
+        case .headphones, .headsetMic: return "Wired"
+        case .carAudio: return "Car"
+        case .usbAudio: return "USB"
+        default: return port.name
+        }
+    }
+
+    private func label(_ output: AudioPortDescriptor, _ input: AudioPortDescriptor) -> String {
+        let name = shortName(output)
+        if input.kind == .builtInMic && [.builtInSpeaker, .builtInReceiver].contains(output.kind) { return name }
+        if name == shortName(input) && output.name == input.name { return name }
+        return name + " + " + (input.kind == .usbAudio ? "USB Mic" : shortName(input))
+    }
+
+    public var compactLabel: String {
+        guard let output = activeOutput else { return activeDescription == "Phone Speaker" ? "Speaker" : activeDescription }
+        guard let input = activeInput else { return shortName(output) + " · Mic off" }
+        return label(output, input)
+    }
+
+    public var quickChoices: [QuickAudioRoute] {
+        var result = [QuickAudioRoute(title: "Speaker", headset: nil, mic: nil)]
+        let devices: [AudioPortKind] = [.bluetoothHFP, .bluetoothLE, .headsetMic, .carAudio]
+        let headsets = inputs.filter { devices.contains($0.kind) }
+        for input in headsets {
+            result.append(.init(title: shortName(input), headset: input.uid, mic: input.uid))
+        }
+        // Build from connected hardware even when a speaker override is active.
+        // Include output-only devices when iOS exposes them as the current route.
+        var targets = headsets
+        if let output = activeOutput, (devices + [.bluetoothA2DP, .headphones]).contains(output.kind) {
+            targets.insert(output, at: 0)
+        }
+        for target in targets {
+            let current = activeOutput == target
+            for mic in inputs where mic.kind == .builtInMic || mic.kind == .usbAudio {
+                result.append(.init(title: label(target, mic), headset: current ? nil : target.uid, mic: mic.uid))
+            }
+        }
+        for usb in inputs where usb.kind == .usbAudio {
+            result.append(.init(title: "Speaker + USB Mic", headset: nil, mic: usb.uid, useSpeaker: true))
+        }
+        var seen = Set<String>()
+        return result.filter { seen.insert($0.title).inserted }
     }
 }

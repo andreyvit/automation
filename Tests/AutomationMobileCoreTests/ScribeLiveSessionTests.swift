@@ -95,11 +95,29 @@ final class ScribeLiveSessionTests: XCTestCase {
         XCTAssertEqual(query["model_id"], "scribe_v3_live")
         XCTAssertEqual(query["audio_format"], "pcm_16000")
         XCTAssertEqual(query["commit_strategy"], "manual")
-        XCTAssertEqual(query["multilang_mode"], "true")
+        XCTAssertEqual(query["language_code"], "en")
+        XCTAssertEqual(query["secondary_languages"], "ru")
+        XCTAssertNil(query["multilang_mode"])
         XCTAssertEqual(query["no_verbatim"], "false")
         XCTAssertEqual(factory.lastHeaders["xi-api-key"], "el-synthetic-key-123")
 
         await session.stop()
+    }
+
+    func testMissingHandshakeReportsBufferOverflowAndRejectsLateFrames() async throws {
+        let socket = MockScribeWebSocket()
+        let session = ScribeLiveSession(apiKey: "synthetic", webSocketFactory: MockScribeWebSocketFactory(socket: socket))
+        let events = await session.makeEventStream()
+        var iterator = events.makeAsyncIterator()
+        try await session.start()
+        await session.sendAudio(Data(repeating: 0, count: ScribeLiveSession.maxPreReadyBufferBytes))
+        await session.sendAudio(Data([0, 0]))
+        let event = await iterator.next()
+        XCTAssertEqual(event, .disconnected(ScribeLiveSession.handshakeOverflow))
+        await socket.pushIncoming(#"{"message_type":"session_started"}"#)
+        await session.stop()
+        let sent = await socket.sentTexts
+        XCTAssertTrue(sent.isEmpty)
     }
 
     func testAudioFramingAndManualCommitAfterSessionStarted() async throws {
@@ -220,12 +238,33 @@ final class ScribeLiveSessionTests: XCTestCase {
     }
 
     func testVoicePromptBuilderWrapsMessageWithConfigurableMaxWords() {
-        let wrapped = VoicePromptBuilder.wrapUserMessage("Move lunch to Friday", maxWords: 60)
-        XCTAssertTrue(wrapped.contains("<voice_mode>"))
-        XCTAssertTrue(wrapped.contains("</voice_mode>"))
-        XCTAssertTrue(wrapped.contains("60 words"))
-        XCTAssertTrue(wrapped.contains("<screen_only>...</screen_only>"))
-        XCTAssertTrue(wrapped.hasSuffix("Move lunch to Friday"))
+        let body = "<voice_context>Interrupted</voice_context>\nMove lunch to Friday"
+        let wrapped = VoicePromptBuilder.wrapUserMessage(body, maxWords: 60,
+            now: Date(timeIntervalSince1970: 0), timeZone: TimeZone(identifier: "Asia/Tbilisi")!)
+        XCTAssertEqual(wrapped, """
+        <mobile_voice>
+        $mobile-voice-message
+        1970-01-01T04:00+04:00
+        maxWords=60
+        </mobile_voice>
+
+        \(body)
+        """)
+    }
+
+    func testVoicePromptDefaultsAndMinutePrecision() {
+        let now = Date(timeIntervalSince1970: 59)
+        let utc = TimeZone(secondsFromGMT: 0)!
+        XCTAssertEqual(VoicePromptBuilder.wrapUserMessage("", now: now, timeZone: utc), """
+        <mobile_voice>
+        $mobile-voice-message
+        1970-01-01T00:00+00:00
+        maxWords=80
+        </mobile_voice>
+        """)
+        let wrapped = VoicePromptBuilder.wrapUserMessage("Hello", maxWords: 0, now: now,
+            timeZone: TimeZone(secondsFromGMT: -12600)!)
+        XCTAssertTrue(wrapped.contains("1969-12-31T20:30-03:30\nmaxWords=1\n"))
     }
 
     func testAudioDroppedWhileIdleOrAfterUnexpectedDisconnect() async throws {

@@ -62,7 +62,7 @@ private enum HealthQueryFailure: Error, Sendable {
 @MainActor
 @Observable
 final class HealthSyncManager {
-    nonisolated static let backgroundRefreshTaskIdentifier = "com.andreyvit.AutomationMobile.healthsync"
+    nonisolated static let backgroundRefreshTaskIdentifier = "com.tarantsov.automation.mobile.healthsync"
     private static let stateDefaultsKey = "mobile.health.syncState.v1"
     private nonisolated static let observerSyncBudgetSeconds: Double = 20.0
 

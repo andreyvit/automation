@@ -84,6 +84,10 @@ private final class FakeVoiceClock: VoiceClock, @unchecked Sendable {
         }
     }
 
+    func hasSleeper(dueIn seconds: TimeInterval) -> Bool {
+        lock.withLock { sleepers.contains { abs($0.deadline.timeIntervalSince(currentTime) - seconds) < 0.001 } }
+    }
+
     var pendingSleeperCount: Int {
         lock.withLock { sleepers.count }
     }
@@ -197,8 +201,12 @@ private final class FakeAudioCueSink: AudioCueSink, @unchecked Sendable {
 }
 
 private final class FakeVoiceAudioIO: VoiceAudioIO, @unchecked Sendable {
+    var needsEchoProtection = true
     private let lock = NSLock()
     private let recorder: TimelineRecorder
+    private var interruption: [Data] = []
+    func appendInterruption(_ chunk: Data) { lock.withLock { interruption.append(chunk) } }
+    func pendingInterruptionAudio() async -> [Data] { lock.withLock { interruption } }
     private var _isCapturing = false
     private var _deactivatedCount = 0
     private var _pcmHandler: (@Sendable (Data) -> Void)?
@@ -259,6 +267,8 @@ private final class FakeVoiceAudioIO: VoiceAudioIO, @unchecked Sendable {
         recorder.record("ttsPlay:end")
     }
 
+    func renderedSpeechSeconds() -> Double? { 1.5 }
+
     func stopPlayback() async {
         // No-op beyond cancellation in fake audio IO.
     }
@@ -270,13 +280,15 @@ private final class FakeVoiceAudioIO: VoiceAudioIO, @unchecked Sendable {
 }
 
 private actor FakeScribeSession: ScribeSessionProtocol {
-    private var continuation: AsyncStream<ScribeEvent>.Continuation?
+    // A rotated recognizer can receive a fixture event before its consumer task runs.
+    private let (events, continuation) = AsyncStream<ScribeEvent>.makeStream()
     private(set) var started = false
     private(set) var stopped = false
     private(set) var commitCount = 0
     var shouldFailStart: Bool
     var autoEmitOnCommit: String? = ""
     var emitCommitAutomatically = true
+    private(set) var chunks: [Data] = []
     var stallSendAudio = false
     private var sendAudioWaiters: [CheckedContinuation<Void, Never>] = []
 
@@ -298,9 +310,7 @@ private actor FakeScribeSession: ScribeSessionProtocol {
     }
 
     func makeEventStream() -> AsyncStream<ScribeEvent> {
-        AsyncStream { continuation in
-            self.continuation = continuation
-        }
+        events
     }
 
     func start() async throws {
@@ -309,10 +319,11 @@ private actor FakeScribeSession: ScribeSessionProtocol {
             throw URLError(.cannotConnectToHost)
         }
         started = true
-        continuation?.yield(.connected)
+        continuation.yield(.connected)
     }
 
     func sendAudio(_ pcm16kMono: Data) async {
+        chunks.append(pcm16kMono)
         if stallSendAudio {
             await withTaskCancellationHandler {
                 await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
@@ -331,17 +342,17 @@ private actor FakeScribeSession: ScribeSessionProtocol {
     func commit() async {
         commitCount += 1
         if emitCommitAutomatically, let text = autoEmitOnCommit {
-            continuation?.yield(.committed(text))
+            continuation.yield(.committed(text))
         }
     }
 
     func stop() async {
         stopped = true
-        continuation?.finish()
+        continuation.finish()
     }
 
     func emit(_ event: ScribeEvent) {
-        continuation?.yield(event)
+        continuation.yield(event)
     }
 }
 
@@ -376,7 +387,16 @@ private final class FakeScribeFactory: ScribeSessionFactory, @unchecked Sendable
     }
 }
 
-private actor FakeT3Transport: T3VoiceTransport {
+private actor FakeT3Transport: T3VoiceTransport, BotHistorySource {
+    var historyCount = 0
+    func setHistoryCount(_ count: Int) { historyCount = count }
+    func history(botId: String) async throws -> [VoiceTurn] {
+        (0..<historyCount).map { index in
+            VoiceTurn(id: "\(botId)-\(index)", role: .assistant, botId: botId,
+                      fullText: "Answer \(index)", spokenText: "Answer \(index)", createdAt: .distantPast)
+        }
+    }
+
     struct DispatchedMessage: Equatable, Sendable {
         let threadId: String
         let text: String
@@ -536,12 +556,48 @@ private actor FakeTTSClient: TTSStreamClient {
         shouldFail = value
     }
 
+    private var timingWords: [String] = []
+    func setTimingWords(_ words: [String]) { timingWords = words }
+    func synthesizeReply(text: String, voiceId: String, timing: SpeechTiming) async throws -> AsyncThrowingStream<Data, Error> {
+        if !timingWords.isEmpty {
+            let chars: [String] = timingWords.map { $0 + " " }
+            let ends: [Double] = timingWords.indices.map { 0.25 * Double($0 + 1) }
+            let record: [String: Any] = [
+                "audio_base64": "AQA=",
+                "alignment": [
+                    "characters": chars, "character_end_times_seconds": ends
+                ]
+            ]
+            _ = try timing.decode(JSONSerialization.data(withJSONObject: record))
+        }
+        return try await synthesizeStream(text: text, voiceId: voiceId)
+    }
+
+    private var delayFirstPacket = false
+    private var delayedStream: AsyncThrowingStream<Data, Error>.Continuation?
+    func delayFirstPCM() { delayFirstPacket = true }
+    var waitingForFirstPCM: Bool { delayedStream != nil }
+    func releaseFirstPCM() {
+        delayedStream?.yield(Data([1, 0]))
+        delayedStream?.finish()
+        delayedStream = nil
+        delayFirstPacket = false
+    }
+    private var hold = false
+    func holdPlayback() { hold = true }
+
     func synthesizeStream(text: String, voiceId: String) async throws -> AsyncThrowingStream<Data, Error> {
         calls.append(Call(text: text, voiceId: voiceId))
         recorder.record("tts:\(voiceId):\(text)")
         if shouldFail {
             throw failError
         }
+        if delayFirstPacket {
+            let (stream, output) = AsyncThrowingStream<Data, Error>.makeStream()
+            delayedStream = output
+            return stream
+        }
+        if hold { return AsyncThrowingStream { $0.yield(Data([1, 0])) } }
         return AsyncThrowingStream { continuation in
             continuation.yield(Data(repeating: 0x01, count: 64))
             continuation.finish()
@@ -568,9 +624,18 @@ private final class FakeReachabilityProbe: ReachabilityProbe, @unchecked Sendabl
     }
 }
 
-private final class ScriptedGatekeeper: TurnEndGatekeeper, @unchecked Sendable {
+private final class ScriptedGatekeeper: TurnEndGatekeeper, VoiceControlClassifier, @unchecked Sendable {
+    func voiceControl(_ text: String, bots: [BotProfile]) async -> VoiceCommand? {
+        switch text {
+        case "Switched reflect.": return .agent("bot-reflect")
+        case "Throw away this dictation.": return .discardDictation
+        default: return nil
+        }
+    }
     private let lock = NSLock()
     private var outcome: GatekeeperOutcome
+    private var excerpt: String?
+    var lastExcerpt: String? { lock.withLock { excerpt } }
 
     init(outcome: GatekeeperOutcome = .wait) {
         self.outcome = outcome
@@ -586,7 +651,7 @@ private final class ScriptedGatekeeper: TurnEndGatekeeper, @unchecked Sendable {
         policy: TurnPolicy,
         afterBargeIn: Bool
     ) async -> GatekeeperOutcome {
-        lock.withLock { outcome }
+        lock.withLock { excerpt = botLastSentence; return outcome }
     }
 }
 
@@ -639,9 +704,13 @@ private struct EngineHarness {
 
     static func make(
         initialBotId: String = chiefBot.id,
+        draftStore: VoiceDraftStore? = nil,
         connected: Bool = true,
+        historyCount: Int = 0,
+        profiles: [BotProfile]? = nil,
         reachabilityStatus: ReachabilityStatus = .online,
-        gatekeeperOutcome: GatekeeperOutcome = .wait
+        gatekeeperOutcome: GatekeeperOutcome = .wait,
+        playbackClassifier: (any PlaybackIntentClassifier)? = nil
     ) async -> EngineHarness {
         let clock = FakeVoiceClock()
         let recorder = TimelineRecorder(clock: clock)
@@ -649,14 +718,16 @@ private struct EngineHarness {
         let audioIO = FakeVoiceAudioIO(recorder: recorder)
         let scribeFactory = FakeScribeFactory()
         let transport = FakeT3Transport()
+        await transport.setHistoryCount(historyCount)
         await transport.setConnected(connected)
         let tts = FakeTTSClient(recorder: recorder)
         let reachability = FakeReachabilityProbe(status: reachabilityStatus)
         let gatekeeper = ScriptedGatekeeper(outcome: gatekeeperOutcome)
 
         let engine = VoiceSessionEngine(
-            bots: [chiefBot, patientBot, helperBot],
+            bots: profiles ?? [chiefBot, patientBot, helperBot],
             initialBotId: initialBotId,
+            draftStore: draftStore,
             actionButtonDefaultBotId: chiefBot.id,
             clock: clock,
             scribeFactory: scribeFactory,
@@ -665,7 +736,9 @@ private struct EngineHarness {
             audioCues: audioCues,
             audioIO: audioIO,
             reachabilityProbe: reachability,
-            gatekeeper: gatekeeper
+            gatekeeper: gatekeeper,
+            playbackClassifier: playbackClassifier,
+            openLink: { url in recorder.record("open:" + url.absoluteString) }
         )
         await engine.startObservingTransport()
 
@@ -687,8 +760,53 @@ private struct EngineHarness {
 // MARK: - Scripted Fake-Clock Timeline Regression Tests
 
 final class VoiceSessionEngineTests: XCTestCase {
+    func testRecoverUnsentSpeechWithoutShutdownAndClear() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = VoiceDraftStore(directory: folder, server: "test", installation: "one")
+        let bot = EngineHarness.chiefBot
+        let h = await EngineHarness.make(draftStore: store)
+        await h.engine.tapOrb()
+        await h.clock.settleTasks()
+        let scribe = try XCTUnwrap(h.scribeFactory.latestSession)
+        let body = String(repeating: "Длинное сообщение. ", count: 500) + "Next"
+        await scribe.emit(.committed(body))
+        await scribe.emit(.partial("unfinished"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText.hasSuffix("unfinished") }
+        XCTAssertEqual(try store.load(bot), body + " unfinished")
+        XCTAssertEqual(try store.load(EngineHarness.patientBot), "")
+        XCTAssertEqual(try VoiceDraftStore(directory: folder, server: "test", installation: "two").load(bot), "")
+        let restarted = await EngineHarness.make(draftStore: store)
+        let state = await restarted.engine.currentState()
+        XCTAssertEqual(state.liveDraftText, body + " unfinished")
+        XCTAssertFalse(state.isCapturing)
+        let sent = await restarted.transport.dispatched
+        XCTAssertTrue(sent.isEmpty)
+        await restarted.engine.clearVisibleDraft(botID: bot.id)
+        XCTAssertEqual(try store.load(bot), "")
+        await restarted.engine.shutdown()
+        await h.engine.shutdown()
+    }
+
+    func testAcceptedDispatchRemovesSavedDraft() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = VoiceDraftStore(directory: folder, server: "test", installation: "one")
+        let h = await EngineHarness.make(draftStore: store)
+        await h.engine.tapOrb()
+        await h.clock.settleTasks()
+        let scribe = try XCTUnwrap(h.scribeFactory.latestSession)
+        await scribe.emit(.partial("send this"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "send this" }
+        XCTAssertEqual(try store.load(EngineHarness.chiefBot), "send this")
+        await h.engine.tapOrb()
+        await h.clock.settleTasks()
+        XCTAssertEqual(try store.load(EngineHarness.chiefBot), "")
+        await h.engine.shutdown()
+    }
+
     /// Scenario 1: Happy turn — ready earcon -> draft builds across Scribe auto-commit ->
-    /// tap sends with <voice_mode> -> sent earcon -> reply arrives ->
+    /// tap sends with <mobile_voice> -> sent earcon -> reply arrives ->
     /// pre-speech beep >= 120 ms before TTS -> auto-listen!
     func testScenario1_HappyTurnWithAutoCommitPreSpeechBeepAndAutoListen() async throws {
         let h = await EngineHarness.make()
@@ -726,14 +844,14 @@ final class VoiceSessionEngineTests: XCTestCase {
         XCTAssertEqual(stateDrafting.phase, .listening(hasDraft: true))
         XCTAssertEqual(stateDrafting.liveDraftText, "Check my afternoon calendar and tell me when I am free")
 
-        // Tap orb sends wrapped <voice_mode> turn
+        // Tap orb sends wrapped <mobile_voice> turn
         await h.engine.tapOrb()
         await h.clock.settleTasks()
 
         let dispatched = await h.transport.dispatched
         XCTAssertEqual(dispatched.count, 1)
         XCTAssertEqual(dispatched[0].threadId, EngineHarness.chiefBot.threadId)
-        XCTAssertTrue(dispatched[0].text.contains("<voice_mode>"))
+        XCTAssertTrue(dispatched[0].text.contains("<mobile_voice>"))
         XCTAssertTrue(dispatched[0].text.hasSuffix("Check my afternoon calendar and tell me when I am free"))
 
         let stateWorking = await h.engine.currentState()
@@ -752,13 +870,14 @@ final class VoiceSessionEngineTests: XCTestCase {
         ))
         await h.clock.waitUntil {
             h.recorder.snapshot().contains(where: { $0.kind == "earcon:preSpeechBeep" })
-                && h.clock.pendingSleeperCount > 0
+                && h.clock.hasSleeper(dueIn: 0.12)
         }
 
-        // Immediately after completion, pre-speech beep has played, but TTS has NOT started yet (< 120 ms).
+        // Synthesis can overlap the cue, but playback must wait.
         let timelineBeforeLead = h.recorder.snapshot()
         XCTAssertTrue(timelineBeforeLead.contains(where: { $0.kind == "earcon:preSpeechBeep" }))
-        XCTAssertFalse(timelineBeforeLead.contains(where: { $0.kind.hasPrefix("tts:") }), "TTS must wait >= 120 ms after pre-speech beep")
+        XCTAssertTrue(timelineBeforeLead.contains(where: { $0.kind.hasPrefix("tts:") }))
+        XCTAssertFalse(timelineBeforeLead.contains(where: { $0.kind == "ttsPlay:start" }))
 
         // Advance 0.12 s -> TTS starts, completes, and engine auto-listens!
         await h.clock.advance(by: 0.12)
@@ -766,9 +885,12 @@ final class VoiceSessionEngineTests: XCTestCase {
             await h.engine.currentState().phase == .listening(hasDraft: false)
         }
 
+        await h.clock.waitUntil {
+            h.recorder.snapshot().filter { $0.kind == "earcon:ready" }.count >= 2
+        }
         let timeline = h.recorder.snapshot()
         let beepEntry = try XCTUnwrap(timeline.first(where: { $0.kind == "earcon:preSpeechBeep" }))
-        let ttsEntry = try XCTUnwrap(timeline.first(where: { $0.kind == "tts:voice-chief:You are free from two to four." }))
+        let ttsEntry = try XCTUnwrap(timeline.first(where: { $0.kind == "ttsPlay:start" }))
         XCTAssertGreaterThanOrEqual(ttsEntry.time - beepEntry.time, 0.12 - 0.0001)
 
         // Exact ordered milestones
@@ -788,8 +910,7 @@ final class VoiceSessionEngineTests: XCTestCase {
         XCTAssertEqual(finalState.currentSessionTurns.count, 2)
     }
 
-    /// Scenario 2: Slow wait on Chief (.brisk: 8 s tick, 30 s "Still on it", 45 s tick)
-    /// vs Patient bot (.patient: 8 s tick, 30 s soft tick ONLY, 45 s tick — NO "Still on it"!).
+    /// Both policies use quiet ticks while the mic is live.
     func testScenario2_SlowWaitCuesBriskVsPatient() async throws {
         // Part A: Brisk bot (Chief)
         let brisk = await EngineHarness.make(initialBotId: EngineHarness.chiefBot.id)
@@ -807,13 +928,18 @@ final class VoiceSessionEngineTests: XCTestCase {
             brisk.clock.pendingSleeperCount > 0
         }
 
-        // Advance through 8s, 30s, 45s
-        await brisk.clock.advance(by: 46.0)
+        // Advance through 5s, 10s, 15s
+        for delay in [5.0, 5.0, 5.0] {
+            await brisk.clock.waitUntil { brisk.clock.hasSleeper(dueIn: delay) }
+            await brisk.clock.advance(by: delay)
+        }
+        await brisk.clock.waitUntil { brisk.recorder.snapshot().filter { $0.kind == "softTick" }.count == 3 }
 
         let briskTimeline = brisk.recorder.snapshot()
-        XCTAssertTrue(briskTimeline.contains(TimelineEntry(time: 8.0, kind: "softTick")))
-        XCTAssertTrue(briskTimeline.contains(TimelineEntry(time: 30.0, kind: "narrator:Still on it")))
-        XCTAssertTrue(briskTimeline.contains(TimelineEntry(time: 45.0, kind: "softTick")))
+        XCTAssertTrue(briskTimeline.contains(TimelineEntry(time: 5.0, kind: "softTick")))
+        XCTAssertTrue(briskTimeline.contains(TimelineEntry(time: 10.0, kind: "softTick")))
+        XCTAssertFalse(briskTimeline.contains { $0.kind.hasPrefix("narrator:") })
+        XCTAssertTrue(briskTimeline.contains(TimelineEntry(time: 15.0, kind: "softTick")))
 
         // Part B: Patient bot (Reflect)
         let patient = await EngineHarness.make(initialBotId: EngineHarness.patientBot.id)
@@ -840,20 +966,23 @@ final class VoiceSessionEngineTests: XCTestCase {
         }
         let sendTime = patient.clock.elapsed
 
-        await patient.clock.advance(by: 46.0)
+        for delay in [5.0, 5.0, 5.0] {
+            await patient.clock.waitUntil { patient.clock.hasSleeper(dueIn: delay) }
+            await patient.clock.advance(by: delay)
+        }
+        await patient.clock.waitUntil { patient.recorder.snapshot().filter { $0.kind == "softTick" }.count == 3 }
 
         let patientTimeline = patient.recorder.snapshot()
         XCTAssertFalse(
             patientTimeline.contains(where: { $0.kind == "narrator:Still on it" }),
             "Patient bot must NEVER speak 'Still on it'"
         )
-        XCTAssertTrue(patientTimeline.contains(TimelineEntry(time: sendTime + 8.0, kind: "softTick")))
-        XCTAssertTrue(patientTimeline.contains(TimelineEntry(time: sendTime + 30.0, kind: "softTick")))
-        XCTAssertTrue(patientTimeline.contains(TimelineEntry(time: sendTime + 45.0, kind: "softTick")))
+        XCTAssertTrue(patientTimeline.contains(TimelineEntry(time: sendTime + 5.0, kind: "softTick")))
+        XCTAssertTrue(patientTimeline.contains(TimelineEntry(time: sendTime + 10.0, kind: "softTick")))
+        XCTAssertTrue(patientTimeline.contains(TimelineEntry(time: sendTime + 15.0, kind: "softTick")))
     }
 
-    /// Scenario 3: Busy bot (`queued`) speaks "<Bot> is busy, I queued it";
-    /// `waitingForApproval` speaks "Needs you in T3" and stops slow-wait ticks.
+    /// Queue and approval status stay visual while the mic is open.
     func testScenario3_BusyQueuedAndWaitingForApprovalStopsTicks() async throws {
         let h = await EngineHarness.make()
         defer { Task { await h.engine.shutdown() } }
@@ -881,14 +1010,13 @@ final class VoiceSessionEngineTests: XCTestCase {
         ))
         await h.clock.waitUntil {
             await h.engine.currentState().orbLabel == "Queued"
-                && h.recorder.snapshot().contains(where: { $0.kind == "narrator:Chief is busy, I queued it" })
         }
 
         let queuedState = await h.engine.currentState()
         XCTAssertEqual(queuedState.orbLabel, "Queued")
-        XCTAssertTrue(h.recorder.snapshot().contains(where: { $0.kind == "narrator:Chief is busy, I queued it" }))
+        XCTAssertTrue(queuedState.isCapturing)
 
-        // Transitions to working, then hits waitingForApproval at +5 s (before 8 s tick!)
+        // Transitions to working, then hits waitingForApproval at +4 s (before 5 s tick!)
         await h.transport.emit(.working(
             threadId: EngineHarness.chiefBot.threadId,
             runId: "run-busy",
@@ -900,7 +1028,7 @@ final class VoiceSessionEngineTests: XCTestCase {
             }
             return false
         }
-        await h.clock.advance(by: 5.0)
+        await h.clock.advance(by: 4.0)
 
         await h.transport.emit(.waitingForApproval(
             threadId: EngineHarness.chiefBot.threadId,
@@ -909,13 +1037,13 @@ final class VoiceSessionEngineTests: XCTestCase {
         ))
         await h.clock.waitUntil {
             await h.engine.currentState().phase == .waitingForApproval(runId: "run-busy")
-                && h.recorder.snapshot().contains(where: { $0.kind == "narrator:Needs you in T3" })
         }
 
         let approvalState = await h.engine.currentState()
         XCTAssertEqual(approvalState.phase, .waitingForApproval(runId: "run-busy"))
         XCTAssertEqual(approvalState.orbLabel, "Needs you in T3")
-        XCTAssertTrue(h.recorder.snapshot().contains(where: { $0.kind == "narrator:Needs you in T3" }))
+        XCTAssertTrue(approvalState.isCapturing)
+        XCTAssertFalse(h.recorder.snapshot().contains { $0.kind.hasPrefix("narrator:") })
 
         // Advance 40 s -> zero slow-wait ticks or "Still on it" while waitingForApproval!
         await h.clock.advance(by: 40.0)
@@ -929,8 +1057,366 @@ final class VoiceSessionEngineTests: XCTestCase {
         XCTAssertEqual(tappedState.openInT3ThreadId, EngineHarness.chiefBot.threadId)
     }
 
+    func testConfiguredOrderAndVoiceSelectionKeepHistorySilent() async throws {
+        let profiles = ["chief", "therapy", "bh", "empire", "automation-mobile", "news"].map { id in
+            BotProfile(id: id, name: id.capitalized, threadId: id,
+                       environmentId: "fixture", voiceId: "voice", accentHex: "#0D9488",
+                       turnPolicy: .brisk, pinned: true)
+        }
+        let h = await EngineHarness.make(initialBotId: "chief", historyCount: 20, profiles: profiles)
+        defer { Task { await h.engine.shutdown() } }
+        let initial = await h.engine.currentState()
+        XCTAssertEqual(initial.bots.map(\.id), profiles.map(\.id))
+        await h.engine.selectBot(id: try XCTUnwrap(initial.bots.last).id)
+        await h.clock.waitUntil { await h.engine.currentState().currentSessionTurns.last?.id == "news-19" }
+        let picker = await h.engine.currentState()
+        XCTAssertEqual(picker.activeBot?.id, "news")
+        XCTAssertEqual(picker.phase, .idle)
+        await h.engine.selectBot(id: "chief")
+        await h.engine.tapOrb()
+        for name in ["Empire", "News"] {
+            let session = try XCTUnwrap(h.scribeFactory.latestSession)
+            await session.emit(.committed("Switch to \(name)."))
+            await h.clock.waitUntil { await h.engine.currentState().liveDraftText.contains(name) }
+            await h.engine.evaluateGatekeeperOnPause()
+            let voice = await h.engine.currentState()
+            XCTAssertEqual(voice.activeBot?.id, name.lowercased())
+            XCTAssertTrue(voice.isCapturing)
+        }
+        let sent = await h.transport.dispatched
+        XCTAssertTrue(sent.isEmpty)
+        XCTAssertFalse(h.recorder.snapshot().contains { $0.kind.contains("Answer ") })
+    }
+
+    func testSilentHistoryOnLaunchAndSelection() async throws {
+        let h = await EngineHarness.make(historyCount: 25)
+        defer { Task { await h.engine.shutdown() } }
+        for bot in [EngineHarness.chiefBot, EngineHarness.patientBot, EngineHarness.chiefBot] {
+            await h.engine.selectBot(id: bot.id)
+            await h.clock.waitUntil { await h.engine.currentState().currentSessionTurns.count == 20 }
+            let state = await h.engine.currentState()
+            XCTAssertEqual(state.currentSessionTurns.map(\.id), (5..<25).map { "\(bot.id)-\($0)" })
+            XCTAssertEqual(state.phase, .idle)
+        }
+        await verifySilentUntilReplay(h, id: "bot-chief-24", text: "Answer 24")
+    }
+
+    func testSwipeStopKeepsLateAnswerForExplicitReplay() async throws {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.tapOrb()
+        let input = try XCTUnwrap(h.scribeFactory.latestSession)
+        await input.emit(.partial("Question"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Question" }
+        await h.engine.tapOrb()
+        let messages = await h.transport.dispatched
+        let sent = try XCTUnwrap(messages.first)
+        await h.engine.stopSession(signalStop: true)
+        let reply = T3RunEvent.completed(threadId: sent.threadId, runId: "late",
+            userMessageId: sent.messageId, answerText: "Late answer", openURL: nil, navigation: nil)
+        await h.transport.emit(reply)
+        await h.transport.emit(reply)
+        await h.clock.waitUntil { await h.engine.currentState().currentSessionTurns.count == 2 }
+        let state = await h.engine.currentState()
+        XCTAssertEqual(state.phase, .idle)
+        XCTAssertEqual(state.currentSessionTurns.map(\.id), [sent.messageId, "reply-late"])
+        await verifySilentUntilReplay(h, id: "reply-late", text: "Late answer")
+    }
+
+    private func verifySilentUntilReplay(_ h: EngineHarness, id: String, text: String) async {
+        await h.engine.tapOrb()
+        await h.clock.settleTasks()
+        XCTAssertFalse(h.recorder.snapshot().contains { $0.kind == "earcon:preSpeechBeep" })
+        await h.engine.stopSession()
+        await h.engine.replayTurn(id: id)
+        await h.clock.waitUntil {
+            h.recorder.snapshot().contains { $0.kind == "earcon:preSpeechBeep" } && h.clock.pendingSleeperCount > 0
+        }
+        await h.clock.advance(by: 0.2)
+        await h.clock.waitUntil { await h.tts.calls.last?.text == text }
+        let calls = await h.tts.calls
+        XCTAssertEqual(calls.map(\.text), [text])
+    }
+
+    func testHoldStopSignalsOnceAndKeepsDraft() async throws {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.tapOrb()
+        let input = try XCTUnwrap(h.scribeFactory.latestSession)
+        await input.emit(.partial("Unsaved thought"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Unsaved thought" }
+        await h.engine.stopSession(signalStop: true)
+        let stopped = await h.engine.currentState()
+        XCTAssertEqual(stopped.phase, .idle)
+        XCTAssertFalse(stopped.isCapturing)
+        XCTAssertEqual(stopped.liveDraftText, "Unsaved thought")
+        XCTAssertEqual(h.recorder.snapshot().filter { $0.kind == "earcon:sessionStopped" }.count, 1)
+    }
+
+    func testMobileLinkOpensOnceAcrossDuplicateCompletionAndReplay() async throws {
+        try await checkOpenOnce(navigation: nil, expected: "https://example.org/")
+    }
+
+    func testNavigatorWinsAndDoesNotReopenOnReplay() async throws {
+        try await checkOpenOnce(navigation: NavigatorDestination(latitude: 41.7, longitude: 44.8),
+                                expected: "yandexnavi://build_route_on_map?lat_to=41.7&lon_to=44.8")
+    }
+
+    private func checkOpenOnce(navigation: NavigatorDestination?, expected: String) async throws {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.tapOrb()
+        let input = try XCTUnwrap(h.scribeFactory.latestSession)
+        await input.emit(.partial("Open example.org"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Open example.org" }
+        await h.engine.tapOrb()
+        let sent = await h.transport.dispatched
+        let message = try XCTUnwrap(sent.first)
+        let event = T3RunEvent.completed(threadId: message.threadId, runId: "link",
+            userMessageId: message.messageId, answerText: "Here. <screen_only>[Example](https://example.org/)</screen_only>",
+            openURL: "https://example.org/", navigation: navigation)
+        await h.transport.emit(event)
+        await h.clock.waitUntil { h.recorder.snapshot().contains { $0.kind == "open:" + expected } }
+        await h.transport.emit(event)
+        await h.clock.settleTasks()
+        await h.engine.replayTurn(id: "reply-link")
+        await h.clock.settleTasks()
+        let state = await h.engine.currentState()
+        XCTAssertTrue(state.currentSessionTurns.last?.fullText.contains("[Example]") == true)
+        XCTAssertEqual(state.currentSessionTurns.last?.spokenText, "Here.")
+        XCTAssertEqual(h.recorder.snapshot().filter { $0.kind.hasPrefix("open:") }.count, 1)
+    }
+
+    func testSemanticControlsRecheckCommitAndParkPriorText() async throws {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.tapOrb()
+        let input = try XCTUnwrap(h.scribeFactory.latestSession)
+        await input.emit(.committed("My notes."))
+        await input.emit(.partial("Throw away this dictation."))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText.contains("Throw") }
+        await h.engine.evaluateGatekeeperOnPause()
+        let provisional = await h.engine.currentState()
+        XCTAssertTrue(provisional.liveDraftText.contains("My notes."))
+        await input.emit(.committed("Keep this. Switched reflect."))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText.contains("reflect") }
+        await h.engine.evaluateGatekeeperOnPause()
+        let selected = await h.engine.currentState()
+        XCTAssertEqual(selected.activeBot?.id, "bot-reflect")
+        await h.engine.selectBot(id: EngineHarness.chiefBot.id)
+        let restored = await h.engine.currentState()
+        XCTAssertEqual(restored.liveDraftText, "My notes. Keep this.")
+        let next = try XCTUnwrap(h.scribeFactory.latestSession)
+        await next.emit(.committed("Throw away this dictation."))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText.contains("Throw") }
+        await h.engine.evaluateGatekeeperOnPause()
+        let cleared = await h.engine.currentState()
+        XCTAssertTrue(cleared.isCapturing && cleared.liveDraftText.isEmpty)
+        let sent = await h.transport.dispatched
+        XCTAssertTrue(sent.isEmpty)
+    }
+
+    func testSwitchByVoiceParksDraftWithoutCommandOrSend() async throws {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.tapOrb()
+        let input = try XCTUnwrap(h.scribeFactory.latestSession)
+        await input.emit(.committed("My notes. Switch to Reflect."))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText.contains("Reflect") }
+        await h.engine.evaluateGatekeeperOnPause()
+        let destination = await h.engine.currentState()
+        XCTAssertEqual(destination.activeBot?.id, EngineHarness.patientBot.id)
+        XCTAssertTrue(destination.liveDraftText.isEmpty)
+        await h.engine.selectBot(id: EngineHarness.chiefBot.id)
+        let source = await h.engine.currentState()
+        XCTAssertEqual(source.liveDraftText, "My notes.")
+        let sent = await h.transport.dispatched
+        XCTAssertTrue(sent.isEmpty)
+    }
+
+    func testDiscardNeedsCommittedSegmentAndKeepsHistoryAndCapture() async throws {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.tapOrb()
+        let input = try XCTUnwrap(h.scribeFactory.latestSession)
+        await input.emit(.committed("Earlier question"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Earlier question" }
+        await h.engine.tapOrb()
+        let next = try XCTUnwrap(h.scribeFactory.latestSession)
+        await next.emit(.committed("Some notes"))
+        await next.emit(.partial("Discard dictation"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText.contains("Discard") }
+        await h.engine.evaluateGatekeeperOnPause()
+        let partial = await h.engine.currentState()
+        XCTAssertTrue(partial.liveDraftText.contains("Some notes"))
+        await next.emit(.committed("Отмени диктовку!"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText.contains("Отмени") }
+        await h.engine.evaluateGatekeeperOnPause()
+        let cleared = await h.engine.currentState()
+        XCTAssertEqual(cleared.liveDraftText, "")
+        XCTAssertTrue(cleared.isCapturing)
+        XCTAssertEqual(cleared.currentSessionTurns.map(\.fullText), ["Earlier question"])
+    }
+
+    func testMicOnReversesOneShotWithoutResending() async throws {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.tapOrb()
+        let scribe = try XCTUnwrap(h.scribeFactory.latestSession)
+        await scribe.emit(.committed("Question"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Question" }
+        await h.engine.sendAndStop()
+        let muted = await h.engine.currentState()
+        XCTAssertTrue(muted.canTurnMicOn)
+        await h.engine.turnMicOn()
+        let live = await h.engine.currentState()
+        XCTAssertTrue(live.isCapturing && live.isBusy)
+        XCTAssertFalse(live.canTurnMicOn)
+        let sent = await h.transport.dispatched
+        XCTAssertEqual(sent.count, 1)
+    }
+
+    func testRoadNoiseCannotStarveUnchangedDraft() async throws {
+        let h = await EngineHarness.make(gatekeeperOutcome: .send)
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.tapOrb()
+        let scribe = try XCTUnwrap(h.scribeFactory.latestSession)
+        await scribe.emit(.committed("Check my calendar. Over."))
+        await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 1.2) }
+        await h.engine.handleLocalSpeechOnset()
+        await h.clock.settleTasks()
+        for _ in 0..<5 {
+            await h.clock.advance(by: 0.2)
+            await h.engine.handleLocalSpeechOnset()
+        }
+        await h.clock.advance(by: 0.21)
+        await h.clock.waitUntil { await h.engine.currentState().phase == .grace }
+        await h.engine.handleLocalSpeechOnset()
+        await h.clock.advance(by: 0.61)
+        await h.clock.waitUntil { await h.transport.dispatched.count == 1 }
+    }
+
+    func testOneShotSendAndArmDuringRun() async throws {
+        for mode in ["voice send", "touch send", "voice arm", "touch arm"] {
+            let h = await EngineHarness.make()
+            defer { Task { await h.engine.shutdown() } }
+            await h.engine.tapOrb()
+            let input = try XCTUnwrap(h.scribeFactory.latestSession)
+            await input.emit(.committed("Question"))
+            await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Question" }
+            if mode.hasSuffix("arm") {
+                await h.engine.tapOrb()
+                if mode == "voice arm" {
+                    let next = try XCTUnwrap(h.scribeFactory.latestSession)
+                    await next.emit(.committed("Stop after reply"))
+                    await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Stop after reply" }
+                    await h.engine.evaluateGatekeeperOnPause()
+                } else {
+                    await h.engine.sendAndStop()
+                }
+            } else if mode == "touch send" {
+                // A menu opened while waiting cannot send intervening dictation.
+                await h.engine.sendAndStop(awaitingOnly: true)
+                let untouched = await h.engine.currentState()
+                XCTAssertTrue(untouched.isCapturing)
+                XCTAssertEqual(untouched.liveDraftText, "Question")
+                XCTAssertTrue(untouched.currentSessionTurns.isEmpty)
+                await h.engine.sendAndStop()
+            } else {
+                await input.emit(.committed("Отправь и перестань слушать."))
+                await h.clock.waitUntil { await h.engine.currentState().liveDraftText.contains("Отправь") }
+                await h.engine.evaluateGatekeeperOnPause()
+            }
+            let waiting = await h.engine.currentState()
+            XCTAssertFalse(waiting.isCapturing)
+            XCTAssertEqual(waiting.currentSessionTurns.map(\.fullText), ["Question"])
+            let id = try XCTUnwrap(waiting.currentSessionTurns.first?.id)
+            for _ in 0..<2 {
+                await h.transport.emit(.completed(threadId: EngineHarness.chiefBot.threadId,
+                    runId: "run", userMessageId: id, answerText: "Answer"))
+            }
+            await h.clock.waitUntil { h.recorder.snapshot().contains { $0.kind == "earcon:preSpeechBeep" } }
+            await h.clock.advance(by: 1)
+            await h.clock.waitUntil { await h.engine.currentState().phase == .idle }
+            let done = await h.engine.currentState()
+            XCTAssertFalse(done.isCapturing)
+            XCTAssertEqual(h.recorder.snapshot().filter { $0.kind == "ttsPlay:start" }.count, 1)
+        }
+    }
+
+    func testReplayHeldReplyByVoiceKeepsEarlierDraft() async throws {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+
+        // Dispatch turn 1
+        await h.engine.tapOrb()
+        await h.clock.settleTasks()
+        let scribe1 = try XCTUnwrap(h.scribeFactory.latestSession)
+        await scribe1.emit(.partial("First question"))
+        await h.clock.waitUntil {
+            await h.engine.currentState().liveDraftText == "First question"
+        }
+        await h.engine.tapOrb()
+        await h.clock.settleTasks()
+
+        let input = try XCTUnwrap(h.scribeFactory.latestSession)
+        await input.emit(.committed("Also check flights"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Also check flights" }
+        await h.transport.emit(.completed(threadId: EngineHarness.chiefBot.threadId, runId: "run-first",
+            userMessageId: nil, answerText: "Unheard"))
+        await h.clock.waitUntil { h.recorder.snapshot().contains { $0.kind == "earcon:replyWaiting" } }
+        await input.emit(.partial("повтори"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText.contains("повтори") }
+        await h.engine.evaluateGatekeeperOnPause()
+        await h.clock.waitUntil { h.recorder.snapshot().contains { $0.kind == "earcon:preSpeechBeep" } }
+        let state = await h.engine.currentState()
+        XCTAssertEqual(state.liveDraftText, "Also check flights")
+        XCTAssertEqual(state.replayID, "reply-run-first")
+        XCTAssertNil(state.previousID)
+    }
+
+    func testProvisionalBackchannelsAllowAutoplayAndPrevious() async throws {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+
+        // Dispatch turn 1
+        await h.engine.tapOrb()
+        await h.clock.settleTasks()
+        let scribe1 = try XCTUnwrap(h.scribeFactory.latestSession)
+        await scribe1.emit(.partial("First question"))
+        await h.clock.waitUntil {
+            await h.engine.currentState().liveDraftText == "First question"
+        }
+        await h.engine.tapOrb()
+        await h.clock.settleTasks()
+
+        let input = try XCTUnwrap(h.scribeFactory.latestSession)
+        for word in ["yes", "okay"] {
+            await input.emit(.partial(word))
+            await h.clock.settleTasks()
+        }
+        await h.transport.emit(.completed(threadId: EngineHarness.chiefBot.threadId, runId: "run-first",
+            userMessageId: nil, answerText: "First"))
+        await h.clock.waitUntil { h.recorder.snapshot().contains { $0.kind == "earcon:preSpeechBeep" } }
+        let state = await h.engine.currentState()
+        XCTAssertEqual(state.liveDraftText, "")
+        let assistant = try XCTUnwrap(state.currentSessionTurns.last)
+        let user = try XCTUnwrap(state.currentSessionTurns.first)
+        XCTAssertEqual(user.role, .user)
+        await h.transport.emit(.completed(threadId: EngineHarness.chiefBot.threadId, runId: "second",
+            userMessageId: nil, answerText: "Second"))
+        await h.clock.waitUntil { await h.engine.currentState().replayID == "reply-second" }
+        let updated = await h.engine.currentState()
+        let second = try XCTUnwrap(updated.currentSessionTurns.last)
+        XCTAssertEqual(updated.previousID, assistant.id)
+        XCTAssertEqual([assistant, user, second].replyID(previous: true), assistant.id)
+        XCTAssertEqual(PlaybackIntentProbe.resolve(.uncertain, words: "предыдущий ответ", played: nil), .previousReply)
+        XCTAssertEqual(VoiceCommand.parse("previous"), .previous)
+        XCTAssertEqual(VoiceCommand.parse("повтори"), .replay)
+    }
+
     /// Scenario 4: Reply arriving while user is actively speaking/drafting is held until user sends or pauses.
-    func testScenario4_ReplyWhileUserSpeakingIsHeldUntilPause() async throws {
+    func testScenario4_ReplyWhileUserSpeakingStaysSilentOnPause() async throws {
         let h = await EngineHarness.make()
         defer { Task { await h.engine.shutdown() } }
 
@@ -970,31 +1456,669 @@ final class VoiceSessionEngineTests: XCTestCase {
         let stillListening = await h.engine.currentState()
         XCTAssertEqual(stillListening.phase, .listening(hasDraft: true))
         XCTAssertEqual(stillListening.liveDraftText, "Also check flights")
+        XCTAssertEqual(stillListening.replayID, "reply-run-first")
+        XCTAssertTrue(h.recorder.snapshot().contains { $0.kind == "earcon:replyWaiting" })
         XCTAssertFalse(h.recorder.snapshot().contains(where: { $0.kind == "earcon:preSpeechBeep" }))
 
-        // User long-presses to pause keeping draft -> held reply now plays!
         await h.engine.longPressOrb()
-        await h.clock.waitUntil {
-            h.recorder.snapshot().contains(where: { $0.kind == "earcon:preSpeechBeep" })
-                && h.clock.pendingSleeperCount > 0
-        }
-        await h.clock.advance(by: 0.2)
-        await h.clock.waitUntil {
-            await h.engine.currentState().phase == .paused(hasDraft: true, undoDiscardDeadline: nil)
-        }
-
-        let timeline = h.recorder.snapshot()
-        XCTAssertTrue(timeline.contains(where: { $0.kind == "earcon:preSpeechBeep" }))
-        XCTAssertTrue(timeline.contains(where: { $0.kind == "tts:voice-chief:Here is the answer to your first question." }))
-
-        // Draft is still preserved in paused state after held reply finishes!
+        await h.clock.settleTasks()
+        XCTAssertFalse(h.recorder.snapshot().contains { $0.kind == "earcon:preSpeechBeep" })
         let pausedAfter = await h.engine.currentState()
         XCTAssertEqual(pausedAfter.phase, .paused(hasDraft: true, undoDiscardDeadline: nil))
         XCTAssertEqual(pausedAfter.liveDraftText, "Also check flights")
     }
 
-    /// Scenario 4b: Reply held while user is speaking plays immediately after user sends their follow-up.
-    func testScenario4b_ReplyWhileUserSpeakingPlaysWhenUserSendsFollowUp() async throws {
+    private actor IntentRecorder: PlaybackIntentClassifier, DictationClassifier {
+        private(set) var recent: String?
+        private(set) var starts: [String] = []
+        private(set) var playback: [String] = []
+        private var held: CheckedContinuation<DictationIntent, Never>?
+
+        func dictationIntent(_ transcript: String, recentReply: String?) async throws -> DictationIntent {
+            recent = recentReply
+            starts.append(transcript)
+            switch transcript {
+            case "Hold this": return await withCheckedContinuation { held = $0 }
+            case "Failure": throw URLError(.timedOut)
+            case "uh yeah", "Oh, yes. Absolutely.", "Oh, yes. Absolutely. Over.": return .uncertain
+            case "radio": return .background
+            default: return .directed
+            }
+        }
+
+        func release() {
+            held?.resume(returning: .directed)
+            held = nil
+        }
+
+        func playbackIntent(transcript: String, played: String?) async -> PlaybackIntent {
+            playback.append(transcript)
+            return playback.count == 1 ? .uncertain : .interrupt
+        }
+    }
+
+    func testChiefRadioAnswerEscapesUncertainStartOnlyAfterQuestion() async throws {
+        let intent = IntentRecorder()
+        let h = await EngineHarness.make(playbackClassifier: intent)
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.tapOrb()
+        let input = try XCTUnwrap(h.scribeFactory.latestSession)
+        let answer = "Oh, yes. Absolutely. Over."
+        await input.emit(.partial(answer))
+        await h.clock.waitUntil { await intent.starts == [answer] }
+        await h.clock.advance(by: 1)
+        let hidden = await h.engine.currentState()
+        XCTAssertTrue(hidden.liveDraftText.isEmpty)
+        await input.emit(.partial(""))
+        let question = "Is that enough of a breakthrough to cover?"
+        await h.transport.emit(.completed(threadId: EngineHarness.chiefBot.threadId, runId: "q",
+                                          userMessageId: nil, answerText: question))
+        await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+        await h.clock.advance(by: 0.13)
+        await h.clock.waitUntil { await h.engine.currentState().phase == .listening(hasDraft: false) }
+        let live = try XCTUnwrap(h.scribeFactory.latestSession)
+        await live.emit(.partial("Oh, yes. Absolutely."))
+        await h.clock.waitUntil { await intent.recent == question }
+        await live.emit(.partial(answer))
+        await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.6) }
+        await h.clock.advance(by: 0.61)
+        await h.clock.waitUntil { await h.transport.dispatched.count == 1 }
+        let sent = await h.transport.dispatched
+        XCTAssertTrue(sent.first?.text.hasSuffix(answer) == true)
+    }
+
+    func testHiddenSpeechRevealsWholePrefixThenStopsChecking() async throws {
+        let intent = IntentRecorder()
+        let h = await EngineHarness.make(playbackClassifier: intent)
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.tapOrb()
+        let scribe = try XCTUnwrap(h.scribeFactory.latestSession)
+        await scribe.emit(.committed("uh yeah"))
+        await h.clock.waitUntil { await intent.starts == ["uh yeah"] }
+        await h.clock.advance(by: 2)
+        let hidden = await h.engine.currentState()
+        XCTAssertEqual(hidden.liveDraftText, "")
+        XCTAssertEqual(hidden.liveDraftPreview, "")
+        XCTAssertEqual(hidden.phase, .listening(hasDraft: false))
+        await scribe.emit(.partial("check flights"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "uh yeah check flights" }
+        await scribe.emit(.committed("check flights tomorrow"))
+        await scribe.emit(.partial("from Paris"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftPreview == "uh yeah check flights tomorrow from Paris" }
+        let calls = await intent.starts
+        XCTAssertEqual(calls, ["uh yeah", "uh yeah check flights"])
+    }
+
+    func testLateDictationDecisionCannotApproveRewriteOrSurviveStop() async throws {
+        for stop in [false, true] {
+            let intent = IntentRecorder()
+            let h = await EngineHarness.make(playbackClassifier: intent)
+            defer { Task { await h.engine.shutdown() } }
+            await h.engine.tapOrb()
+            let scribe = try XCTUnwrap(h.scribeFactory.latestSession)
+            await scribe.emit(.partial("Hold this"))
+            await h.clock.waitUntil { await intent.starts == ["Hold this"] }
+            if stop {
+                await h.engine.stopSession()
+                await h.engine.tapOrb()
+            } else {
+                await scribe.emit(.partial("radio"))
+                await h.clock.settleTasks()
+            }
+            await intent.release()
+            if !stop { await h.clock.waitUntil { await intent.starts == ["Hold this", "radio"] } }
+            await h.clock.settleTasks()
+            let state = await h.engine.currentState()
+            XCTAssertEqual(state.liveDraftText, "")
+            XCTAssertEqual(state.phase, .listening(hasDraft: false))
+        }
+    }
+
+    func testChangedCandidateClearsFailedReview() async throws {
+        let intent = IntentRecorder()
+        let h = await EngineHarness.make(playbackClassifier: intent)
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.tapOrb()
+        let scribe = try XCTUnwrap(h.scribeFactory.latestSession)
+        await scribe.emit(.partial("Failure"))
+        await h.clock.waitUntil { await h.engine.currentState().activeError != nil }
+        await scribe.emit(.partial("radio"))
+        await h.clock.waitUntil { await intent.starts.count == 2 }
+        let state = await h.engine.currentState()
+        XCTAssertNil(state.activeError)
+        XCTAssertEqual(state.liveDraftText, "")
+        await h.engine.tapOrb()
+        let stopped = await h.engine.currentState()
+        XCTAssertEqual(stopped.liveDraftText, "")
+    }
+
+    func testUnsurePlaybackProbeAccumulatesTextWithoutResendingPCM() async throws {
+        let intent = IntentRecorder()
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        h.audioIO.appendInterruption(Data([2, 0]))
+        let decision = Task {
+            await PlaybackIntentProbe.decide(pcm: [Data([1, 0])], audio: h.audioIO,
+                factory: h.scribeFactory, classifier: intent, played: "Monday")
+        }
+        await h.clock.waitUntil { h.scribeFactory.sessionCount == 1 }
+        let probe = try XCTUnwrap(h.scribeFactory.latestSession)
+        await probe.setAutoEmitOnCommit("Well")
+        await h.clock.waitUntil { await intent.playback == ["Well"] }
+        h.audioIO.appendInterruption(Data([3, 0]))
+        await probe.setAutoEmitOnCommit("I meant Tuesday")
+        let result = await decision.value
+        let calls = await intent.playback
+        let chunks = await probe.chunks
+        XCTAssertEqual(result, .interrupt)
+        XCTAssertEqual(calls, ["Well", "Well I meant Tuesday"])
+        XCTAssertEqual(chunks, [Data([1, 0, 2, 0]), Data([3, 0])])
+    }
+
+    func testCommentaryResumesCaptureBetweenUpdatesAndDoesNotSettleRun() async throws {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.tapOrb()
+        let scribe = try XCTUnwrap(h.scribeFactory.latestSession)
+        await scribe.emit(.committed("Check flights"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Check flights" }
+        await h.engine.tapOrb()
+        let sent = await h.transport.dispatched
+        let id = try XCTUnwrap(sent.first?.messageId)
+        let thread = EngineHarness.chiefBot.threadId
+        await h.transport.emit(.working(threadId: thread, runId: "real", userMessageId: id))
+        for (i, text) in ["Checking flights.", "Found two options.", "Tuesday."].enumerated() {
+            let event: T3RunEvent = i == 2
+                ? .completed(threadId: thread, runId: "real", userMessageId: id, answerText: text)
+                : .commentary(threadId: thread, runId: "real", userMessageId: id, messageId: String(i), text: text)
+            await h.transport.emit(event)
+            await h.transport.emit(event)
+            await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+            await h.clock.advance(by: 1)
+            await h.clock.waitUntil {
+                let state = await h.engine.currentState()
+                return state.isCapturing && h.recorder.snapshot().filter { $0.kind == "ttsPlay:end" }.count == i + 1
+            }
+            let state = await h.engine.currentState()
+            XCTAssertEqual(state.isBusy, i < 2)
+            XCTAssertEqual(state.currentSessionTurns.filter { $0.fullText == text }.count, 1)
+        }
+        XCTAssertEqual(h.recorder.snapshot().filter { $0.kind == "ttsPlay:start" }.count, 3)
+    }
+
+    func testInterimSpeechRespectsDraftStopAndOneShot() async throws {
+        for mode in ["draft", "stop", "once"] {
+            let h = await EngineHarness.make()
+            defer { Task { await h.engine.shutdown() } }
+            await h.engine.tapOrb()
+            let scribe = try XCTUnwrap(h.scribeFactory.latestSession)
+            await scribe.emit(.committed("Check flights"))
+            await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Check flights" }
+            await h.engine.tapOrb()
+            let sent = await h.transport.dispatched
+            let id = try XCTUnwrap(sent.first?.messageId)
+            let thread = EngineHarness.chiefBot.threadId
+            await h.transport.emit(.working(threadId: thread, runId: "run", userMessageId: id))
+            await h.clock.waitUntil {
+                if case .working("run", _) = await h.engine.currentState().phase { return true }
+                return false
+            }
+            if mode == "once" {
+                await h.engine.sendAndStop(awaitingOnly: true)
+            } else if mode == "stop" {
+                await h.engine.stopSession(signalStop: true)
+            } else {
+                let live = try XCTUnwrap(h.scribeFactory.latestSession)
+                await live.emit(.partial("And hotels"))
+                await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "And hotels" }
+            }
+            await h.transport.emit(.commentary(threadId: thread, runId: "run", userMessageId: id,
+                                              messageId: "a", text: "Checking."))
+            await h.transport.emit(.completed(threadId: thread, runId: "run", userMessageId: id, answerText: "Tuesday."))
+            await h.clock.waitUntil { !(await h.engine.currentState().isBusy) }
+            if mode == "once" {
+                await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+                await h.clock.advance(by: 0.2)
+                await h.clock.waitUntil { await h.engine.currentState().phase == .idle }
+                XCTAssertTrue(h.recorder.snapshot().contains { $0.kind == "tts:voice-chief:Tuesday." })
+            } else {
+                XCTAssertFalse(h.recorder.snapshot().contains { $0.kind == "earcon:preSpeechBeep" })
+            }
+            let state = await h.engine.currentState()
+            XCTAssertEqual(state.liveDraftText, mode == "draft" ? "And hotels" : "")
+            XCTAssertFalse(h.recorder.snapshot().contains { $0.kind == "tts:voice-chief:Checking." })
+        }
+    }
+
+    private struct IntentFixture: PlaybackIntentClassifier {
+        func playbackIntent(transcript: String, played: String?) async -> PlaybackIntent {
+            switch transcript {
+            case "I got it": return .keepSpeaking
+            case "Repeat that please": return .repeatReply
+            default: return .interrupt
+            }
+        }
+    }
+
+    func testProbeKeepsAcknowledgmentThenInterruptsForCorrectionOrRepeatsLocally() async throws {
+        for repeatIt in [false, true] {
+            let h = await EngineHarness.make(playbackClassifier: IntentFixture())
+            defer { Task { await h.engine.shutdown() } }
+            await h.engine.tapOrb()
+            await h.tts.holdPlayback()
+            await h.transport.emit(.completed(threadId: EngineHarness.chiefBot.threadId, runId: "held",
+                userMessageId: nil, answerText: "Your meeting is on Monday."))
+            await h.clock.waitUntil {
+                h.recorder.snapshot().contains { $0.kind == "earcon:preSpeechBeep" } && h.clock.pendingSleeperCount > 0
+            }
+            await h.clock.advance(by: 0.2)
+            await h.clock.waitUntil { h.recorder.snapshot().contains { $0.kind == "ttsPlay:start" } }
+            func speak(_ text: String) async throws {
+                let old = h.scribeFactory.sessionCount
+                let task = Task { await h.engine.handleBargeInSpeechConfirmed(bufferedPCM: [Data([1, 0])]) }
+                await h.clock.waitUntil { h.scribeFactory.sessionCount > old }
+                let probe = try XCTUnwrap(h.scribeFactory.latestSession)
+                await probe.setAutoEmitOnCommit(text)
+                await task.value
+            }
+            try await speak("I got it")
+            let stillPlaying = await h.engine.currentState()
+            XCTAssertEqual(stillPlaying.phase, .speaking(replyId: "reply-held"))
+            XCTAssertTrue(stillPlaying.liveDraftText.isEmpty)
+            try await speak(repeatIt ? "Repeat that please" : "Wait I meant Tuesday")
+            let result = await h.engine.currentState()
+            if repeatIt {
+                await h.clock.waitUntil { h.recorder.snapshot().filter { $0.kind == "earcon:preSpeechBeep" }.count == 2 }
+                XCTAssertEqual(result.phase, .speaking(replyId: "reply-held"))
+            } else {
+                XCTAssertTrue(result.isCapturing)
+                XCTAssertEqual(result.phase, .listening(hasDraft: false))
+            }
+            let sent = await h.transport.dispatched
+            XCTAssertTrue(sent.isEmpty)
+        }
+    }
+
+    func testRepeatAfterPlaybackReplaysLocally() async throws {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        try await playReply(h, text: "Here is your agenda")
+        let scribe = try XCTUnwrap(h.scribeFactory.latestSession)
+        await scribe.emit(.partial("Repeat"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Repeat" }
+        await h.engine.evaluateGatekeeperOnPause()
+        let state = await h.engine.currentState()
+        XCTAssertEqual(state.phase, .speaking(replyId: "reply-reply"))
+        XCTAssertTrue(state.liveDraftText.isEmpty)
+        let sent = await h.transport.dispatched
+        XCTAssertTrue(sent.isEmpty)
+    }
+
+    func testStablePreviewRemainsSeparateFromRawSend() async throws {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.tapOrb()
+        let scribe = try XCTUnwrap(h.scribeFactory.latestSession)
+        await scribe.emit(.partial("take the train"))
+        await scribe.emit(.partial("book a flight"))
+        await scribe.emit(.committed(""))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "book a flight" }
+        let first = await h.engine.currentState()
+        XCTAssertEqual(first.liveDraftPreview, "take the train")
+        await scribe.emit(.partial("book a flight"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftPreview == "book a flight" }
+        await scribe.emit(.partial("drive home"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "drive home" }
+        let last = await h.engine.currentState()
+        XCTAssertEqual(last.liveDraftPreview, "book a flight")
+        await h.engine.tapOrb()
+        let sent = await h.transport.dispatched.last?.text
+        XCTAssertTrue(sent?.contains("drive home") == true)
+        XCTAssertFalse(sent?.contains("book a flight") == true)
+    }
+
+    func testHeadphoneRepetitionIsNotCheckedForEcho() async throws {
+        let h = await EngineHarness.make(gatekeeperOutcome: .wait)
+        defer { Task { await h.engine.shutdown() } }
+        h.audioIO.needsEchoProtection = false
+        try await playReply(h, text: "Yes Andrey", interrupt: true)
+        let scribe = try XCTUnwrap(h.scribeFactory.latestSession)
+        await scribe.emit(.partial("Yes Andrey"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Yes Andrey" }
+        await h.engine.evaluateGatekeeperOnPause()
+        XCTAssertNil(h.gatekeeper.lastExcerpt)
+    }
+
+    private func playReply(_ h: EngineHarness, text: String, interrupt: Bool = false) async throws {
+        await h.engine.tapOrb()
+        await h.tts.setTimingWords(text.split(separator: " ").map(String.init))
+        if interrupt { await h.tts.holdPlayback() }
+        await h.transport.emit(.completed(threadId: EngineHarness.chiefBot.threadId, runId: "reply",
+            userMessageId: nil, answerText: text))
+        await h.clock.waitUntil {
+            h.recorder.snapshot().contains { $0.kind == "earcon:preSpeechBeep" } && h.clock.pendingSleeperCount > 0
+        }
+        await h.clock.advance(by: 0.2)
+        await h.clock.waitUntil { h.recorder.snapshot().contains { $0.kind == "ttsPlay:start" } }
+        if interrupt { await h.engine.handleBargeInSpeechConfirmed(bufferedPCM: [Data([1, 0])]) }
+        await h.clock.waitUntil {
+            let state = await h.engine.currentState()
+            return state.phase == .listening(hasDraft: false) && state.isCapturing
+        }
+    }
+
+    func testEchoDuringInterruptionAndNormalTailResetsOnlyRecognition() async throws {
+        for interrupt in [false, true] {
+            let h = await EngineHarness.make(gatekeeperOutcome: .echoOnly)
+            defer { Task { await h.engine.shutdown() } }
+            try await playReply(h, text: "Loud and clear, Andrey", interrupt: interrupt)
+            let echo = try XCTUnwrap(h.scribeFactory.latestSession)
+            await echo.emit(.partial("Loud and clear, Andrey"))
+            await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Loud and clear, Andrey" }
+            await h.engine.evaluateGatekeeperOnPause()
+            XCTAssertEqual(h.gatekeeper.lastExcerpt, "Loud and clear, Andrey")
+            let clean = await h.engine.currentState()
+            XCTAssertTrue(clean.isCapturing)
+            XCTAssertEqual(clean.liveDraftPreview, "")
+            XCTAssertEqual(clean.liveDraftText, "")
+            XCTAssertTrue(h.audioIO.isCapturing)
+            let next = try XCTUnwrap(h.scribeFactory.latestSession)
+            XCTAssertFalse(next === echo)
+            await h.clock.waitUntil { await next.started }
+            await echo.emit(.committed("Loud and clear, Andrey"))
+            await next.emit(.partial("Actual request"))
+            await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Actual request" }
+            await h.engine.tapOrb()
+            let messages = await h.transport.dispatched
+            XCTAssertEqual(messages.count, 1)
+            XCTAssertTrue(messages.first?.text.hasSuffix("Actual request") == true)
+        }
+    }
+
+    func testAndreSpellingVariantRequiresStrongEvidenceAndNoAdditionalWords() async throws {
+        let answer = "Yes, Andrey. I got your whole phrase about fighting crosstalk, including the hesitation."
+        for (transcript, outcome, expected) in [
+            ("Yes, Andre, I-", GatekeeperOutcome.echoOnly, ""),
+            ("Yes, Andre, I-", .send, "Yes, Andre, I-"),
+            ("Yes, Andre, I disagree", .echoOnly, "Yes, Andre, I disagree"),
+            ("Yes, Andre, I disagree", .mixedSend, "Yes, Andre, I disagree"),
+            ("Yes, Andre", .echoOnly, "Yes, Andre"),
+        ] {
+            let h = await EngineHarness.make(gatekeeperOutcome: outcome)
+            defer { Task { await h.engine.shutdown() } }
+            try await playReply(h, text: answer, interrupt: true)
+            let scribe = try XCTUnwrap(h.scribeFactory.latestSession)
+            await scribe.emit(.partial(transcript))
+            await h.clock.waitUntil { await h.engine.currentState().liveDraftText == transcript }
+            await h.engine.evaluateGatekeeperOnPause()
+            XCTAssertEqual(h.gatekeeper.lastExcerpt, "Yes, Andrey. I got your whole")
+            let state = await h.engine.currentState()
+            XCTAssertEqual(state.liveDraftText, expected)
+            XCTAssertTrue(state.isCapturing)
+            if outcome == .mixedSend {
+                XCTAssertEqual(state.phase, .grace)
+                await h.clock.waitUntil { h.clock.pendingSleeperCount > 0 }
+                await h.clock.advance(by: 0.8)
+                await h.clock.waitUntil { await h.transport.dispatched.count == 1 }
+                let messages = await h.transport.dispatched
+                XCTAssertEqual(messages.count, 1)
+                XCTAssertTrue(messages.first?.text.hasSuffix(transcript) == true)
+                XCTAssertTrue(messages.first?.text.contains("Ignore echoed fragments") == true)
+            } else {
+                XCTAssertEqual(state.phase, .listening(hasDraft: !expected.isEmpty))
+                await h.clock.advance(by: 0.8)
+                let messages = await h.transport.dispatched
+                XCTAssertTrue(messages.isEmpty)
+            }
+        }
+    }
+
+    func testStopOnlyCannotCloseCaptureOrDeleteUnknownSpeech() async throws {
+        let h = await EngineHarness.make(gatekeeperOutcome: .stopOnly)
+        defer { Task { await h.engine.shutdown() } }
+        try await playReply(h, text: "Hello", interrupt: true)
+        let scribe = try XCTUnwrap(h.scribeFactory.latestSession)
+        await scribe.emit(.partial("My next thought"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "My next thought" }
+        await h.engine.evaluateGatekeeperOnPause()
+        let kept = await h.engine.currentState()
+        XCTAssertEqual(kept.liveDraftText, "My next thought")
+        XCTAssertTrue(kept.isCapturing)
+        await scribe.emit(.partial("stop talking"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "stop talking" }
+        await h.engine.evaluateGatekeeperOnPause()
+        let listening = await h.engine.currentState()
+        XCTAssertEqual(listening.phase, .listening(hasDraft: false))
+        XCTAssertTrue(listening.isCapturing)
+        let next = try XCTUnwrap(h.scribeFactory.latestSession)
+        await h.clock.waitUntil { await next.started }
+        await next.emit(.partial("stop listening"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "stop listening" }
+        await h.engine.evaluateGatekeeperOnPause()
+        let partialState = await h.engine.currentState()
+        XCTAssertTrue(partialState.isCapturing)
+        await next.emit(.committed("Stop listening."))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Stop listening." }
+        await h.engine.evaluateGatekeeperOnPause()
+        let ended = await h.engine.currentState()
+        XCTAssertEqual(ended.phase, .idle)
+        XCTAssertFalse(ended.isCapturing)
+        XCTAssertEqual(h.recorder.snapshot().filter { $0.kind == "earcon:sessionStopped" }.count, 1)
+    }
+
+    func testSpeechDuringSlowFirstPacketRetainsAnswerThroughPauseAndDiscard() async throws {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.tapOrb()
+        await h.tts.delayFirstPCM()
+        await h.transport.emit(.completed(threadId: EngineHarness.chiefBot.threadId, runId: "slow",
+            userMessageId: nil, answerText: "Slow answer"))
+        await h.clock.waitUntil { await h.tts.waitingForFirstPCM }
+        await h.clock.advance(by: 0.2)
+        let scribe = try XCTUnwrap(h.scribeFactory.latestSession)
+        XCTAssertTrue(h.audioIO.isCapturing)
+        await scribe.emit(.partial("Another thought"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Another thought" }
+        await h.tts.releaseFirstPCM()
+        await h.engine.longPressOrb()
+        await h.engine.longPressOrb()
+        await h.clock.advance(by: 6)
+        XCTAssertFalse(h.recorder.snapshot().contains { $0.kind == "ttsPlay:start" })
+        await h.engine.tapOrb()
+        XCTAssertEqual(h.recorder.snapshot().filter { $0.kind == "earcon:preSpeechBeep" }.count, 1)
+        await h.clock.settleTasks()
+        await h.clock.advance(by: 0.2)
+        await h.clock.waitUntil { h.recorder.snapshot().contains { $0.kind == "ttsPlay:end" } }
+        XCTAssertEqual(h.recorder.snapshot().filter { $0.kind == "ttsPlay:start" }.count, 1)
+    }
+
+    func testRetractionRestoresWorkAndRecognitionRetryKeepsAnswer() async throws {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.tapOrb()
+        let first = try XCTUnwrap(h.scribeFactory.latestSession)
+        await first.emit(.partial("Question"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Question" }
+        await h.engine.tapOrb()
+        let next = try XCTUnwrap(h.scribeFactory.latestSession)
+        await h.clock.waitUntil { await next.started }
+        await next.emit(.partial("Uh"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Uh" }
+        await next.emit(.partial(""))
+        await h.clock.waitUntil {
+            if case .working = await h.engine.currentState().phase { return true }
+            return false
+        }
+        let before = h.scribeFactory.sessionCount
+        h.scribeFactory.failSessions(startingAt: before)
+        await next.emit(.disconnected("lost"))
+        await h.clock.waitUntil { h.scribeFactory.sessionCount >= before + 2 }
+        await h.clock.settleTasks()
+        guard case .working = await h.engine.currentState().phase else {
+            return XCTFail("Recognition retry must keep the active run alive")
+        }
+        h.scribeFactory.failSessions(startingAt: nil)
+        // The delayed replacement was already created during the outage.
+        await h.scribeFactory.latestSession?.setShouldFailStart(false)
+        await h.clock.advance(by: 1.1)
+        await h.clock.waitUntil { await h.scribeFactory.latestSession?.started == true }
+        await h.transport.emit(.completed(threadId: EngineHarness.chiefBot.threadId, runId: "held",
+            userMessageId: await h.transport.dispatched.first?.messageId, answerText: "Answer"))
+        await h.clock.waitUntil {
+            h.recorder.snapshot().contains { $0.kind == "earcon:preSpeechBeep" } && h.clock.pendingSleeperCount > 0
+        }
+        await h.clock.advance(by: 0.2)
+        await h.clock.waitUntil { h.recorder.snapshot().contains { $0.kind == "ttsPlay:end" } }
+    }
+
+    func testFalseOnsetDuringBeepReleasesHeldReplyOnce() async throws {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.tapOrb()
+        let reply = T3RunEvent.completed(threadId: EngineHarness.chiefBot.threadId,
+            runId: "one", userMessageId: nil, answerText: "Answer")
+        await h.transport.emit(reply)
+        await h.clock.waitUntil { h.recorder.snapshot().contains { $0.kind == "earcon:preSpeechBeep" } }
+        XCTAssertTrue(h.audioIO.isCapturing)
+        await h.engine.handleLocalSpeechOnset()
+        await h.transport.emit(reply)
+        await h.clock.advance(by: 0.5)
+        XCTAssertTrue(h.audioIO.isCapturing)
+        XCTAssertFalse(h.recorder.snapshot().contains { $0.kind == "ttsPlay:start" })
+        await h.clock.advance(by: 0.5)
+        XCTAssertEqual(h.recorder.snapshot().filter { $0.kind == "earcon:preSpeechBeep" }.count, 1)
+        await h.clock.advance(by: 0.2)
+        await h.clock.waitUntil { h.recorder.snapshot().contains { $0.kind == "ttsPlay:end" } }
+        let state = await h.engine.currentState()
+        XCTAssertEqual(state.currentSessionTurns.count, 1)
+        XCTAssertEqual(h.recorder.snapshot().filter { $0.kind == "ttsPlay:start" }.count, 1)
+    }
+
+    func testInterruptedAudioReportedOnNextSend() async throws {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        await h.tts.holdPlayback()
+        await h.engine.tapOrb()
+        let first = try XCTUnwrap(h.scribeFactory.latestSession)
+        await first.emit(.partial("First"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "First" }
+        await h.engine.tapOrb()
+        let id = await h.transport.dispatched.first?.messageId
+        await h.transport.emit(.completed(threadId: EngineHarness.chiefBot.threadId,
+            runId: "first", userMessageId: id, answerText: "Long answer"))
+        await h.clock.waitUntil {
+            h.recorder.snapshot().contains { $0.kind == "earcon:preSpeechBeep" } && h.clock.pendingSleeperCount > 0
+        }
+        await h.clock.advance(by: 0.2)
+        await h.clock.waitUntil { h.recorder.snapshot().contains { $0.kind == "ttsPlay:start" } }
+        await h.engine.tapOrb()
+        let interrupted = await h.engine.currentState()
+        XCTAssertEqual(interrupted.lastSpokenTurnID, "reply-first")
+        let second = try XCTUnwrap(h.scribeFactory.latestSession)
+        await second.emit(.partial("Next"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Next" }
+        await h.engine.tapOrb()
+        let body = await h.transport.dispatched.last?.text
+        XCTAssertTrue(body?.contains("heard only part") == true)
+    }
+
+    func testStopDuringAckKeepsFollowUpAndDoesNotRestartCapture() async throws {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.tapOrb()
+        let scribe = try XCTUnwrap(h.scribeFactory.latestSession)
+        await scribe.emit(.partial("Repeat"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Repeat" }
+        await h.transport.setSuspendDispatch(true)
+        let send = Task { await h.engine.tapOrb() }
+        await h.clock.waitUntil { await h.transport.isDispatchSuspended }
+        let second = try XCTUnwrap(h.scribeFactory.latestSession)
+        await second.emit(.partial("Repeat"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Repeat" }
+        await h.engine.stopSession()
+        await h.transport.releaseSuspendedDispatch()
+        await send.value
+        let state = await h.engine.currentState()
+        XCTAssertEqual(state.phase, .idle)
+        XCTAssertEqual(state.liveDraftText, "Repeat")
+        XCTAssertFalse(h.audioIO.isCapturing)
+    }
+
+    func testContinuousCaptureDuringCommitAndAck() async throws {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.tapOrb()
+        let scribe = try XCTUnwrap(h.scribeFactory.latestSession)
+        await scribe.setEmitCommitAutomatically(false)
+        await scribe.emit(.partial("First"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "First" }
+        await h.transport.setSuspendDispatch(true)
+        let baseline = h.recorder.snapshot().count
+        let send = Task { await h.engine.tapOrb() }
+        await h.clock.waitUntil { await scribe.commitCount == 1 }
+        XCTAssertTrue(h.audioIO.isCapturing)
+        await h.engine.handleLocalSpeechOnset()
+        h.audioIO.emitPCM(Data([1, 2]))
+        let beforeCommit = await scribe.chunks
+        XCTAssertTrue(beforeCommit.isEmpty)
+        await scribe.emit(.committed("First final"))
+        await h.clock.waitUntil { await h.transport.isDispatchSuspended }
+        let next = try XCTUnwrap(h.scribeFactory.latestSession)
+        XCTAssertFalse(next === scribe)
+        await h.clock.waitUntil { await next.chunks == [Data([1, 2])] }
+        let pending = await h.engine.currentState()
+        let messageID = await h.transport.attemptedDispatches.last?.messageId
+        XCTAssertEqual(pending.currentSessionTurns.map(\.fullText), ["First final"])
+        XCTAssertEqual(pending.currentSessionTurns.first?.id, messageID)
+        XCTAssertTrue(pending.liveDraftPreview.isEmpty)
+        await scribe.emit(.committed("Stale final"))
+        await next.emit(.partial("Second"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Second" }
+        let followUp = await h.engine.currentState()
+        XCTAssertEqual(followUp.currentSessionTurns, pending.currentSessionTurns)
+        XCTAssertEqual(followUp.liveDraftPreview, "Second")
+        await h.transport.releaseSuspendedDispatch()
+        await send.value
+        let state = await h.engine.currentState()
+        XCTAssertEqual(state.liveDraftText, "Second")
+        XCTAssertEqual(state.currentSessionTurns.map(\.fullText), ["First final"])
+        XCTAssertEqual(state.currentSessionTurns.first?.id, messageID)
+        XCTAssertFalse(h.recorder.snapshot().dropFirst(baseline).contains { $0.kind.hasPrefix("mic:") })
+        await h.engine.stopSession()
+        XCTAssertFalse(h.audioIO.isCapturing)
+    }
+
+    func testSteeredRunSpeaksOneCombinedAnswer() async throws {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.tapOrb()
+        let thread = EngineHarness.chiefBot.threadId
+        var last = ""
+        for phrase in ["First question", "One more detail"] {
+            await h.clock.settleTasks()
+            let scribe = try XCTUnwrap(h.scribeFactory.latestSession)
+            await scribe.emit(.partial(phrase))
+            await h.clock.waitUntil { await h.engine.currentState().liveDraftText == phrase }
+            await h.engine.tapOrb()
+            await h.clock.settleTasks()
+            let messages = await h.transport.dispatched
+            last = try XCTUnwrap(messages.last?.messageId)
+            await h.transport.emit(.working(threadId: thread, runId: "shared", userMessageId: last))
+            await h.clock.settleTasks()
+        }
+        for _ in 0..<2 {
+            await h.transport.emit(.completed(threadId: thread, runId: "shared",
+                                              userMessageId: last, answerText: "Combined reply."))
+        }
+        await h.clock.waitUntil { h.recorder.snapshot().contains { $0.kind == "earcon:preSpeechBeep" } }
+        let state = await h.engine.currentState()
+        XCTAssertEqual(state.currentSessionTurns.filter { $0.role == .assistant }.count, 1)
+        XCTAssertEqual(state.currentSessionTurns.filter { $0.role == .user }.count, 2)
+        XCTAssertFalse(state.isBusy)
+        XCTAssertEqual(h.recorder.snapshot().filter { $0.kind == "earcon:preSpeechBeep" }.count, 1)
+    }
+
+    func testScenario4b_UnheardAnswerStaysVisibleAndIsReportedOnFollowUp() async throws {
         let h = await EngineHarness.make()
         defer { Task { await h.engine.shutdown() } }
 
@@ -1006,9 +2130,7 @@ final class VoiceSessionEngineTests: XCTestCase {
         await h.engine.tapOrb()
         await h.clock.settleTasks()
 
-        // Tap orb to listen for follow-up
-        await h.engine.tapOrb()
-        await h.clock.settleTasks()
+        XCTAssertTrue(h.audioIO.isCapturing)
         let scribe2 = try XCTUnwrap(h.scribeFactory.latestSession)
         await scribe2.emit(.partial("Second question"))
         await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Second question" }
@@ -1025,17 +2147,12 @@ final class VoiceSessionEngineTests: XCTestCase {
         }
         XCTAssertFalse(h.recorder.snapshot().contains(where: { $0.kind == "earcon:preSpeechBeep" }))
 
-        // User sends follow-up -> dispatches follow-up, plays sent earcon, then plays held Answer one!
         await h.engine.tapOrb()
-        await h.clock.waitUntil {
-            h.recorder.snapshot().contains(where: { $0.kind == "earcon:preSpeechBeep" })
-                && h.clock.pendingSleeperCount > 0
-        }
-        await h.clock.advance(by: 0.2)
-        await h.clock.waitUntil {
-            h.recorder.snapshot().contains(where: { $0.kind == "tts:voice-chief:Answer one." })
-        }
-
+        await h.clock.settleTasks()
+        XCTAssertFalse(h.recorder.snapshot().contains { $0.kind == "earcon:preSpeechBeep" })
+        let messages = await h.transport.dispatched
+        XCTAssertTrue(messages.last?.text.contains("has not heard") == true)
+        XCTAssertTrue(messages.last?.text.hasSuffix("Second question") == true)
         let dispatchedCount = await h.transport.dispatched.count
         XCTAssertEqual(dispatchedCount, 2)
     }
@@ -1084,28 +2201,20 @@ final class VoiceSessionEngineTests: XCTestCase {
         XCTAssertTrue(h.recorder.snapshot().contains(where: { $0.kind == "softTick" }))
         XCTAssertFalse(h.recorder.snapshot().contains(where: { $0.kind.contains("Background chief update.") }))
 
-        // Switch back to Chief -> speaks Chief's held reply AND keeps Chief's parked draft!
+        // A parked draft still owns the mic when switching back. Keep the unread answer.
         await h.engine.selectBot(id: EngineHarness.chiefBot.id)
-        await h.clock.waitUntil {
-            h.recorder.snapshot().contains(where: { $0.kind == "earcon:preSpeechBeep" })
-                && h.clock.pendingSleeperCount > 0
-        }
         await h.clock.advance(by: 0.2)
-        await h.clock.waitUntil {
-            h.recorder.snapshot().contains(where: { $0.kind == "tts:voice-chief:Background chief update." })
-        }
-
-        XCTAssertTrue(h.recorder.snapshot().contains(where: { $0.kind == "tts:voice-chief:Background chief update." }))
+        XCTAssertFalse(h.recorder.snapshot().contains { $0.kind == "tts:voice-chief:Background chief update." })
         let backOnChief = await h.engine.currentState()
         XCTAssertEqual(backOnChief.activeBot?.id, EngineHarness.chiefBot.id)
         XCTAssertEqual(backOnChief.liveDraftText, "Draft for chief")
         let clearedPill = try XCTUnwrap(backOnChief.bots.first(where: { $0.id == EngineHarness.chiefBot.id }))
-        XCTAssertFalse(clearedPill.hasUnreadReply)
+        XCTAssertTrue(clearedPill.hasUnreadReply)
     }
 
     /// Scenario 6: Preflight reachability — Skiros reachable + T3 host unreachable ->
-    /// "Host is asleep, holding your message"; neither reachable ->
-    /// "Offline, holding your message", draft preserved.
+    /// "Agent request failed, holding your message"; neither reachable ->
+    /// "Offline", draft preserved.
     func testScenario6_PreflightReachabilityAsleepVsOfflinePreservesDraft() async throws {
         // Case A: Host asleep (Skiros reachable, T3 host unreachable)
         let asleep = await EngineHarness.make(connected: true, reachabilityStatus: .hostAsleep)
@@ -1128,7 +2237,7 @@ final class VoiceSessionEngineTests: XCTestCase {
         XCTAssertEqual(asleepState.phase, .offline(reason: .hostAsleep, hasDraft: true))
         XCTAssertEqual(asleepState.liveDraftText, "Hold this message while asleep")
         XCTAssertTrue(asleep.recorder.snapshot().contains(where: { $0.kind == "earcon:error" }))
-        XCTAssertTrue(asleep.recorder.snapshot().contains(where: { $0.kind == "narrator:Host is asleep, holding your message" }))
+        XCTAssertTrue(asleep.recorder.snapshot().contains(where: { $0.kind == "narrator:Agent request failed, holding your message" }))
 
         // Case B: Neither reachable (Offline) at session start
         let offline = await EngineHarness.make(connected: false, reachabilityStatus: .offline)
@@ -1140,7 +2249,7 @@ final class VoiceSessionEngineTests: XCTestCase {
         let offlineState = await offline.engine.currentState()
         XCTAssertEqual(offlineState.phase, .offline(reason: .networkDown, hasDraft: false))
         XCTAssertTrue(offline.recorder.snapshot().contains(where: { $0.kind == "earcon:error" }))
-        XCTAssertTrue(offline.recorder.snapshot().contains(where: { $0.kind == "narrator:Offline, holding your message" }))
+        XCTAssertTrue(offline.recorder.snapshot().contains(where: { $0.kind == "narrator:Offline" }))
 
         // Also verify HTTPReachabilityProbe classification directly!
         let skirosOnlyHTTP = StubReachabilityHTTP { url in
@@ -1184,6 +2293,7 @@ final class VoiceSessionEngineTests: XCTestCase {
         XCTAssertEqual(before45.phase, .listening(hasDraft: false))
 
         await empty.clock.advance(by: 1.0)
+        await empty.clock.waitUntil { empty.audioIO.deactivatedCount > 0 }
         let at45 = await empty.engine.currentState()
         XCTAssertEqual(at45.phase, .paused(hasDraft: false, undoDiscardDeadline: nil))
         XCTAssertTrue(empty.recorder.snapshot().contains(where: { $0.kind == "narrator:Mic off" }))
@@ -1271,6 +2381,7 @@ final class VoiceSessionEngineTests: XCTestCase {
             await h.tts.calls.last?.text == "Deploy succeeded cleanly."
         }
 
+        await h.clock.waitUntil { await h.engine.currentState().lastSpokenTurnID == "reply-run-screen-only" }
         // Verify UI state has full text (including URL without raw tags) while TTS spoke ONLY spoken text!
         let afterReply = await h.engine.currentState()
         let replyTurn = try XCTUnwrap(afterReply.currentSessionTurns.first(where: { $0.role == .assistant }))
@@ -1278,6 +2389,7 @@ final class VoiceSessionEngineTests: XCTestCase {
         XCTAssertFalse(replyTurn.fullText.contains("<screen_only>"))
         XCTAssertEqual(replyTurn.spokenText, "Deploy succeeded cleanly.")
 
+        XCTAssertEqual(afterReply.lastSpokenTurnID, replyTurn.id)
         let ttsCallsBeforeReplay = await h.tts.calls
         XCTAssertEqual(ttsCallsBeforeReplay.last?.text, "Deploy succeeded cleanly.")
 
@@ -1401,7 +2513,8 @@ final class VoiceSessionEngineTests: XCTestCase {
         let dispatched = await transport.dispatched
         XCTAssertEqual(dispatched.count, 1)
 
-        // Reply completes -> TTS speaks -> auto-listen opens REAL Scribe socket #2!
+        // Socket #2 listens while the bot works. Socket #3 listens after playback.
+        await clock.waitUntil { await wsFactory.socketCount == 2 }
         await transport.emit(.completed(
             threadId: EngineHarness.chiefBot.threadId,
             runId: "run-real-1",
@@ -1414,8 +2527,7 @@ final class VoiceSessionEngineTests: XCTestCase {
         }
         await clock.advance(by: 0.12)
 
-        // Proves #1 is dead: real Scribe socket #2 connects cleanly without CancellationError!
-        await clock.waitUntil { await wsFactory.socketCount == 2 }
+        await clock.waitUntil { await wsFactory.socketCount == 3 }
         let rawSocket2 = await wsFactory.latestSocket
         let socket2 = try XCTUnwrap(rawSocket2)
         await socket2.pushIncoming(#"{"message_type":"session_started"}"#)
@@ -1510,7 +2622,9 @@ final class VoiceSessionEngineTests: XCTestCase {
         let idleHarness = await EngineHarness.make()
         defer { Task { await idleHarness.engine.shutdown() } }
         await idleHarness.engine.tapOrb()
+        await idleHarness.clock.waitUntil { idleHarness.clock.pendingSleeperCount > 0 }
         await idleHarness.clock.advance(by: 45.0)
+        await idleHarness.clock.waitUntil { idleHarness.audioIO.deactivatedCount > 0 }
         let paused = await idleHarness.engine.currentState()
         XCTAssertEqual(paused.phase, .paused(hasDraft: false, undoDiscardDeadline: nil))
         XCTAssertTrue(
@@ -1612,6 +2726,8 @@ final class VoiceSessionEngineTests: XCTestCase {
         let offlineState = await h2.engine.currentState()
         XCTAssertEqual(offlineState.phase, .offline(reason: .hostAsleep, hasDraft: true))
         XCTAssertEqual(offlineState.liveDraftText, "Retry idempotently")
+        XCTAssertEqual(offlineState.liveDraftPreview, "Retry idempotently")
+        XCTAssertTrue(offlineState.currentSessionTurns.isEmpty)
 
         // Come back online and tap Retry -> must reuse the EXACT same (commandId, messageId)!
         h2.reachability.setStatus(.online)
@@ -1620,6 +2736,9 @@ final class VoiceSessionEngineTests: XCTestCase {
         await h2.clock.settleTasks()
 
         let attempts = seenIDs.snapshot()
+        let retried = await h2.engine.currentState()
+        XCTAssertEqual(retried.currentSessionTurns.map(\.id), [attempts[0].messageId])
+        XCTAssertTrue(retried.liveDraftText.isEmpty)
         XCTAssertEqual(attempts.count, 2)
         XCTAssertEqual(attempts[0].commandId, attempts[1].commandId)
         XCTAssertEqual(attempts[0].messageId, attempts[1].messageId)
@@ -1754,9 +2873,7 @@ final class VoiceSessionEngineTests: XCTestCase {
             ))
         }
         await h.engine.tapOrb()
-        await h.clock.waitUntil {
-            h.recorder.snapshot().contains(where: { $0.kind == "narrator:Chief is busy, I queued it" })
-        }
+        await h.clock.waitUntil { await h.transport.dispatched.count == 2 }
 
         // Run A completes while Run B is STILL queued!
         await h.transport.emit(.completed(
@@ -1766,17 +2883,13 @@ final class VoiceSessionEngineTests: XCTestCase {
             answerText: "Task A finished."
         ))
         await h.clock.waitUntil {
-            h.recorder.snapshot().contains(where: { $0.kind == "earcon:preSpeechBeep" })
-                && h.clock.pendingSleeperCount > 0
-        }
-        await h.clock.advance(by: 0.12)
-        await h.clock.waitUntil {
             if case .queued(let id, _, _) = await h.engine.currentState().phase, id == "run-B" {
                 return true
             }
             return false
         }
 
+        XCTAssertFalse(h.recorder.snapshot().contains { $0.kind == "earcon:preSpeechBeep" })
         let afterRunA = await h.engine.currentState()
         XCTAssertTrue(afterRunA.isBusy, "Bot must stay busy while Run B is still queued")
         if case .queued(let runId, _, _) = afterRunA.phase {
@@ -1785,9 +2898,9 @@ final class VoiceSessionEngineTests: XCTestCase {
             XCTFail("Expected .queued(run-B) after Run A finished speaking, got \(afterRunA.phase)")
         }
 
-        // Busy queue narrator must have been spoken exactly once for run-B!
+        // Queue progress must not leak into recognition.
         let queuedAnnouncements = h.recorder.snapshot().filter { $0.kind == "narrator:Chief is busy, I queued it" }
-        XCTAssertEqual(queuedAnnouncements.count, 1)
+        XCTAssertEqual(queuedAnnouncements.count, 0)
     }
 
     /// Finding #8: Stopped (`.idle`) session MUST NEVER speak a late-arriving reply,
@@ -1873,11 +2986,11 @@ final class VoiceSessionEngineTests: XCTestCase {
         await h.transport.setConnected(false)
         await h.transport.setShouldFailReconnect(true)
         await h.transport.emit(.disconnected(reason: "down"))
-        await h.clock.waitUntil { await h.transport.reconnectCount == 2 }
+        await h.clock.waitUntil { await h.transport.reconnectCount == 2 && h.clock.pendingSleeperCount > 0 }
         await h.clock.advance(by: 1.0)
-        await h.clock.waitUntil { await h.transport.reconnectCount == 3 }
+        await h.clock.waitUntil { await h.transport.reconnectCount == 3 && h.clock.pendingSleeperCount > 0 }
         await h.clock.advance(by: 2.0)
-        await h.clock.waitUntil { await h.transport.reconnectCount == 4 }
+        await h.clock.waitUntil { await h.transport.reconnectCount == 4 && h.clock.pendingSleeperCount > 0 }
         await h.clock.advance(by: 4.0)
         await h.clock.settleTasks()
         let afterExhausted = await h.engine.currentState()
@@ -1975,6 +3088,10 @@ final class VoiceSessionEngineTests: XCTestCase {
         let lastDispatched = await h.transport.attemptedDispatches.last
         let msg = try XCTUnwrap(lastDispatched)
 
+        let pending = await h.engine.currentState()
+        XCTAssertEqual(pending.currentSessionTurns.map(\.id), [msg.messageId])
+        XCTAssertEqual(pending.sendingMessageID, msg.messageId)
+        XCTAssertNil(pending.lastAcceptedMessageID)
         // Completion arrives BEFORE dispatch ACK resolves!
         await h.transport.emit(.completed(
             threadId: EngineHarness.chiefBot.threadId,
@@ -1986,12 +3103,17 @@ final class VoiceSessionEngineTests: XCTestCase {
             await h.engine.currentState().currentSessionTurns.contains(where: { $0.id == "reply-run-fast" })
         }
 
+        let early = await h.engine.currentState()
+        XCTAssertNil(early.sendingMessageID)
+        XCTAssertEqual(early.lastAcceptedMessageID, msg.messageId)
+        XCTAssertEqual(early.currentSessionTurns.map(\.id), [msg.messageId, "reply-run-fast"])
         // Now ACK resolves -> must NOT recreate phantom `.working` run!
         await h.transport.releaseSuspendedDispatch()
         await sendTask.value
         await h.clock.settleTasks()
 
         let state = await h.engine.currentState()
+        XCTAssertEqual(state.currentSessionTurns, early.currentSessionTurns)
         XCTAssertFalse(state.isBusy, "Already-settled messageId must not recreate a phantom working run")
         if case .working = state.phase {
             XCTFail("Already-settled messageId must not revert phase to .working")
@@ -2244,6 +3366,20 @@ final class VoiceSessionEngineTests: XCTestCase {
         XCTAssertEqual(finalDispatched[0].messageId, firstMsg)
     }
 
+    func testManualPauseStopsCaptureSilently() async throws {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.tapOrb()
+        let scribe = try XCTUnwrap(h.scribeFactory.latestSession)
+        await scribe.emit(.partial("Keep my draft"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Keep my draft" }
+        await h.engine.longPressOrb()
+        let state = await h.engine.currentState()
+        XCTAssertEqual(state.phase, .paused(hasDraft: true, undoDiscardDeadline: nil))
+        XCTAssertFalse(state.isCapturing)
+        XCTAssertFalse(h.recorder.snapshot().contains { $0.kind.hasPrefix("narrator:") })
+    }
+
     /// Astra Major #5: `stopSession()` during `"Mic off"` narrator playback in `pauseKeepingDraft`
     /// MUST NOT pop `pendingRepliesToSpeak` or restart TTS playback afterward!
     func testPassA_StopSessionDuringMicOffNeverStartsQueuedReplyPlayback() async throws {
@@ -2268,9 +3404,9 @@ final class VoiceSessionEngineTests: XCTestCase {
             await h.engine.currentState().currentSessionTurns.contains(where: { $0.id == "reply-run-queued-reply" })
         }
 
-        // Suspend narrator on `"Mic off"`, then trigger `longPressOrb()` -> `pauseKeepingDraft`.
+        // An automatic timeout announces the mic cutoff after a draft has been idle for 5 minutes.
         h.audioCues.suspendNextNarrator(matching: "Mic off")
-        let pauseTask = Task { await h.engine.longPressOrb() }
+        let pauseTask = Task { await h.clock.advance(by: 300) }
         await h.clock.waitUntil { h.audioCues.isNarratorSuspended }
 
         // User stops session while `"Mic off"` is playing!
@@ -2392,7 +3528,7 @@ final class VoiceSessionEngineTests: XCTestCase {
         await h.clock.settleTasks()
 
         let sendTask = Task { await h.engine.tapOrb() }
-        await h.clock.settleTasks()
+        await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.5) }
 
         // Advance clock by `finalCommitTimeout` (0.5 s) -> forwarder must be cancelled & dispatch must complete!
         await h.clock.advance(by: 0.6)
@@ -2531,6 +3667,7 @@ final class VoiceSessionEngineTests: XCTestCase {
         let h2 = await EngineHarness.make()
         defer { Task { await h2.engine.shutdown() } }
         await h2.engine.restorePreservedBotStates(exported)
+        await h2.engine.updateMaxWords(237)
         await h2.engine.tapOrb() // idle with draft -> starts listening preserving draft
         await h2.clock.settleTasks()
         await h2.engine.tapOrb() // sends existing draft using restored pendingDispatch IDs
@@ -2540,6 +3677,7 @@ final class VoiceSessionEngineTests: XCTestCase {
         XCTAssertEqual(h2Dispatched.count, 1)
         XCTAssertEqual(h2Dispatched[0].commandId, firstAttempts[0].commandId)
         XCTAssertEqual(h2Dispatched[0].messageId, firstAttempts[0].messageId)
+        XCTAssertEqual(h2Dispatched[0].text, firstAttempts[0].text)
 
         // 2. Unpinning the current Action Button default bot retargets to the next pinned bot.
         let unpinnedChief = BotProfile(

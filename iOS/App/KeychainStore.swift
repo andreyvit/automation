@@ -29,7 +29,7 @@ struct PendingEnrolledServerCredentials: Codable, Sendable, Equatable, CustomStr
 }
 
 final class KeychainStore: T3AuthStore, Sendable {
-    private static let service = "com.andreyvit.AutomationMobile"
+    private static let service = "com.tarantsov.automation.mobile"
     private static let dpopKeyAccount = "t3.dpop.privateKey"
     private static let credentialsAccount = "t3.session.credentials"
     private static let setupBundleAccount = "mobile.setup.bundle"

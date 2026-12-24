@@ -1,13 +1,44 @@
+import UIKit.UIGestureRecognizerSubclass
+import AVKit
 import AutomationMobileCore
 import SwiftUI
+
+struct TactileButtonStyle<S: Shape>: ButtonStyle {
+    let shape: S
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        let pressed = isEnabled && configuration.isPressed
+        configuration.label
+            .overlay {
+                shape.fill(.white.opacity(pressed ? 0.16 : 0))
+                    .allowsHitTesting(false)
+            }
+            .scaleEffect(pressed && !reduceMotion ? 0.97 : 1)
+            .animation(reduceMotion || pressed ? nil : .easeOut(duration: 0.14), value: pressed)
+            .opacity(isEnabled ? 1 : 0.4)
+    }
+}
+
+private enum Keys {
+    static let utility: CGFloat = 52
+    static let middle: CGFloat = 64
+    static let gap: CGFloat = 6
+    static let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+    static let fill = Color.white.opacity(0.12)
+    static let small = Font.system(size: 15, weight: .semibold)
+    static let primary = Font.system(size: 17, weight: .semibold)
+    static let left = UnevenRoundedRectangle(topLeadingRadius: 26, bottomTrailingRadius: 16)
+    static let right = UnevenRoundedRectangle(bottomLeadingRadius: 16, topTrailingRadius: 26)
+}
 
 /// Polished true-black `#000000` portrait car-mount voice screen.
 ///
 /// Designed for arm's-length legibility while driving:
 /// - Zero typing box anywhere on the screen.
 /// - Every interactive control meets Apple HIG 44×44pt minimum touch target sizing.
-/// - Top strip of pinned bot glass pills (accent dot, crisp active underline, coral-red urgent dot,
-///   white unread dot, pulsing busy dot, parked-draft pencil badge) plus `⋯` controls and gear buttons.
+/// - Active agent name and two-finger switcher.
 /// - Whisper-quiet status pill for 1-tap audio route switching and compact connection status.
 /// - Pinned `UrgentAlertCard` when active (automatically compacting the orb zone to preserve
 ///   transcript legibility with smooth top and bottom fades).
@@ -27,16 +58,19 @@ struct VoiceScreenView: View {
     @Bindable var appState: AppState
     @Environment(\.scenePhase) private var scenePhase
 
+    @State private var showAudio = false
     @State private var showSettings = false
-    @State private var showControlsSheet = false
+    @State private var confirmStop = false
+    @State private var showConnection = false
+    @GestureState private var stopDrag: CGFloat?
+    @State private var stopFired = false
+    @State private var stopHint: String?
+    @State private var hintTask: Task<Void, Never>?
     @State private var isSettingsSheetLive = false
-    @State private var isControlsSheetLive = false
-    @State private var pendingOpenSettingsAfterControlsDismiss = false
     @State private var activeEnrollmentConfirmation: MobileEnrollInput?
 
     @ScaledMetric(relativeTo: .title2) private var replyFontSize: CGFloat = 24
     @ScaledMetric(relativeTo: .body) private var userFontSize: CGFloat = 16
-    @ScaledMetric(relativeTo: .title3) private var draftFontSize: CGFloat = 19
     @ScaledMetric(relativeTo: .headline) private var orbLabelFontSize: CGFloat = 16
     @ScaledMetric(relativeTo: .title) private var emptyTitleFontSize: CGFloat = 30
 
@@ -52,22 +86,79 @@ struct VoiceScreenView: View {
     }
 
     private var isCoveredBySheet: Bool {
-        showSettings || showControlsSheet || isSettingsSheetLive || isControlsSheetLive || activeEnrollmentConfirmation != nil
+        showAudio || showSettings || isSettingsSheetLive || activeEnrollmentConfirmation != nil
     }
 
     private var hasActiveUrgentAlert: Bool {
         appState.activeUrgentAlert != nil
     }
 
-    private var pinnedBotPills: [BotPillState] {
-        let pinned = voiceState.bots.filter(\.bot.pinned)
-        let source = pinned.isEmpty ? voiceState.bots : pinned
-        return Array(source.prefix(3))
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @State private var agentTouches = AgentTouchGate()
+    @State private var picker: AgentPreview?
+    @State private var previousID: String?
+
+    private var agentGesturesEnabled: Bool {
+        !voiceOver && !isTimerPaused && !showSpeed && !showConnection && !confirmStop && clearDraftBot == nil
     }
 
-    private var overflowBotPills: [BotPillState] {
-        let pinnedIds = Set(pinnedBotPills.map(\.id))
-        return voiceState.bots.filter { !pinnedIds.contains($0.id) }
+    private var agentGestures: some View {
+        AgentGestureHost(gate: agentTouches, enabled: agentGesturesEnabled,
+                         ids: agents.map(\.id), active: voiceState.activeBot?.id,
+                         preview: { picker = $0 }) { destination in
+            guard agentGesturesEnabled else { return }
+            switchAgent(to: destination ?? previousID)
+        }
+        .allowsHitTesting(false)
+    }
+
+    private var agents: [BotPillState] { fixedAgents + gridAgents }
+
+    private func switchAgent(to id: String?) {
+        guard let id, id != voiceState.activeBot?.id,
+              let pill = voiceState.bots.first(where: { $0.id == id }) else { return }
+        appState.selectBot(pill.bot)
+    }
+
+    @ViewBuilder private var agentHUD: some View {
+        let ordered = agents
+        if let picker {
+            GeometryReader { geometry in
+                let layout = AgentListLayout(size: geometry.size, count: ordered.count, direct: picker.direct)
+                let start = layout.start(for: picker)
+                VStack(spacing: 0) {
+                    ForEach(ordered.dropFirst(start).prefix(layout.capacity)) { pill in
+                        let highlighted = pill.id == picker.id
+                        let accent = Color(hex: pill.bot.accentHex)
+                        HStack(spacing: 12) {
+                            Circle().fill(accent).frame(width: 14, height: 14)
+                            Text(agentName(pill.bot))
+                                .font(.system(size: 32, weight: .bold)).lineLimit(1).minimumScaleFactor(0.55)
+                            Spacer(minLength: 0)
+                            if pill.isSelected { Image(systemName: "checkmark").font(.title3.bold()) }
+                        }
+                        .padding(.horizontal, 16).frame(height: layout.row - 4).padding(.vertical, 2)
+                        .background(accent.opacity(highlighted ? 0.36 : 0), in: RoundedRectangle(cornerRadius: 16))
+                        .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(highlighted ? accent : .clear, lineWidth: 2) }
+                        .opacity(highlighted ? 1 : 0.62)
+                    }
+                }
+                .padding(10).frame(width: layout.box.width)
+                .background(.thickMaterial, in: RoundedRectangle(cornerRadius: 24))
+                .position(x: layout.box.midX, y: layout.box.midY)
+            }
+            .allowsHitTesting(false).accessibilityHidden(true)
+        }
+    }
+
+    private var fixedAgents: [BotPillState] {
+        let fixed = ["chief", "therapy"].compactMap { id in voiceState.bots.first { $0.id == id } }
+        return fixed.isEmpty ? Array(voiceState.bots.prefix(2)) : fixed
+    }
+
+    private var gridAgents: [BotPillState] {
+        let ids = Set(fixedAgents.map(\.id))
+        return voiceState.bots.filter { !ids.contains($0.id) }
     }
 
     private var latestBotTurnId: String? {
@@ -108,10 +199,6 @@ struct VoiceScreenView: View {
                     topBotStrip
                         .padding(.horizontal, 14)
                         .padding(.top, 4)
-
-                    topStatusPill
-                        .padding(.horizontal, 14)
-                        .padding(.top, 2)
 
                     if let alert = appState.activeUrgentAlert {
                         let resolvedBot = appState.setupBundle?.bots.first(where: { $0.id == alert.botId })
@@ -154,26 +241,22 @@ struct VoiceScreenView: View {
                             .frame(height: 40)
                             .allowsHitTesting(false)
                         }
-                        .overlay(alignment: .bottom) {
-                            LinearGradient(
-                                stops: [
-                                    .init(color: .clear, location: 0.0),
-                                    .init(color: .black.opacity(0.68), location: 0.58),
-                                    .init(color: .black, location: 1.0),
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                            .frame(height: 44)
-                            .allowsHitTesting(false)
-                        }
-
-                    let orbHeight = hasActiveUrgentAlert
-                        ? max(206, geometry.size.height * 0.33)
-                        : max(264, geometry.size.height * 0.45)
+                    let orbHeight = hasActiveUrgentAlert ? 148.0 : min(240, max(168, geometry.size.height * 0.25))
+                    HStack(spacing: Keys.gap) {
+                        topStatusPill
+                        speedButtons
+                        settingsButton
+                        TorchKey(gate: agentTouches)
+                    }.padding(.leading, 12).zIndex(3)
+                    voiceBar.padding(.horizontal, 12).padding(.vertical, 6)
                     orbZone(height: orbHeight, compact: hasActiveUrgentAlert)
                 }
             }
+        }
+        .background { agentGestures }
+        .overlay { agentHUD }
+        .onChange(of: voiceState.activeBot?.id) { old, new in
+            if let old, old != new { previousID = old }
         }
         .dynamicTypeSize(...DynamicTypeSize.accessibility2)
         .preferredColorScheme(.dark)
@@ -182,39 +265,47 @@ struct VoiceScreenView: View {
         #if DEBUG
         .onAppear {
             if appState.debugPresentOverflowSheet {
-                showControlsSheet = true
+                showSettings = true
             }
         }
         .onChange(of: appState.debugPresentOverflowSheet) { _, shouldShow in
             if shouldShow {
-                showControlsSheet = true
+                showSettings = true
             }
         }
         #endif
-        .sheet(isPresented: $showControlsSheet, onDismiss: {
-            isControlsSheetLive = false
-            if appState.pendingEnrollmentInput != nil {
-                pendingOpenSettingsAfterControlsDismiss = false
-                promotePendingEnrollmentIfReady()
-            } else if pendingOpenSettingsAfterControlsDismiss {
-                pendingOpenSettingsAfterControlsDismiss = false
-                showSettings = true
-            }
-        }) {
-            VoiceControlsSheet(
-                appState: appState,
-                overflowBotPills: overflowBotPills,
-                onOpenSettings: {
-                    pendingOpenSettingsAfterControlsDismiss = true
-                    showControlsSheet = false
+        .onChange(of: appState.voicePresentation) { _, command in
+            guard let command else { return }
+            if command == .close { showSettings = false; showAudio = false }
+            else if command == .audio { showAudio = !showSettings }
+            else { showSettings = true }
+            if [.close, .audio, .settings].contains(command) { appState.voicePresentation = nil }
+        }
+        .sheet(isPresented: $showAudio) {
+            NavigationStack {
+                List {
+                    Section("Quick routes") {
+                        ForEach(quickRoutes, id: \.title) { choice in
+                            Button {
+                                chooseRoute(choice)
+                                showAudio = false
+                            } label: {
+                                HStack {
+                                    Text(choice.title)
+                                    Spacer()
+                                    if choice.title == routeTitle { Image(systemName: "checkmark") }
+                                }
+                            }
+                        }
+                    }
+                    AudioDeviceControls(appState: appState)
                 }
-            )
-            .onAppear {
-                isControlsSheetLive = true
+                    .navigationTitle("Audio")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { Button("Done") { showAudio = false } }
             }
             .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
-            .presentationBackground(Color(white: 0.08))
+            .preferredColorScheme(.dark)
         }
         .sheet(isPresented: $showSettings, onDismiss: {
             isSettingsSheetLive = false
@@ -230,10 +321,8 @@ struct VoiceScreenView: View {
         }
         .onChange(of: appState.pendingEnrollmentInput) { _, incoming in
             if incoming != nil {
-                pendingOpenSettingsAfterControlsDismiss = false
-                if showSettings || showControlsSheet || isSettingsSheetLive || isControlsSheetLive {
+                if showSettings || isSettingsSheetLive {
                     showSettings = false
-                    showControlsSheet = false
                 } else {
                     promotePendingEnrollmentIfReady()
                 }
@@ -255,9 +344,7 @@ struct VoiceScreenView: View {
 
     private func promotePendingEnrollmentIfReady() {
         guard !showSettings,
-              !showControlsSheet,
-              !isSettingsSheetLive,
-              !isControlsSheetLive else {
+              !isSettingsSheetLive else {
             return
         }
         if let pending = appState.pendingEnrollmentInput, activeEnrollmentConfirmation != pending {
@@ -265,62 +352,58 @@ struct VoiceScreenView: View {
         }
     }
 
-    // MARK: - Top Bot Strip
+    // MARK: - Active agent
+
+    private func agentName(_ bot: BotProfile) -> String {
+        switch bot.id {
+        case "chief": "Chief"
+        case "automation-mobile": "Automation"
+        case "bh": "Bubblehouse"
+        default: bot.name
+        }
+    }
 
     private var topBotStrip: some View {
-        HStack(spacing: 4) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(pinnedBotPills) { pill in
-                        botPillButton(pill)
-                    }
+        let ordered = agents
+        let current = voiceState.activeBot
+        let index = ordered.firstIndex { $0.id == current?.id }
+        return HStack(spacing: 12) {
+            Text(current.map(agentName) ?? "No agent")
+                .font(.system(size: 38, weight: .bold))
+                .lineLimit(1).minimumScaleFactor(0.5)
+            if let index, ordered.count > 1 {
+                VStack(spacing: 3) {
+                    Image(systemName: "chevron.up").opacity(index > 0 ? 1 : 0.25)
+                    Image(systemName: "chevron.down").opacity(index + 1 < ordered.count ? 1 : 0.25)
                 }
-                .padding(.leading, 2)
-                .padding(.trailing, 16)
+                .font(.system(size: 15, weight: .heavy)).foregroundStyle(activeAccent)
             }
-            .mask {
-                HStack(spacing: 0) {
-                    Color.black
-                    LinearGradient(
-                        colors: [.black, .clear],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                    .frame(width: 20)
-                }
+        }
+        .frame(maxWidth: .infinity).frame(height: AgentListLayout.headerHeight)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Agent")
+        .accessibilityValue(current.map(agentName) ?? "No agent")
+        .accessibilityAdjustableAction { direction in
+            guard let index else { return }
+            let target = index + (direction == .increment ? 1 : -1)
+            if ordered.indices.contains(target) { switchAgent(to: ordered[target].id) }
+        }
+        .accessibilityActions {
+            if let previous = ordered.first(where: { $0.id == previousID }) {
+                Button("Previous agent, " + agentName(previous.bot)) { switchAgent(to: previous.id) }
             }
+        }
+    }
 
-            Button {
-                showControlsSheet = true
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.84))
-                    .frame(width: 36, height: 36)
-                    .background(Color.white.opacity(0.08), in: Circle())
-                    .overlay(
-                        Circle()
-                            .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.75)
-                    )
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Audio and bot controls")
-
+    private var settingsButton: some View {
             Button {
                 showSettings = true
             } label: {
                 ZStack(alignment: .topTrailing) {
                     Image(systemName: "gearshape.fill")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.84))
-                        .frame(width: 36, height: 36)
-                        .background(Color.white.opacity(0.08), in: Circle())
-                        .overlay(
-                            Circle()
-                                .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.75)
-                        )
+                        .font(.title3)
+                        .frame(width: Keys.utility, height: 48)
+                        .background(Keys.fill, in: Keys.shape)
 
                     if appState.healthSyncManager.isConfigured && appState.healthSyncManager.isStale {
                         Circle()
@@ -330,135 +413,282 @@ struct VoiceScreenView: View {
                                 Circle()
                                     .stroke(Color.black, lineWidth: 1.5)
                             )
-                            .offset(x: -1, y: 1)
+                            .offset(x: -5, y: 5)
                     }
                 }
                 .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TactileButtonStyle(shape: Keys.shape))
+            .contextMenu {
+                if voiceState.isCapturing {
+                    if !voiceState.liveDraftText.isEmpty {
+                        Button("Send and stop listening", systemImage: "paperplane") {
+                            Task { await appState.sendAndStop() }
+                        }
+                        Button("Discard dictation", systemImage: "trash", role: .destructive) {
+                            Task { await appState.discardCurrentDictation() }
+                        }
+                    } else if voiceState.bots.contains(where: { $0.isSelected && $0.isBusy }) {
+                        Button("Stop after reply", systemImage: "stop.circle") {
+                            Task { await appState.sendAndStop(awaitingOnly: true) }
+                        }
+                    }
+                }
+                Button("Settings", systemImage: "gearshape") { showSettings = true }
+            }
             .accessibilityLabel(
                 appState.healthSyncManager.isConfigured && appState.healthSyncManager.isStale
                     ? "Settings, health sync stale"
                     : "Settings"
             )
+
+    }
+
+    private var voiceBar: some View {
+        HStack(spacing: Keys.gap) {
+            Button {
+                if let id = voiceState.replayID { appState.replayTurn(id: id) }
+            } label: {
+                Label("Replay", systemImage: "arrow.counterclockwise")
+                    .font(Keys.primary)
+                    .lineLimit(1).minimumScaleFactor(0.75)
+                    .frame(maxWidth: .infinity, minHeight: 56)
+                    .background(Keys.fill, in: Keys.shape)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(TactileButtonStyle(shape: Keys.shape))
+            .disabled(voiceState.replayID == nil)
+            .opacity(stopDrag == nil ? 1 : 0)
+
+            Button {
+                if let id = voiceState.previousID { appState.replayTurn(id: id) }
+            } label: {
+                Group {
+                    Image(systemName: "backward.end.fill")
+
+                }
+                .frame(width: Keys.middle, height: 56)
+                .background(Keys.fill, in: Keys.shape)
+            }
+            .buttonStyle(TactileButtonStyle(shape: Keys.shape))
+            .accessibilityLabel("Previous reply")
+            .disabled(voiceState.previousID == nil)
+            .opacity(stopDrag == nil ? 1 : 0)
+            let enabled = voiceState.phase.isSessionActive || voiceState.isCapturing
+            let available = enabled && !isTimerPaused
+            Label(stopHint ?? "Stop", systemImage: "stop.fill")
+                .font(Keys.primary)
+                .lineLimit(1).minimumScaleFactor(0.75)
+                .foregroundStyle(.white)
+                .frame(width: 2 * Keys.utility + Keys.gap, height: 56)
+                .background(Color(red: 0.76, green: 0.10, blue: 0.16), in: Keys.shape)
+                .contentShape(Keys.shape)
+                .gesture(stopSwipe, isEnabled: available)
+                .opacity(enabled ? 1 : 0.4)
+                .disabled(!available)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Stop voice session")
+                .accessibilityHint("Activate to confirm.")
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { confirmStop = true }
+                .confirmationDialog("Stop voice session?", isPresented: $confirmStop, titleVisibility: .visible) {
+                    Button("Stop", role: .destructive, action: fireStop)
+                    Button("Cancel", role: .cancel) {}
+                }
+                .onChange(of: available) { _, active in
+                    if !active { clearStopFeedback() }
+                }
+                .onDisappear { clearStopFeedback() }
+        }
+        .overlay {
+            if let distance = stopDrag {
+                slideTrack(progress: stopFired ? 1 : min(1, distance / stopDistance), clearing: false)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+        }
+        .onChange(of: stopDrag == nil) { _, idle in
+            if idle { stopFired = false }
         }
     }
 
-    private func botPillButton(_ pill: BotPillState) -> some View {
-        let accent = Color(hex: pill.bot.accentHex)
-        let hasUrgentAlert = appState.unreadUrgentAlertBotIds.contains(pill.bot.id)
-        let isBackgroundBusy = !pill.isSelected && pill.isBusy
+    private func slideTrack(progress: CGFloat, clearing: Bool) -> some View {
+        GeometryReader { proxy in
+            let size = proxy.size.height - 8
+            let tint: Color = clearing ? .orange : .red
+            let travel = max(0, proxy.size.width - size - 8)
+            let position = (clearing ? progress : 1 - progress) * travel
+            ZStack(alignment: .leading) {
+                Keys.shape.fill(Color(white: 0.105))
+                    .overlay(Keys.shape.strokeBorder(tint.opacity(0.45)))
+                Keys.shape.fill(tint.opacity(0.28).gradient)
+                    .frame(width: size + 8 + travel * progress)
+                    .offset(x: clearing ? 0 : travel * (1 - progress))
+                Text(clearing ? (progress >= 1 ? "Release to clear" : "Slide right to clear") : (progress >= 1 ? "Stopping…" : "Slide left to stop"))
+                    .font(.subheadline.bold()).frame(maxWidth: .infinity)
+                    .opacity(progress >= 1 ? 1 : max(0, 1 - progress * 3))
+                RoundedRectangle(cornerRadius: 11).fill(tint.gradient)
+                    .overlay(Image(systemName: progress >= 1 ? "checkmark" : (clearing ? "chevron.right.2" : "chevron.left.2")).font(.headline.bold()))
+                    .frame(width: size, height: size)
+                    .shadow(color: tint.opacity(0.35), radius: 6)
+                    .offset(x: 4 + position)
+            }
+        }
+    }
 
-        return Button {
-            appState.selectBot(pill.bot)
-        } label: {
-            VStack(spacing: 0) {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(accent)
-                        .frame(width: 8, height: 8)
+    private let stopDistance: CGFloat = 150
 
-                    // Intentionally fixed at 15pt so all 3 pinned pills stay readable on one line in a portrait car mount.
-                    Text(pill.bot.name)
-                        .font(.system(size: 15, weight: pill.isSelected ? .semibold : .medium))
-                        .lineLimit(1)
-
-                    if hasUrgentAlert {
-                        Circle()
-                            .fill(Palette.urgentCoral)
-                            .frame(width: 7, height: 7)
-                            .shadow(color: Palette.urgentCoral.opacity(0.8), radius: 3)
-                    } else if isBackgroundBusy {
-                        BusyPillPulseDot(
-                            color: accent,
-                            paused: scenePhase != .active || isCoveredBySheet || frozenCaptureDate != nil,
-                            frozenDate: frozenCaptureDate
-                        )
-                    } else if pill.hasUnreadReply {
-                        Circle()
-                            .fill(Color.white)
-                            .frame(width: 6, height: 6)
-                    } else if pill.hasParkedDraft {
-                        Image(systemName: "pencil")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(Color.white.opacity(0.86))
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.top, 8)
-                .padding(.bottom, pill.isSelected ? 6 : 8)
-
-                if pill.isSelected {
-                    Capsule()
-                        .fill(accent)
-                        .frame(width: 28, height: 2.5)
-                        .padding(.bottom, 2)
+    private var stopSwipe: some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .global)
+            .updating($stopDrag) { value, distance, _ in
+                distance = max(0, -value.translation.width)
+            }
+            .onChanged { value in
+                checkStopSwipe(value.translation)
+            }
+            .onEnded { value in
+                guard !agentTouches.blocked else { return }
+                // A quick flick can cross the threshold in the final sample.
+                checkStopSwipe(value.translation)
+                guard !stopFired else { return }
+                hintTask?.cancel()
+                stopHint = "Swipe left"
+                hintTask = Task {
+                    try? await Task.sleep(for: .seconds(1.2))
+                    if !Task.isCancelled { stopHint = nil }
                 }
             }
-            .background(
-                pill.isSelected ? Color.white.opacity(0.13) : Color.white.opacity(0.055),
-                in: Capsule()
-            )
-            .overlay(
-                Capsule()
-                    .strokeBorder(
-                        pill.isSelected ? accent.opacity(0.45) : Color.white.opacity(0.09),
-                        lineWidth: 0.75
-                    )
-            )
-            .foregroundStyle(pill.isSelected ? Color.white : Color.white.opacity(0.68))
-            .frame(minHeight: 44)
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(pillAccessibilityLabel(pill, hasUrgentAlert: hasUrgentAlert))
     }
 
-    private func pillAccessibilityLabel(_ pill: BotPillState, hasUrgentAlert: Bool) -> String {
-        var parts = [pill.bot.name]
-        if pill.isSelected { parts.append("selected") }
-        if hasUrgentAlert { parts.append("unread urgent alert") }
-        if !pill.isSelected && pill.isBusy { parts.append("working") }
-        if pill.hasUnreadReply { parts.append("unread reply") }
-        if pill.hasParkedDraft { parts.append("draft kept") }
-        return parts.joined(separator: ", ")
+    private func checkStopSwipe(_ translation: CGSize) {
+        guard !agentTouches.blocked, !stopFired, -translation.width >= stopDistance,
+              abs(translation.height) < stopDistance / 2 else { return }
+        stopFired = true
+        fireStop()
+    }
+
+    private func clearStopFeedback() {
+        confirmStop = false
+        hintTask?.cancel()
+        stopHint = nil
+    }
+
+    private func fireStop() {
+        guard !isTimerPaused, voiceState.phase.isSessionActive || voiceState.isCapturing else { return }
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        Task { await appState.stopVoiceSession(signalStop: true) }
     }
 
     // MARK: - Whisper-Quiet Top Status Pill (44pt+ Tap Target)
 
+    @AppStorage(LiveAudioSession.speedKey) private var speedTenths = LiveAudioSession.defaultSpeedTenths
+
+    @GestureState private var speedDrag: Int?
+    @GestureState private var routeDrag: CGFloat?
+    @GestureState private var clearDrag: CGFloat?
+    @State private var showSpeed = false
+
+    private func speed(at translation: CGFloat) -> Int {
+        min(20, max(5, speedTenths - Int((translation / 16).rounded())))
+    }
+
+    private var speedButtons: some View {
+        let current = speedDrag ?? speedTenths
+        return Text("\(Double(current) / 10, specifier: "%.1f")×")
+            .font(Keys.small.monospacedDigit())
+            .frame(width: Keys.middle, height: 48)
+            .background(Keys.fill, in: Keys.shape)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                .updating($speedDrag) { event, value, _ in value = speed(at: event.translation.height) }
+                .onEnded { event in
+                    guard !agentTouches.blocked else { return }
+                    if abs(event.translation.height) < 8 { showSpeed = true }
+                    else { appState.setVoiceSpeed(speed(at: event.translation.height)) }
+                })
+            .sensoryFeedback(.selection, trigger: current)
+            .overlay(alignment: .bottom) {
+                if speedDrag != nil {
+                    VStack(spacing: 10) {
+                        Image(systemName: "chevron.up")
+                        Text("\(Double(current) / 10, specifier: "%.1f")×").font(.title2.bold().monospacedDigit())
+                        Image(systemName: "chevron.down")
+                    }.padding(14).fixedSize().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
+                        .offset(y: -56).allowsHitTesting(false)
+                }
+            }
+            .popover(isPresented: $showSpeed) {
+                VStack {
+                    Text("Playback speed · \(Double(speedTenths)/10, specifier: "%.1f")×")
+                    Slider(value: Binding(get: { Double(speedTenths) }, set: { appState.setVoiceSpeed(Int($0.rounded())) }), in: 5...20, step: 1)
+                        .accessibilityValue("\(Double(speedTenths)/10, specifier: "%.1f") times")
+                }.padding().frame(width: 260).presentationCompactAdaptation(.popover)
+            }
+            .accessibilityLabel("Playback speed")
+            .accessibilityValue("\(Double(current)/10, specifier: "%.1f") times")
+            .accessibilityAction { showSpeed = true }
+            .accessibilityAdjustableAction { direction in
+                appState.setVoiceSpeed(min(20, max(5, speedTenths + (direction == .increment ? 1 : -1))))
+            }
+    }
+
+    private var quickRoutes: [QuickAudioRoute] {
+        (appState.microphoneRoute ?? AudioRouteSnapshot(preference: .phone, availableRoutes: [.phone], activeDescription: "Phone Speaker")).quickChoices
+    }
+
+    private var routeTitle: String {
+        if frozenCaptureDate != nil && voiceState.phase.isListeningLike { return "Speaker" }
+        return appState.microphoneRoute?.compactLabel ?? "Audio"
+    }
+
+    private func chooseRoute(_ choice: QuickAudioRoute) {
+        appState.liveAudioSession.selectQuickRoute(choice)
+    }
+
+    private var routeControl: some View {
+        let choices = quickRoutes
+        let rows = choices.map(\.title) + ["Audio settings…"]
+        let hovered = routeDrag.map { Int(floor(($0 - 8) / 44)) }
+        return Text(routeTitle).font(Keys.small)
+            .lineLimit(1).minimumScaleFactor(0.7)
+            .padding(.horizontal, 10).frame(maxWidth: .infinity, minHeight: 48)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .updating($routeDrag) { event, value, _ in value = -event.location.y }
+                .onEnded { event in
+                    guard !agentTouches.blocked else { return }
+                    let index = Int(floor((-event.location.y - 8) / 44))
+                    if abs(event.translation.height) < 8 && abs(event.translation.width) < 12 { showAudio = true }
+                    else if event.location.x >= 0 && event.location.x <= 224 {
+                        if choices.indices.contains(index) { chooseRoute(choices[index]) }
+                        else if index == choices.count { showAudio = true }
+                    }
+                })
+            .overlay(alignment: .bottomLeading) {
+                if routeDrag != nil {
+                    VStack(spacing: 0) {
+                        ForEach(rows.indices.reversed(), id: \.self) { i in
+                            HStack {
+                                Text(rows[i]).lineLimit(1).minimumScaleFactor(0.75)
+                                Spacer()
+                                if rows[i] == routeTitle { Image(systemName: "checkmark") }
+                            }.padding(.horizontal, 14).frame(height: 44)
+                                .background(hovered == i ? Color.blue : .clear, in: RoundedRectangle(cornerRadius: 12))
+                        }
+                    }.frame(width: 224).fixedSize().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                        .offset(y: -56).allowsHitTesting(false)
+                }
+            }
+            .sensoryFeedback(.selection, trigger: hovered)
+            .accessibilityLabel("Audio route, " + routeTitle)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { showAudio = true }
+    }
+
     private var topStatusPill: some View {
         HStack(spacing: 0) {
-            Menu {
-                ForEach(AudioRoutePreference.allCases) { route in
-                    Button {
-                        appState.selectAudioRoute(route)
-                    } label: {
-                        if route == appState.audioRoutePreference {
-                            Label("\(route.displayName) (Active)", systemImage: "checkmark")
-                        } else {
-                            Label(route.displayName, systemImage: route.symbolName)
-                        }
-                    }
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: appState.audioRoutePreference.symbolName)
-                        .font(.system(size: 11, weight: .semibold))
-                    Text(appState.audioRoutePreference.displayName)
-                        .font(.caption.weight(.medium))
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.42))
-                }
-                .foregroundStyle(Color.white.opacity(0.76))
-                .padding(.leading, 12)
-                .padding(.trailing, 10)
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-            }
-            .accessibilityLabel("Audio route: \(appState.audioRoutePreference.displayName)")
-
+            routeControl
             Rectangle()
                 .fill(Color.white.opacity(0.14))
                 .frame(width: 1, height: 12)
@@ -466,34 +696,24 @@ struct VoiceScreenView: View {
             Button {
                 handleConnectionPillTap()
             } label: {
-                HStack(spacing: 5) {
+                HStack(spacing: 3) {
                     Circle()
                         .fill(compactConnectionColor)
                         .frame(width: 6.5, height: 6.5)
-                    Text(compactConnectionLabel)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(Color.white.opacity(0.58))
-                        .lineLimit(1)
                 }
-                .padding(.leading, 10)
-                .padding(.trailing, 12)
+                .frame(width: 44)
                 .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TactileButtonStyle(shape: Keys.shape))
+            .popover(isPresented: $showConnection) {
+                Text(compactConnectionLabel).padding()
+                    .presentationCompactAdaptation(.popover)
+            }
             .accessibilityLabel("Connection status: \(compactConnectionLabel)")
         }
-        .background(
-            Capsule()
-                .fill(Color.white.opacity(0.055))
-                .frame(height: 30)
-        )
-        .overlay(
-            Capsule()
-                .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75)
-                .frame(height: 30)
-        )
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity)
+        .background(Keys.fill, in: Keys.shape)
     }
 
     private var compactConnectionColor: Color {
@@ -536,9 +756,9 @@ struct VoiceScreenView: View {
         if appState.connectionStatus.needsRepair {
             showSettings = true
         } else if case .connected = appState.connectionStatus {
-            return
+            showConnection = true
         } else {
-            Task { await appState.connectIfPaired() }
+            Task { await appState.connectToServer() }
         }
     }
 
@@ -550,6 +770,10 @@ struct VoiceScreenView: View {
             bannerRow(text: keychainError, tint: Palette.urgentCoral, icon: "exclamationmark.triangle.fill")
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
+        } else if let error = appState.navigationError {
+            bannerRow(text: error, tint: Palette.urgentCoral, icon: "location.slash")
+                .padding(.horizontal, 16)
+                .onTapGesture { appState.navigationError = nil }
         } else if let enrollLinkError = appState.pendingEnrollmentLinkError {
             bannerRow(text: enrollLinkError, tint: Palette.urgentCoral, icon: "link.badge.plus")
                 .padding(.horizontal, 16)
@@ -604,7 +828,7 @@ struct VoiceScreenView: View {
             )
             .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TactileButtonStyle(shape: RoundedRectangle(cornerRadius: 14)))
         .accessibilityLabel("Draft discarded. Tap to undo.")
     }
 
@@ -626,23 +850,38 @@ struct VoiceScreenView: View {
 
     // MARK: - Scrollable Current-Session Transcript
 
+    @State private var transcriptPosition = ScrollPosition(edge: .bottom)
+
     private var transcriptArea: some View {
-        ScrollViewReader { proxy in
+        Group {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    if voiceState.currentSessionTurns.isEmpty && voiceState.liveDraftText.isEmpty {
+                    if voiceState.currentSessionTurns.isEmpty && voiceState.liveDraftPreview.isEmpty {
                         emptyTranscriptView
                             .padding(.top, hasActiveUrgentAlert ? 8 : 24)
                     }
 
+                    let latestUser = voiceState.liveDraftPreview.isEmpty
+                        ? voiceState.currentSessionTurns.last(where: { $0.role == .user })?.id : nil
                     ForEach(voiceState.currentSessionTurns) { turn in
                         if turn.role == .user {
-                            Text(turn.fullText)
-                                .font(.system(size: userFontSize, weight: .regular))
-                                .foregroundStyle(Color.white.opacity(0.55))
-                                .lineSpacing(3)
+                            let sending = turn.id == voiceState.sendingMessageID
+                            let sent = turn.id == voiceState.lastAcceptedMessageID && voiceState.sendingMessageID == nil
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(turn.fullText)
+                                    .font(.system(size: turn.id == latestUser ? replyFontSize : userFontSize, weight: .regular))
+                                    .foregroundStyle(Color.white.opacity(sending ? 0.78 : turn.id == latestUser ? 1 : 0.55))
+                                    .lineSpacing(4)
+                                if sending || sent {
+                                    Label(sending ? "Sending…" : "Sent", systemImage: sending ? "clock" : "checkmark")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .transition(.opacity)
+                                .padding(.top, 4)
+                                .transition(.identity)
+                                .transaction { $0.animation = nil }
                                 .id(turn.id)
                         } else {
                             botReplyRow(turn)
@@ -650,43 +889,37 @@ struct VoiceScreenView: View {
                         }
                     }
 
-                    if case .waitingForApproval = voiceState.phase, latestBotTurnId == nil {
-                        openInT3Pill(prominent: true)
-                    }
 
-                    if !voiceState.liveDraftText.isEmpty {
-                        Text(voiceState.liveDraftText)
-                            .font(.system(size: draftFontSize, weight: .medium))
+                    if !voiceState.liveDraftPreview.isEmpty {
+                        Text(voiceState.liveDraftPreview)
+                            .font(.system(size: replyFontSize, weight: .regular))
                             .foregroundStyle(Color.white)
                             .lineSpacing(4)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.top, 4)
-                            .transition(.opacity.combined(with: .move(edge: .bottom)))
+                            .transition(.identity)
+                            .transaction { $0.animation = nil }
                             .id("live-draft")
                     }
 
-                    Color.clear
-                        .frame(height: 28)
-                        .id("transcript-bottom")
                 }
                 .padding(.horizontal, 22)
-                .padding(.top, 24)
-                .padding(.bottom, 12)
+                .padding(.top, 44)
+                .padding(.bottom, 20)
             }
             .scrollIndicators(.hidden)
-            .onAppear {
-                proxy.scrollTo("transcript-bottom", anchor: .bottom)
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            .onScrollGeometryChange(for: CGSize.self) { geometry in
+                CGSize(width: geometry.containerSize.height, height: geometry.contentSize.height)
+            } action: { _, _ in
+                transcriptPosition.scrollTo(edge: .bottom)
             }
+            .scrollPosition($transcriptPosition)
             .onChange(of: voiceState.activeBot?.id) { _, _ in
-                proxy.scrollTo("transcript-bottom", anchor: .bottom)
+                transcriptPosition.scrollTo(edge: .bottom)
             }
-            .onChange(of: voiceState.currentSessionTurns.count) { _, _ in
-                withAnimation(.easeOut(duration: 0.22)) {
-                    proxy.scrollTo("transcript-bottom", anchor: .bottom)
-                }
-            }
-            .onChange(of: voiceState.liveDraftText) { _, _ in
-                proxy.scrollTo("transcript-bottom", anchor: .bottom)
+            .onChange(of: voiceState.currentSessionTurns.last?.id) { _, _ in
+                transcriptPosition.scrollTo(edge: .bottom)
             }
         }
     }
@@ -718,7 +951,7 @@ struct VoiceScreenView: View {
         case .offline:
             return "Connection unavailable"
         default:
-            return "Tap the orb below to start talking"
+            return "Tap below to start talking"
         }
     }
 
@@ -731,19 +964,12 @@ struct VoiceScreenView: View {
         }()
 
         return VStack(alignment: .leading, spacing: 6) {
-            Button {
-                appState.replayTurn(id: turn.id)
-            } label: {
-                Text(turn.fullText)
-                    .font(.system(size: replyFontSize, weight: .regular, design: .serif))
-                    .foregroundStyle(Color.white.opacity(0.96))
-                    .lineSpacing(6)
-                    .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityHint("Tap to replay this reply aloud")
+            Text((try? AttributedString(markdown: turn.fullText, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(turn.fullText))
+                .font(.system(size: replyFontSize))
+                .foregroundStyle(Color.white.opacity(0.96))
+                .tint(.cyan)
+                .lineSpacing(5)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
             if !speaking || isLatestBotTurn || isApproval {
                 HStack(spacing: 12) {
@@ -761,12 +987,9 @@ struct VoiceScreenView: View {
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(TactileButtonStyle(shape: Capsule()))
                     }
 
-                    if isLatestBotTurn || isApproval {
-                        openInT3Pill(prominent: isApproval)
-                    }
 
                     Spacer(minLength: 0)
                 }
@@ -774,90 +997,132 @@ struct VoiceScreenView: View {
         }
     }
 
-    private func openInT3Pill(prominent: Bool) -> some View {
-        Button {
-            appState.openInT3()
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "arrow.up.forward.app")
-                    .font(.system(size: 12, weight: .semibold))
-                Text("Open in T3")
-                    .font(.caption.weight(.semibold))
-            }
-            .foregroundStyle(prominent ? Color.black : Color.white.opacity(0.84))
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(
-                prominent ? Palette.approvalAmber : Color.white.opacity(0.10),
-                in: Capsule()
-            )
-            .overlay(
-                Capsule()
-                    .strokeBorder(
-                        prominent ? Palette.approvalAmber.opacity(0.95) : Color.white.opacity(0.14),
-                        lineWidth: 0.75
-                    )
-            )
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
 
     // MARK: - Bottom Giant Single Tap Zone (Orb)
 
+    private var orbHoldDuration: Double? {
+        switch voiceState.phase {
+        case .holding, .listening(true), .paused(true, nil): return 0.6
+        default: return nil
+        }
+    }
+
+    @State private var clearDraftBot: String?
+    @State private var oneShotPending = false
+
+    private var showsOneShot: Bool {
+        voiceState.canTurnMicOn || (voiceState.isCapturing && (!voiceState.liveDraftText.isEmpty || voiceState.isBusy))
+    }
+
+    private func oneShotKey(compact: Bool) -> some View {
+        let micOn = voiceState.canTurnMicOn
+        let awaiting = voiceState.liveDraftText.isEmpty
+        let shape = Keys.right
+        return Button {
+            guard !agentTouches.blocked, !oneShotPending, !isTimerPaused else { return }
+            oneShotPending = true
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            Task {
+                defer { oneShotPending = false }
+                if micOn { await appState.turnMicOn() }
+                else { await appState.sendAndStop(awaitingOnly: awaiting) }
+                try? await Task.sleep(for: .milliseconds(300))
+            }
+        } label: {
+            Label(micOn ? "Mic on" : awaiting ? "Mic off" : "Send once", systemImage: micOn ? "mic.fill" : awaiting ? "mic.slash.fill" : "1.circle")
+                .font(Keys.small)
+                .frame(width: 124, height: compact ? 44 : 48)
+                .background(activeAccent.opacity(0.27), in: shape)
+                .contentShape(shape)
+        }
+        .buttonStyle(TactileButtonStyle(shape: shape))
+        .accessibilityLabel(micOn ? "Resume listening while waiting" : awaiting ? "Mute microphone and play one reply" : "Send, mute microphone and play one reply")
+        .disabled(isTimerPaused || oneShotPending)
+    }
+
     private func orbZone(height: CGFloat, compact: Bool) -> some View {
-        let canvasSide: CGFloat = compact ? 204 : 272
-        let baseRadius: CGFloat = compact ? 62 : 84
-        let symbolSize: CGFloat = compact ? 30 : 38
-
-        return VStack(spacing: compact ? 8 : 14) {
-            Spacer(minLength: 4)
-
-            TimelineView(.animation(paused: isOrbPaused)) { context in
-                let elapsedTime: TimeInterval = (frozenCaptureDate ?? context.date).timeIntervalSinceReferenceDate
-
-                ZStack {
-                    VoiceOrbCanvas(
-                        phase: voiceState.phase,
-                        accent: activeAccent,
-                        baseRadius: baseRadius,
-                        time: elapsedTime
-                    )
-                    .frame(width: canvasSide, height: canvasSide)
-
-                    Image(systemName: orbSymbolName)
-                        .font(.system(size: symbolSize, weight: .medium))
-                        .foregroundStyle(orbSymbolColor)
-                }
-            }
-
-            VStack(spacing: 4) {
+        return VStack(spacing: compact ? 4 : 10) {
+            HStack {
+                Image(systemName: orbSymbolName).foregroundStyle(orbSymbolColor)
                 orbStateLabelView
-
-                if let subhint = orbSubhint {
-                    Text(subhint)
-                        .font(.caption)
-                        .foregroundStyle(Color.white.opacity(0.44))
-                        .multilineTextAlignment(.center)
-                }
-            }
-            .padding(.horizontal, 24)
-
-            Spacer(minLength: compact ? 6 : 12)
+            }.font(.title2)
+            if let hint = orbSubhint { Text(hint).foregroundStyle(.secondary) }
+            MicWaveform(meter: appState.liveAudioSession.micMeter,
+                        accent: activeAccent, paused: frozenCaptureDate != nil ? !voiceState.phase.isListeningLike : isTimerPaused || !voiceState.isCapturing,
+                        preview: frozenCaptureDate != nil)
+                .padding(.horizontal, 24).allowsHitTesting(false)
         }
         .frame(maxWidth: .infinity)
+        .padding(.top, (showsOneShot || !voiceState.liveDraftText.isEmpty) ? (compact ? 48 : 56) : 0)
         .frame(height: height)
+        .background {
+            TimelineView(.animation(minimumInterval: 1/24, paused: isOrbPaused)) { context in
+                let pulse = sin(context.date.timeIntervalSinceReferenceDate * 2.4)
+                RoundedRectangle(cornerRadius: 26)
+                    .fill(activeAccent.opacity(0.10 + 0.026 * pulse))
+                    .strokeBorder(activeAccent.opacity(0.32 + 0.08 * pulse))
+                    .padding(.horizontal, 12)
+            }
+        }
         .contentShape(Rectangle())
-        .onTapGesture {
-            appState.tapOrb()
+        .overlay {
+            HoldSurface(gate: agentTouches, duration: orbHoldDuration, tint: activeAccent, inset: 12, release: { _ in
+                appState.tapOrb()
+            }, fire: appState.longPressOrb)
+            .disabled(isTimerPaused)
+            .id(isTimerPaused)
         }
-        .onLongPressGesture(minimumDuration: 0.6) {
-            appState.longPressOrb()
+        .accessibilityElement(children: .ignore)
+        .accessibilityAction { appState.tapOrb() }
+        .accessibilityActions {
+            if orbHoldDuration != nil { Button("Hold") { appState.longPressOrb() } }
         }
-        .accessibilityElement(children: .combine)
         .accessibilityLabel(formattedOrbLabel)
         .accessibilityAddTraits(.isButton)
+        .overlay(alignment: .topLeading) {
+            if let bot = voiceState.activeBot, !voiceState.liveDraftText.isEmpty {
+                Label("Clear", systemImage: "trash")
+                    .font(Keys.small)
+                    .frame(width: 124, height: compact ? 44 : 48)
+                    .background(activeAccent.opacity(0.27), in: Keys.left)
+                    .contentShape(Keys.left)
+                    .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                        .updating($clearDrag) { event, value, _ in value = max(0, event.translation.width) }
+                        .onEnded { event in
+                            guard !agentTouches.blocked else { return }
+                            guard event.translation.width >= stopDistance, abs(event.translation.height) < 75 else { return }
+                            Task { await appState.clearVisibleDraft(botID: bot.id) }
+                        }, isEnabled: !isTimerPaused)
+                    .id(bot.id)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityLabel("Clear unsent dictation")
+                    .accessibilityHint("Swipe right to clear")
+                    .accessibilityAction { clearDraftBot = bot.id }
+                    .padding(.leading, 12)
+                    .confirmationDialog("Clear unsent dictation for " + bot.name + "?", isPresented: Binding(
+                    get: { clearDraftBot == bot.id }, set: { if !$0 { clearDraftBot = nil } }
+                ), titleVisibility: .visible) {
+                    Button("Clear draft", role: .destructive) {
+                        Task { await appState.clearVisibleDraft(botID: bot.id) }
+                    }
+                }
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if showsOneShot && clearDrag == nil {
+                oneShotKey(compact: compact)
+                    .padding(.trailing, 12)
+            }
+        }
+        .overlay(alignment: .top) {
+            if let distance = clearDrag {
+                slideTrack(progress: min(1, distance / stopDistance), clearing: true)
+                    .frame(height: compact ? 44 : 48).padding(.horizontal, 12)
+                    .allowsHitTesting(false).accessibilityHidden(true)
+            }
+        }
+
     }
 
     @ViewBuilder
@@ -934,12 +1199,12 @@ struct VoiceScreenView: View {
         case .working, .queued:
             return "Tap to add follow-up"
         case .waitingForApproval:
-            return "Tap to open in T3"
+            return "Approval needed on desktop"
         case .speaking:
-            return "Tap to interrupt · Hold to stop"
+            return "Tap to interrupt"
         case .paused(let hasDraft, _):
             if voiceState.canUndoDiscard {
-                return "Tap orb to restore draft"
+                return "Tap to restore draft"
             }
             return hasDraft ? "Tap to resume · Hold to discard" : "Tap to resume"
         case .offline:
@@ -978,374 +1243,546 @@ struct VoiceScreenView: View {
     }
 }
 
-// MARK: - Background Busy Pill Pulse Dot
-
-private struct BusyPillPulseDot: View {
-    let color: Color
-    let paused: Bool
-    let frozenDate: Date?
-
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 0.12, paused: paused)) { context in
-            let t = (frozenDate ?? context.date).timeIntervalSinceReferenceDate
-            let pulse = 0.45 + 0.55 * (0.5 + 0.5 * sin(t * 3.4))
-            ZStack {
-                Circle()
-                    .strokeBorder(color.opacity(pulse * 0.7), lineWidth: 1.2)
-                    .frame(width: 9, height: 9)
-                Circle()
-                    .fill(color.opacity(0.65 + pulse * 0.35))
-                    .frame(width: 4.5, height: 4.5)
-            }
-        }
-    }
-}
-
 // MARK: - OLED Voice Orb Canvas
 
-private struct VoiceOrbCanvas: View {
-    private static let approvalAmber = Color(red: 0.984, green: 0.749, blue: 0.141) // #FBBF24
-    private static let offlineSlate = Color(red: 0.557, green: 0.557, blue: 0.576) // #8E8E93
-
-    let phase: VoicePhase
+private struct MicWaveform: View {
+    let meter: MicMeter
     let accent: Color
-    let baseRadius: CGFloat
-    let time: TimeInterval
+    let paused: Bool
+    let preview: Bool
+    @State private var samples = Array(repeating: Float.zero, count: 36)
 
     var body: some View {
-        Canvas { context, size in
-            let center = CGPoint(x: size.width / 2, y: size.height / 2)
-            let scale = baseRadius / 84.0
-            let glowMax = min(size.width, size.height) * 0.49
-
-            switch phase {
-            case .idle:
-                drawGlow(context: &context, center: center, color: accent, innerOpacity: 0.34, outerRadius: glowMax * 0.88)
-                drawRing(context: &context, center: center, radius: baseRadius, color: accent.opacity(0.70), lineWidth: 2.0)
-                drawRing(context: &context, center: center, radius: baseRadius + 16 * scale, color: accent.opacity(0.18), lineWidth: 1.1)
-
-            case .listening(let hasDraft):
-                let breath = 0.5 + 0.5 * sin(time * 2.6)
-                let haloRadius = min(glowMax, baseRadius + (38 + CGFloat(breath) * 14) * scale)
-                drawGlow(context: &context, center: center, color: accent, innerOpacity: hasDraft ? 0.76 : 0.66, outerRadius: haloRadius)
-                drawRing(context: &context, center: center, radius: baseRadius + CGFloat(breath) * 6 * scale, color: accent.opacity(0.92), lineWidth: 2.4)
-                drawRing(context: &context, center: center, radius: baseRadius + (18 + CGFloat(breath) * 10) * scale, color: accent.opacity(0.32), lineWidth: 1.3)
-
-            case .holding:
-                // Keep the active bot's own accent color (calm steady double-ring glow, zero muddy orange).
-                let steady = 0.5 + 0.5 * sin(time * 1.1)
-                drawGlow(context: &context, center: center, color: accent, innerOpacity: 0.52 + steady * 0.12, outerRadius: min(glowMax, baseRadius + 40 * scale))
-                drawRing(context: &context, center: center, radius: baseRadius, color: accent.opacity(0.92), lineWidth: 2.4)
-                drawRing(context: &context, center: center, radius: baseRadius + 15 * scale, color: accent.opacity(0.45), lineWidth: 1.4)
-
-            case .grace:
-                let pulse = 0.5 + 0.5 * sin(time * 6.0)
-                drawGlow(context: &context, center: center, color: accent, innerOpacity: 0.86, outerRadius: min(glowMax, baseRadius + 34 * scale))
-                drawRing(context: &context, center: center, radius: baseRadius - 2 + CGFloat(pulse) * 3, color: Color.white.opacity(0.94), lineWidth: 2.8)
-                drawRing(context: &context, center: center, radius: baseRadius + 12 * scale, color: accent.opacity(0.68), lineWidth: 1.6)
-
-            case .working:
-                let orbitAngle = time * 1.45
-                let pulse = 0.5 + 0.5 * sin(time * 2.0)
-                drawGlow(context: &context, center: center, color: accent, innerOpacity: 0.42 + pulse * 0.14, outerRadius: min(glowMax, baseRadius + 38 * scale))
-                drawRing(context: &context, center: center, radius: baseRadius, color: accent.opacity(0.30), lineWidth: 1.6)
-                drawOrbitalArc(
-                    context: &context,
-                    center: center,
-                    radius: baseRadius + 12 * scale,
-                    startAngle: orbitAngle,
-                    sweep: .pi * 0.65,
-                    color: accent
-                )
-
-            case .queued:
-                let orbitAngle = time * 0.75
-                drawGlow(context: &context, center: center, color: accent, innerOpacity: 0.34, outerRadius: min(glowMax, baseRadius + 36 * scale))
-                drawRing(context: &context, center: center, radius: baseRadius, color: accent.opacity(0.32), lineWidth: 1.5)
-                drawRing(context: &context, center: center, radius: baseRadius + 15 * scale, color: accent.opacity(0.22), lineWidth: 1.1)
-                drawOrbitalArc(
-                    context: &context,
-                    center: center,
-                    radius: baseRadius + 15 * scale,
-                    startAngle: orbitAngle,
-                    sweep: .pi * 0.42,
-                    color: accent.opacity(0.84)
-                )
-
-            case .waitingForApproval:
-                let beacon = 0.5 + 0.5 * sin(time * 2.4)
-                let amber = Self.approvalAmber
-                drawGlow(context: &context, center: center, color: amber, innerOpacity: 0.52 + beacon * 0.20, outerRadius: min(glowMax, baseRadius + 42 * scale))
-                drawRing(context: &context, center: center, radius: baseRadius, color: amber.opacity(0.95), lineWidth: 2.6)
-                drawRing(context: &context, center: center, radius: baseRadius + (15 + CGFloat(beacon) * 8) * scale, color: amber.opacity(0.46), lineWidth: 1.5)
-
-            case .speaking:
-                drawGlow(context: &context, center: center, color: accent, innerOpacity: 0.70, outerRadius: min(glowMax, baseRadius + 44 * scale))
-                drawRing(context: &context, center: center, radius: baseRadius, color: accent.opacity(0.92), lineWidth: 2.4)
-                for waveIndex in 0..<3 {
-                    let phaseOffset = (time * 0.72 + Double(waveIndex) / 3.0).truncatingRemainder(dividingBy: 1.0)
-                    let radius = baseRadius + (8 + CGFloat(phaseOffset) * 44) * scale
-                    let opacity = max(0, (1.0 - phaseOffset) * 0.62)
-                    drawRing(
-                        context: &context,
-                        center: center,
-                        radius: radius,
-                        color: accent.opacity(opacity),
-                        lineWidth: 2.0 - CGFloat(phaseOffset) * 0.9
-                    )
+        HStack(spacing: 10) {
+            Canvas { context, size in
+                let step = size.width / CGFloat(samples.count)
+                for (i, level) in samples.enumerated() {
+                    let height = max(2, size.height * CGFloat(level))
+                    let rect = CGRect(x: CGFloat(i) * step, y: (size.height - height) / 2,
+                                      width: step * 0.62, height: height)
+                    let color = level > 0.95 ? Color.orange : accent.opacity(level > 0.05 ? 0.95 : 0.35)
+                    context.fill(Path(roundedRect: rect, cornerRadius: 2), with: .color(color))
                 }
-
-            case .paused:
-                drawGlow(context: &context, center: center, color: accent, innerOpacity: 0.20, outerRadius: min(glowMax, baseRadius + 28 * scale))
-                drawDashedRing(
-                    context: &context,
-                    center: center,
-                    radius: baseRadius,
-                    color: Color.white.opacity(0.46),
-                    lineWidth: 1.8,
-                    dash: [8, 8]
-                )
-
-            case .offline:
-                let slate = Self.offlineSlate
-                drawGlow(context: &context, center: center, color: slate, innerOpacity: 0.22, outerRadius: min(glowMax, baseRadius + 28 * scale))
-                drawDashedRing(
-                    context: &context,
-                    center: center,
-                    radius: baseRadius,
-                    color: slate.opacity(0.65),
-                    lineWidth: 1.8,
-                    dash: [6, 8]
-                )
+            }
+            .frame(width: 160, height: 30)
+            .accessibilityHidden(true)
+        }
+        .frame(maxWidth: 370)
+        .task(id: paused) {
+            if preview && !paused {
+                samples = (0..<36).map { Float(abs(sin(Double($0) * 0.37) * cos(Double($0) * 1.9))) }
+                return
+            }
+            samples = Array(repeating: 0, count: 36)
+            guard !paused else { return }
+            for await level in meter.levels() {
+                samples.removeFirst()
+                samples.append(level)
             }
         }
     }
-
-    private func drawGlow(
-        context: inout GraphicsContext,
-        center: CGPoint,
-        color: Color,
-        innerOpacity: Double,
-        outerRadius: CGFloat
-    ) {
-        let rect = CGRect(
-            x: center.x - outerRadius,
-            y: center.y - outerRadius,
-            width: outerRadius * 2,
-            height: outerRadius * 2
-        )
-        let gradient = Gradient(stops: [
-            .init(color: color.opacity(innerOpacity), location: 0.0),
-            .init(color: color.opacity(innerOpacity * 0.30), location: 0.55),
-            .init(color: .clear, location: 1.0),
-        ])
-        context.fill(
-            Path(ellipseIn: rect),
-            with: .radialGradient(gradient, center: center, startRadius: 8, endRadius: outerRadius)
-        )
-    }
-
-    private func drawRing(
-        context: inout GraphicsContext,
-        center: CGPoint,
-        radius: CGFloat,
-        color: Color,
-        lineWidth: CGFloat
-    ) {
-        let rect = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
-        context.stroke(Path(ellipseIn: rect), with: .color(color), lineWidth: lineWidth)
-    }
-
-    private func drawDashedRing(
-        context: inout GraphicsContext,
-        center: CGPoint,
-        radius: CGFloat,
-        color: Color,
-        lineWidth: CGFloat,
-        dash: [CGFloat]
-    ) {
-        let rect = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
-        context.stroke(
-            Path(ellipseIn: rect),
-            with: .color(color),
-            style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, dash: dash)
-        )
-    }
-
-    private func drawOrbitalArc(
-        context: inout GraphicsContext,
-        center: CGPoint,
-        radius: CGFloat,
-        startAngle: Double,
-        sweep: Double,
-        color: Color
-    ) {
-        var arc = Path()
-        arc.addArc(
-            center: center,
-            radius: radius,
-            startAngle: .radians(startAngle),
-            endAngle: .radians(startAngle + sweep),
-            clockwise: false
-        )
-        context.stroke(
-            arc,
-            with: .color(color.opacity(0.92)),
-            style: StrokeStyle(lineWidth: 2.8, lineCap: .round)
-        )
-
-        let headAngle = startAngle + sweep
-        let dotCenter = CGPoint(
-            x: center.x + CGFloat(cos(headAngle)) * radius,
-            y: center.y + CGFloat(sin(headAngle)) * radius
-        )
-        let dotRect = CGRect(x: dotCenter.x - 4.5, y: dotCenter.y - 4.5, width: 9, height: 9)
-        context.fill(Path(ellipseIn: dotRect), with: .color(Color.white.opacity(0.96)))
-    }
 }
 
-// MARK: - Overflow Controls Sheet (`⋯`)
-
-struct VoiceControlsSheet: View {
+struct AudioDeviceControls: View {
     @Bindable var appState: AppState
-    let overflowBotPills: [BotPillState]
-    let onOpenSettings: () -> Void
 
-    @Environment(\.dismiss) private var dismiss
+    @State private var presentingRoutes = false
+    @State private var pickerAttempt: UUID?
+    @State private var showOutputHelp = false
 
     var body: some View {
-        NavigationStack {
-            List {
-                if !overflowBotPills.isEmpty {
-                    Section("More Bots") {
-                        ForEach(overflowBotPills) { pill in
-                            Button {
-                                appState.selectBot(pill.bot)
-                                dismiss()
-                            } label: {
-                                HStack(spacing: 12) {
-                                    Circle()
-                                        .fill(Color(hex: pill.bot.accentHex))
-                                        .frame(width: 10, height: 10)
-                                    Text(pill.bot.name)
-                                        .font(.body.weight(pill.isSelected ? .semibold : .regular))
-                                        .foregroundStyle(.white)
-                                    Spacer()
-                                    if pill.isBusy {
-                                        Text("Working")
-                                            .font(.caption.weight(.medium))
-                                            .foregroundStyle(Color(hex: pill.bot.accentHex))
-                                    } else if pill.hasUnreadReply {
-                                        HStack(spacing: 5) {
-                                            Text("Unread")
-                                                .font(.caption.weight(.medium))
-                                                .foregroundStyle(Color.white.opacity(0.55))
-                                            Circle()
-                                                .fill(Color.white)
-                                                .frame(width: 6, height: 6)
-                                        }
-                                    } else if pill.hasParkedDraft {
-                                        HStack(spacing: 5) {
-                                            Text("Draft kept")
-                                                .font(.caption.weight(.medium))
-                                                .foregroundStyle(Color.white.opacity(0.55))
-                                            Image(systemName: "pencil")
-                                                .font(.system(size: 11, weight: .bold))
-                                                .foregroundStyle(Color.white.opacity(0.84))
-                                        }
-                                    }
-                                    if pill.isSelected {
-                                        Image(systemName: "checkmark")
-                                            .font(.footnote.weight(.semibold))
-                                            .foregroundStyle(Color(hex: pill.bot.accentHex))
-                                    }
-                                }
-                                .frame(minHeight: 44)
-                                .contentShape(Rectangle())
-                            }
-                        }
+        let route = appState.microphoneRoute
+        Section("Output") {
+            HStack {
+                Text(route?.activeDescription ?? "No output")
+                Spacer()
+                SystemOutputPicker(presenting: $presentingRoutes)
+                    .frame(width: 48, height: 48)
+                    .simultaneousGesture(TapGesture().onEnded {
+                        showOutputHelp = false
+                        if !presentingRoutes { pickerAttempt = UUID() }
+                    })
+                    .onChange(of: presentingRoutes) { _, _ in
+                        pickerAttempt = nil
+                        showOutputHelp = false
                     }
-                }
-
-                Section {
-                    Picker(
-                        "Audio Route",
-                        selection: Binding(
-                            get: { appState.audioRoutePreference },
-                            set: { appState.selectAudioRoute($0) }
-                        )
-                    ) {
-                        ForEach(AudioRoutePreference.allCases) { route in
-                            Text(route.displayName).tag(route)
-                        }
+                    .task(id: pickerAttempt) {
+                        guard pickerAttempt != nil else { return }
+                        do { try await Task.sleep(for: .milliseconds(750)) } catch { return }
+                        if !presentingRoutes { showOutputHelp = true }
+                        pickerAttempt = nil
                     }
-                    .pickerStyle(.segmented)
-                    .listRowBackground(Color.white.opacity(0.06))
-
-                    HStack(spacing: 8) {
-                        Image(systemName: appState.audioRoutePreference.symbolName)
-                            .foregroundStyle(.secondary)
-                        Text("Active: \(appState.activeRouteDescription)")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                } header: {
-                    Text("Audio Route")
-                }
-
-                Section {
-                    Toggle(
-                        isOn: Binding(
-                            get: { appState.voiceBargeInEnabled },
-                            set: { appState.setVoiceBargeInEnabled($0) }
-                        )
-                    ) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("Voice Barge-in")
-                            Text("Interrupt bot by speaking · Turn off if road noise false-triggers")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                } header: {
-                    Text("Interruption")
-                }
-
-                Section {
-                    Button {
-                        onOpenSettings()
-                    } label: {
-                        Label("Open Full Settings", systemImage: "gearshape")
-                            .foregroundStyle(.white)
-                            .frame(minHeight: 44)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
-                    }
-                }
+                    .background(Color.blue.opacity(presentingRoutes || pickerAttempt != nil ? 0.35 : 0.12), in: Circle())
+                    .overlay(Circle().stroke(Color.blue.opacity(presentingRoutes ? 1 : 0.4)).allowsHitTesting(false))
             }
-            .scrollContentBackground(.hidden)
-            .background(Color(white: 0.08))
-            .navigationTitle("Voice Controls")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
-                }
+            if showOutputHelp || presentingRoutes {
+                Text("If the picker didn’t open, choose an audio output in Control Center.")
+                    .font(.footnote).foregroundStyle(.secondary)
             }
         }
-        .preferredColorScheme(.dark)
+        Section {
+            Button {
+                appState.liveAudioSession.selectMicrophone(nil)
+            } label: {
+                HStack {
+                    Text("Automatic")
+                    Spacer()
+                    if route?.preferredInputID == nil { Image(systemName: "checkmark") }
+                }
+            }
+            ForEach(route?.inputs ?? [], id: \.uid) { input in
+                Button {
+                    appState.liveAudioSession.selectMicrophone(input.uid)
+                } label: {
+                    HStack {
+                        Text(input.name)
+                        Spacer()
+                        if route?.activeInput?.uid == input.uid { Text("In use").foregroundStyle(.secondary) }
+                        if route?.preferredInputID == input.uid { Image(systemName: "checkmark") }
+                    }
+                }
+            }
+        } header: {
+            Text("Microphone")
+        } footer: {
+            if route?.activeInput == nil { Text("Tap Talk to see all available microphones.") }
+        }
     }
 }
 
-extension AudioRoutePreference {
-    var symbolName: String {
-        switch self {
-        case .phone:
-            return "iphone"
-        case .car:
-            return "car.fill"
-        case .airpods:
-            return "airpodspro"
+private struct SystemOutputPicker: UIViewRepresentable {
+    @Binding var presenting: Bool
+
+    final class Coordinator: NSObject, AVRoutePickerViewDelegate {
+        @Binding var presenting: Bool
+        init(_ presenting: Binding<Bool>) { _presenting = presenting }
+        func routePickerViewWillBeginPresentingRoutes(_ routePickerView: AVRoutePickerView) { presenting = true }
+        func routePickerViewDidEndPresentingRoutes(_ routePickerView: AVRoutePickerView) { presenting = false }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator($presenting) }
+
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let picker = AVRoutePickerView()
+        picker.delegate = context.coordinator
+        picker.tintColor = .systemBlue
+        return picker
+    }
+
+    func updateUIView(_ view: AVRoutePickerView, context: Context) {}
+}
+
+/// One recognizer owns each press. Only a successful short release can become a tap.
+private struct HoldSurface: View {
+    let gate: AgentTouchGate
+    let duration: Double?
+    let tint: Color
+    var inset: CGFloat = 0
+    var engage: () -> Void = {}
+    var countdown: (() async -> Void)?
+    let release: (Double) -> Void
+    let fire: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var enabled
+    @GestureState private var pressing = false
+    @State private var consumed = false
+    @State private var start: ContinuousClock.Instant?
+
+    var body: some View {
+        Rectangle().fill(tint.opacity(pressing && !consumed ? 0.24 : 0))
+            .overlay(alignment: .bottom) {
+                if let start, pressing, let duration {
+                    TimelineView(.animation(minimumInterval: reduceMotion ? 0.1 : 1 / 30)) { _ in
+                        let fraction = min(1, start.duration(to: .now) / Duration.seconds(duration))
+                        GeometryReader { proxy in
+                            Rectangle().fill(.white.opacity(0.24))
+                                .frame(width: proxy.size.width * fraction)
+                        }
+                    }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 26))
+            .padding(.horizontal, inset)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                .updating($pressing) { _, state, _ in state = true }
+                .onChanged { event in
+                    guard !gate.blocked, enabled, !consumed else { return }
+                    if hypot(event.translation.width, event.translation.height) > 35 {
+                        consumed = true
+                        finish(cancelled: true)
+                    } else if start == nil {
+                        start = .now
+                        engage()
+                    }
+                }
+                .onEnded { event in
+                    finish(cancelled: hypot(event.translation.width, event.translation.height) > 35)
+                    consumed = false
+                })
+            .onChange(of: pressing) { _, down in
+                if !down {
+                    finish(cancelled: true)
+                    consumed = false
+                }
+            }
+            .onChange(of: duration) { _, _ in if pressing { consumed = true; start = nil } }
+            .onDisappear { start = nil }
+            .task(id: enabled && pressing ? start : nil) {
+                guard enabled, pressing, let start, let duration, !Task.isCancelled else { return }
+                do {
+                    try await Task.sleep(until: start + .seconds(duration), clock: .continuous)
+                } catch { return }
+                guard !gate.blocked, !Task.isCancelled, self.start == start, pressing, enabled,
+                      UIApplication.shared.applicationState == .active else { return }
+                consumed = true
+                self.start = nil
+                fire()
+            }
+            .task(id: start) {
+                guard let start, let countdown, enabled, !Task.isCancelled else { return }
+                await countdown()
+                do { try await Task.sleep(until: start + .seconds(1), clock: .continuous) } catch { return }
+                guard !Task.isCancelled, self.start == start else { return }
+                await countdown()
+            }
+    }
+
+    private func finish(cancelled: Bool) {
+        guard let start else { return }
+        self.start = nil
+        guard !gate.blocked, enabled, !cancelled || countdown != nil else { return }
+        release(start.duration(to: .now) / .seconds(1))
+    }
+}
+
+private struct TorchKey: View {
+    let gate: AgentTouchGate
+    @Environment(\.scenePhase) private var phase
+    @State private var lit = false
+    @State private var unavailable = false
+    private var camera: AVCaptureDevice? {
+        AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+    }
+
+    var body: some View {
+        Button {
+            guard !gate.blocked else { return }
+            guard let device = camera, device.hasTorch, device.isTorchAvailable else {
+                unavailable = true
+                return
+            }
+            do {
+                try device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
+                device.torchMode = device.torchMode == .on ? .off : .on
+                lit = device.torchMode == .on
+            } catch { unavailable = true }
+        } label: {
+            Image(systemName: lit ? "flashlight.on.fill" : "flashlight.off.fill")
+                .font(.title3)
+                .foregroundStyle(lit ? Color.black : Color.white)
+                .frame(width: Keys.utility, height: 48)
+                .background(lit ? Color.yellow : Keys.fill, in: Keys.shape)
+                .padding(.trailing, 12)
+                .contentShape(Rectangle())
         }
+        .buttonStyle(TactileButtonStyle(shape: Keys.shape))
+        .accessibilityLabel("Flashlight")
+        .accessibilityValue(lit ? "On" : "Off")
+        .sensoryFeedback(.selection, trigger: lit)
+        .onChange(of: phase, initial: true) { _, state in
+            if state == .active { lit = camera?.torchMode == .on }
+        }
+        .alert("Flashlight unavailable", isPresented: $unavailable) { Button("OK") {} }
+    }
+}
+
+// SwiftUI may end an already-started drag after UIKit cancels its touches.
+// Keep the veto through both lifts, until the next independent touch begins.
+@MainActor private final class AgentTouchGate {
+    var blocked = false
+}
+
+private struct AgentPreview {
+    var id: String?
+    var direct: Bool
+    var first: Int
+}
+
+private struct AgentListLayout {
+    static let headerHeight: CGFloat = 58
+    let box: CGRect
+    let capacity: Int
+    let row: CGFloat
+
+    init(size: CGSize, count: Int, direct: Bool) {
+        total = count
+        let top: CGFloat = direct ? Self.headerHeight + 8 : 8
+        let available = max(44, size.height - top - 28)
+        row = min(68, max(44, floor(available / CGFloat(max(count, 1)))))
+        capacity = max(1, min(count, Int(available / row)))
+        let height = CGFloat(capacity) * row + 20
+        let width = min(360, max(0, size.width - 32))
+        box = CGRect(x: (size.width - width) / 2, y: direct ? top : (size.height - height) / 2,
+                     width: width, height: height)
+    }
+
+    func start(for preview: AgentPreview) -> Int { min(max(0, preview.first), maxStart) }
+    var maxStart: Int { total - capacity }
+    private var total: Int
+
+    func hit(_ point: CGPoint) -> Int? {
+        guard box.insetBy(dx: 10, dy: 10).contains(point) else { return nil }
+        return Int((point.y - box.minY - 10) / row)
+    }
+}
+
+private struct AgentScrub {
+    let origin: Int
+    let count: Int
+    var offset = 0
+
+    mutating func move(down distance: CGFloat) -> Int {
+        // Cross halfway to the next row, with 4pt of hysteresis on either side.
+        while origin + offset < count - 1 && distance >= CGFloat(offset) * 44 + 26 { offset += 1 }
+        while origin + offset > 0 && distance <= CGFloat(offset) * 44 - 26 { offset -= 1 }
+        return origin + offset
+    }
+}
+
+private struct AgentGestureHost: UIViewRepresentable {
+    let gate: AgentTouchGate
+    let enabled: Bool
+    let ids: [String]
+    let active: String?
+    let preview: (AgentPreview?) -> Void
+    let commit: (String?) -> Void
+
+    final class Anchor: UIView {
+        let recognizer = AgentRecognizer(target: nil, action: nil)
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            recognizer.view?.removeGestureRecognizer(recognizer)
+            window?.addGestureRecognizer(recognizer)
+        }
+    }
+
+    func makeUIView(context: Context) -> Anchor {
+        let anchor = Anchor()
+        anchor.recognizer.anchor = anchor
+        anchor.recognizer.delaysTouchesBegan = false
+        anchor.recognizer.delaysTouchesEnded = false
+        anchor.recognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        return anchor
+    }
+
+    func updateUIView(_ anchor: Anchor, context: Context) {
+        let recognizer = anchor.recognizer
+        let old = recognizer.host
+        recognizer.host = self
+        if !enabled || ids != old?.ids || active != old?.active {
+            recognizer.invalidateSequence()
+        }
+        recognizer.isEnabled = enabled
+        if !enabled { gate.blocked = false }
+    }
+
+    static func dismantleUIView(_ anchor: Anchor, coordinator: ()) {
+        let recognizer = anchor.recognizer
+        recognizer.view?.removeGestureRecognizer(recognizer)
+        recognizer.host = nil
+    }
+}
+
+private final class AgentRecognizer: UIGestureRecognizer {
+    weak var anchor: UIView?
+    var host: AgentGestureHost?
+    private var fingers: [UITouch: CGPoint] = [:]
+    private var scrub: AgentScrub?
+    private var firstDown = 0.0
+    private var lastTap: (time: Double, center: CGPoint)?
+    private var center = CGPoint.zero
+    private var tapPossible = false
+    private var lifted = false
+    private var direct = false
+    private var first = 0
+    private var hovered: Int?
+    private var edgeTask: Task<Void, Never>?
+    private var edge = 0
+    private let feedback = UISelectionFeedbackGenerator()
+
+    // A zero-distance orb or slider drag can already be tracking finger one.
+    override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool { false }
+
+    func invalidateSequence() {
+        lastTap = nil
+        if scrub != nil || direct {
+            endDirect()
+            scrub = nil
+            DispatchQueue.main.async { [weak self] in self?.host?.preview(nil) }
+        }
+        if !fingers.isEmpty { state = state == .possible ? .failed : .cancelled }
+    }
+
+    override func reset() {
+        super.reset()
+        fingers.removeAll()
+        lifted = false
+        if scrub != nil || direct { host?.preview(nil) }
+        endDirect()
+        scrub = nil
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let host, let anchor, let window = anchor.window,
+              window.rootViewController?.presentedViewController == nil,
+              touches.allSatisfy({ anchor.bounds.contains($0.location(in: anchor)) }) else {
+            if fingers.isEmpty { state = .failed }
+            invalidateSequence()
+            return
+        }
+        if fingers.isEmpty {
+            host.gate.blocked = false
+            firstDown = event.timestamp
+        }
+        for touch in touches { fingers[touch] = touch.location(in: window) }
+        if fingers.count == 1, let touch = touches.first,
+           touch.location(in: anchor).y <= AgentListLayout.headerHeight + 4 {
+            direct = true
+            host.gate.blocked = true
+            state = .began
+            host.preview(AgentPreview(id: nil, direct: true, first: 0))
+            feedback.prepare()
+            return
+        }
+        guard fingers.count >= 2 else { return }
+        host.gate.blocked = true
+        guard !lifted, fingers.count == 2, let origin = host.ids.firstIndex(where: { $0 == host.active }) else {
+            invalidateSequence()
+            return
+        }
+        if direct { endDirect() } else { state = .began }
+        center = CGPoint(x: fingers.values.reduce(0) { $0 + $1.x / 2 },
+                         y: fingers.values.reduce(0) { $0 + $1.y / 2 })
+        tapPossible = event.timestamp - firstDown <= 0.16
+        for (touch, start) in fingers {
+            let point = touch.location(in: window)
+            if hypot(point.x - start.x, point.y - start.y) > 14 { tapPossible = false }
+            fingers[touch] = point
+        }
+        scrub = AgentScrub(origin: origin, count: host.ids.count)
+        previewRelative(origin)
+        feedback.prepare()
+    }
+
+    private func previewRelative(_ index: Int) {
+        guard let host, let anchor else { return }
+        let layout = AgentListLayout(size: anchor.bounds.size, count: host.ids.count, direct: false)
+        host.preview(AgentPreview(id: host.ids[index], direct: false, first: index - layout.capacity / 2))
+    }
+
+    private func endDirect() {
+        edgeTask?.cancel()
+        edgeTask = nil
+        edge = 0
+        first = 0
+        hovered = nil
+        direct = false
+    }
+
+    private func trackTitle(_ touch: UITouch) {
+        guard let host, let anchor else { return }
+        let layout = AgentListLayout(size: anchor.bounds.size, count: host.ids.count, direct: true)
+        first = min(first, layout.maxStart)
+        let point = touch.location(in: anchor)
+        let index = layout.hit(point).map { first + $0 }
+        if index != hovered {
+            hovered = index
+            host.preview(AgentPreview(id: index.map { host.ids[$0] }, direct: true, first: first))
+            if index != nil { feedback.selectionChanged() }
+        }
+        let direction = index == nil ? 0 :
+            point.y < layout.box.minY + 28 && first > 0 ? -1 :
+            point.y > layout.box.maxY - 28 && first < layout.maxStart ? 1 : 0
+        guard direction != edge else { return }
+        edge = direction
+        edgeTask?.cancel()
+        guard direction != 0 else { return }
+        edgeTask = Task { @MainActor [weak self, weak touch] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+                guard let self, let touch, self.direct else { return }
+                self.first += direction
+                self.trackTitle(touch)
+            }
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        if direct, let touch = touches.first { trackTitle(touch); return }
+        guard let host, var drag = scrub, !lifted else { return }
+        var distance: CGFloat = 0
+        for (touch, start) in fingers {
+            let point = touch.location(in: view)
+            if hypot(point.x - start.x, point.y - start.y) > 14 { tapPossible = false }
+            distance += (point.y - start.y) / 2
+        }
+        let before = drag.offset
+        let index = drag.move(down: distance)
+        scrub = drag
+        if abs(distance) >= 14 { tapPossible = false }
+        if before != drag.offset {
+            previewRelative(index)
+            feedback.selectionChanged()
+            feedback.prepare()
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        if direct, let host, let touch = touches.first {
+            trackTitle(touch)
+            let target = hovered
+            endDirect()
+            lastTap = nil
+            host.preview(nil)
+            state = .ended
+            if let target, UIApplication.shared.applicationState == .active, !UIAccessibility.isVoiceOverRunning {
+                host.commit(host.ids[target])
+            }
+            return
+        }
+        guard let host, scrub != nil else {
+            lastTap = nil
+            state = .failed
+            return
+        }
+        touchesMoved(touches, with: event)
+        lifted = true
+        for touch in touches { fingers.removeValue(forKey: touch) }
+        guard fingers.isEmpty, let drag = scrub else { return }
+        scrub = nil
+        host.preview(nil)
+        state = .ended
+        let previous = lastTap
+        lastTap = nil
+        guard UIApplication.shared.applicationState == .active, !UIAccessibility.isVoiceOverRunning else { return }
+        if drag.offset != 0 {
+            host.commit(host.ids[drag.origin + drag.offset])
+        } else if tapPossible && event.timestamp - firstDown <= 0.28 {
+            if let previous, firstDown - previous.time <= 0.35,
+               hypot(center.x - previous.center.x, center.y - previous.center.y) <= 70 {
+                host.commit(nil)
+            } else {
+                lastTap = (event.timestamp, center)
+            }
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        lastTap = nil
+        state = .cancelled
     }
 }

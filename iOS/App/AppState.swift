@@ -1,3 +1,5 @@
+import ActivityKit
+import AVFAudio
 import AutomationMobileCore
 import Foundation
 import Observation
@@ -25,7 +27,7 @@ enum T3ConnectionStatus: Equatable {
         case .connected(let label):
             return "Connected · \(label)"
         case .authExpired:
-            return "Pairing expired · Re-pair T3"
+            return "Re-enroll with Automation Server"
         case .error(let message):
             return message
         }
@@ -55,7 +57,7 @@ enum T3ConnectionStatus: Equatable {
 @MainActor
 @Observable
 final class AppState {
-    private static let logger = Logger(subsystem: "com.andreyvit.AutomationMobile", category: "AppState")
+    private static let logger = Logger(subsystem: "com.tarantsov.automation.mobile", category: "AppState")
 
     private enum DefaultsKey {
         static let onboardingCompleted = "mobile.onboardingCompleted"
@@ -68,17 +70,16 @@ final class AppState {
     }
 
     let keychain: KeychainStore
-    let auth: T3DPoPAuth
-    let t3Client: T3PairedClient
+    private(set) var botClient: MobileBotTransport?
     let healthSyncManager: HealthSyncManager
     let pushRegistrationManager: PushRegistrationManager
     let liveAudioSession: LiveAudioSession
     let audioCuePlayer: AudioCuePlayer
 
     var setupBundle: SetupBundle?
-    var credentials: T3SessionCredentials?
     var selectedBotId: String?
     var connectionStatus: T3ConnectionStatus = .disconnected
+    var navigationError: String?
     var keychainError: String?
     var onboardingCompleted: Bool
     var isEnrolling: Bool = false
@@ -97,6 +98,7 @@ final class AppState {
     var defaultAudioRoutePreference: AudioRoutePreference
     var audioRoutePreference: AudioRoutePreference
     var availableAudioRoutes: [AudioRoutePreference]
+    var microphoneRoute: AudioRouteSnapshot?
     var activeRouteDescription: String
     var voiceBargeInEnabled: Bool
     #if DEBUG
@@ -104,16 +106,12 @@ final class AppState {
     var debugPresentOverflowSheet: Bool = false
     var isDebugFixtureMode: Bool = false
     #endif
-    private var selectionGeneration: UInt64 = 0
-    private var disconnectGeneration: UInt64 = 0
     private var configMutationGeneration: UInt64 = 0
     private var activeEnrollOpID: UInt64 = 0
     private var activeSyncOpID: UInt64 = 0
     private var voiceEngineRebuildGeneration: UInt64 = 0
     private var pendingVoiceEngineRebuild: Bool = false
     private var installedVoiceEngineBundle: SetupBundle?
-    private var activeSubscriptionTask: Task<Void, Never>?
-    private var inFlightConnectTask: Task<Void, Never>?
 
     var maxWords: Int {
         didSet {
@@ -132,15 +130,17 @@ final class AppState {
     }
 
     private var voiceEngine: VoiceSessionEngine?
+    private var walk: Activity<WalkAttributes>?
+    private var startingWalk = false
+    private var lastWalkState: WalkAttributes.ContentState?
+    private var walkObserver: Task<Void, Never>?
     private var voiceStateTask: Task<Void, Never>?
     private var eventListenerTask: Task<Void, Never>?
     private var batteryObserver: NSObjectProtocol?
 
     init(keychain: KeychainStore = KeychainStore()) {
+        VoiceDiagnostics.record("launch")
         self.keychain = keychain
-        let authActor = T3DPoPAuth(store: keychain)
-        self.auth = authActor
-        self.t3Client = T3PairedClient(auth: authActor)
         let healthManager = HealthSyncManager()
         self.healthSyncManager = healthManager
         let pushManager = PushRegistrationManager(keychain: keychain)
@@ -160,6 +160,7 @@ final class AppState {
         let initialRouteSnapshot = audioSession.currentRouteSnapshot()
         self.availableAudioRoutes = initialRouteSnapshot.availableRoutes
         self.activeRouteDescription = initialRouteSnapshot.activeDescription
+        self.microphoneRoute = initialRouteSnapshot
         self.voiceBargeInEnabled = savedBargeIn
 
         var loadErrors: [String] = []
@@ -173,16 +174,7 @@ final class AppState {
             loadErrors.append("Setup bundle load failed: \(error.localizedDescription)")
         }
 
-        let storedCredentials: T3SessionCredentials?
-        do {
-            storedCredentials = try keychain.loadCredentials()
-        } catch {
-            storedCredentials = nil
-            loadErrors.append("T3 session load failed: \(error.localizedDescription)")
-        }
-
         self.setupBundle = storedBundle
-        self.credentials = storedCredentials
 
         do {
             if let loadedPending = try keychain.loadPendingEnrollment() {
@@ -216,9 +208,6 @@ final class AppState {
         if !loadErrors.isEmpty {
             self.keychainError = loadErrors.joined(separator: " ")
         }
-        if let storedCredentials {
-            self.connectionStatus = .paired(label: storedCredentials.environmentLabel)
-        }
 
         if let storedBundle {
             healthManager.configure(
@@ -234,7 +223,7 @@ final class AppState {
         pushManager.registerNotificationCategories()
 
         let savedCompleted = defaults.bool(forKey: DefaultsKey.onboardingCompleted)
-        self.onboardingCompleted = savedCompleted && storedBundle != nil && storedCredentials != nil
+        self.onboardingCompleted = savedCompleted && storedBundle != nil
 
         let savedMaxWords = defaults.integer(forKey: DefaultsKey.maxWords)
         self.maxWords = savedMaxWords > 0 ? savedMaxWords : (storedBundle?.maxWords ?? SetupBundle.defaultMaxWords)
@@ -266,9 +255,6 @@ final class AppState {
     init(debugFixturePlaceholder: Bool) {
         let keychain = KeychainStore()
         self.keychain = keychain
-        let authActor = T3DPoPAuth(store: keychain)
-        self.auth = authActor
-        self.t3Client = T3PairedClient(auth: authActor)
         self.healthSyncManager = HealthSyncManager()
         self.pushRegistrationManager = PushRegistrationManager(debugPreview: true)
         let audioSession = LiveAudioSession(initialRoutePreference: .phone)
@@ -291,7 +277,7 @@ final class AppState {
         #if DEBUG
         if isDebugFixtureMode { return false }
         #endif
-        return !onboardingCompleted || setupBundle == nil || credentials == nil
+        return !onboardingCompleted || setupBundle == nil
     }
 
     var selectedBot: BotProfile? {
@@ -365,11 +351,68 @@ final class AppState {
         Task { await voiceEngine?.replayTurn(id: id) }
     }
 
-    func stopVoiceSession() async {
-        await voiceEngine?.stopSession(preserveDraft: true)
+    var voicePresentation: VoiceCommand?
+
+    private func performVoiceCommand(_ command: VoiceCommand) async {
+        switch command {
+        case .help, .settings, .close, .audio, .setup, .discardEnrollment, .importBundle, .onboarding: voicePresentation = command
+        case .defaultRoute(let route): setDefaultAudioRoute(route)
+        case .reconnect: await connectToServer()
+        case .retryConfig:
+            if pendingEnrolledCredentials != nil && !isEnrolling {
+                do { _ = try await retryPendingEnrollmentConfigDownload() }
+                catch { voicePresentation = .settings }
+            }
+        case .faster: setVoiceSpeed(currentSpeed + 1)
+        case .slower: setVoiceSpeed(currentSpeed - 1)
+        case .speed(let value): setVoiceSpeed(value)
+        case .length(let value): maxWords = value
+        case .interrupt(let enabled): setVoiceBargeInEnabled(enabled)
+        case .screen(let enabled): keepScreenOnWhileCharging = enabled
+        case .output(let preference): selectAudioRoute(preference)
+        case .mic(let kind):
+            if let kind {
+                guard let input = microphoneRoute?.inputs.first(where: { $0.kind == kind }) else {
+                    voicePresentation = .audio
+                    return
+                }
+                liveAudioSession.selectMicrophone(input.uid)
+            } else { liveAudioSession.selectMicrophone(nil) }
+        case .sync: if !isSyncingConfig { _ = await syncConfigFromServer() }
+        case .health:
+            if healthSyncManager.isConfigured && !healthSyncManager.isSyncing {
+                _ = await healthSyncManager.syncNow(reason: "manual_settings", allowRetryAfterPermanentError: true)
+            }
+        case .push:
+            guard !pushRegistrationManager.isRegistering else { return }
+            await pushRegistrationManager.registerForRemoteNotificationsIfAuthorized()
+            await pushRegistrationManager.uploadTokenIfNeeded(force: true)
+        case .readAlert: readActiveUrgentAlertAloud()
+        case .dismissAlert: dismissActiveUrgentAlert()
+        case .stop, .agent, .replay, .previous, .pause, .discardDictation, .sendAndStop, .stopAfterReply: break // Handled by the engine.
+        }
+    }
+
+    func clearVisibleDraft(botID: String) async {
+        await voiceEngine?.clearVisibleDraft(botID: botID)
+    }
+
+    func discardCurrentDictation() async {
+        await voiceEngine?.discardCurrentDictation()
+    }
+
+    func turnMicOn() async { await voiceEngine?.turnMicOn() }
+
+    func sendAndStop(awaitingOnly: Bool = false) async {
+        await voiceEngine?.sendAndStop(awaitingOnly: awaitingOnly)
+    }
+
+    func stopVoiceSession(signalStop: Bool = false) async {
+        await voiceEngine?.stopSession(preserveDraft: true, signalStop: signalStop)
     }
 
     func selectAudioRoute(_ preference: AudioRoutePreference) {
+        VoiceDiagnostics.record("route", preference.rawValue)
         audioRoutePreference = preference
         liveAudioSession.selectRouteOverride(preference)
         let snapshot = liveAudioSession.currentRouteSnapshot()
@@ -382,6 +425,7 @@ final class AppState {
         UserDefaults.standard.set(preference.rawValue, forKey: DefaultsKey.audioRoutePreference)
         liveAudioSession.setDefaultRoutePreference(preference)
         let snapshot = liveAudioSession.currentRouteSnapshot()
+        microphoneRoute = snapshot
         audioRoutePreference = snapshot.preference
         availableAudioRoutes = snapshot.availableRoutes
         activeRouteDescription = snapshot.activeDescription
@@ -393,33 +437,7 @@ final class AppState {
         Task { await voiceEngine?.setBargeInEnabled(enabled) }
     }
 
-    func openInT3(threadId: String? = nil) {
-        let targetThreadId = threadId ?? voiceState.openInT3ThreadId ?? selectedBot?.threadId
-        let matchedBot = targetThreadId.flatMap { id in
-            setupBundle?.bots.first(where: { $0.threadId == id })
-        } ?? selectedBot
-        let rawEnvId = matchedBot?.environmentId.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let targetEnvironmentId = rawEnvId.isEmpty ? credentials?.environmentId : rawEnvId
-
-        if let baseURL = credentials?.baseURL ?? setupBundle?.t3OriginURL {
-            var url = baseURL
-            if let targetEnvironmentId, !targetEnvironmentId.isEmpty,
-               let targetThreadId, !targetThreadId.isEmpty {
-                url = baseURL
-                    .appendingPathComponent("threads")
-                    .appendingPathComponent(targetEnvironmentId)
-                    .appendingPathComponent(targetThreadId)
-            } else if let targetThreadId, !targetThreadId.isEmpty {
-                url = baseURL
-                    .appendingPathComponent("threads")
-                    .appendingPathComponent(targetThreadId)
-            }
-            UIApplication.shared.open(url)
-        }
-        Task { await voiceEngine?.acknowledgeOpenInT3() }
-    }
-
-    // MARK: - Config, Enrollment, Pairing & Lifecycle
+    // MARK: - Config, Enrollment & Lifecycle
 
     @discardableResult
     func importSetupBundle(jsonText: String) throws -> SetupBundle {
@@ -705,7 +723,7 @@ final class AppState {
             needsEngineRebuild =
                 installedBundle.elevenLabsKey != bundle.elevenLabsKey
                 || installedBundle.jevKey != bundle.jevKey
-                || installedBundle.t3BaseURL != bundle.t3BaseURL
+                || installedBundle.skirosToken != bundle.skirosToken
                 || installedBundle.skirosBaseURL != bundle.skirosBaseURL
                 || hasRoutingChange
         } else {
@@ -715,7 +733,7 @@ final class AppState {
         if !needsEngineRebuild {
             pendingVoiceEngineRebuild = false
             if installedBundle?.bots != bundle.bots, let engine = voiceEngine {
-                let updatedBots = bundle.bots
+                let updatedBots = bundle.mobileBots
                 installedVoiceEngineBundle = bundle
                 Task { await engine.updateBots(updatedBots) }
             } else {
@@ -765,47 +783,6 @@ final class AppState {
         WidgetCenter.shared.reloadAllTimelines()
     }
 
-    @discardableResult
-    func pairT3(rawInput: String) async throws -> T3SessionCredentials {
-        let parsed = try T3PairingInput.parse(rawInput, fallbackBaseURL: setupBundle?.t3OriginURL)
-        return try await pair(input: parsed)
-    }
-
-    @discardableResult
-    func pairT3(host: String, code: String) async throws -> T3SessionCredentials {
-        let parsed = try T3PairingInput.parse(host: host, code: code)
-        return try await pair(input: parsed)
-    }
-
-    private func pair(input: T3PairingInput) async throws -> T3SessionCredentials {
-        let previousStatus = connectionStatus
-        connectionStatus = .connecting
-        do {
-            // Pair first without wiping the active session/drafts; `t3Client.pair` tears down
-            // the old socket ONLY after authentication against the new server succeeds.
-            let paired = try await t3Client.pair(input: input, clientLabel: UIDevice.current.name)
-            disconnectGeneration &+= 1
-            selectionGeneration &+= 1
-            activeSubscriptionTask?.cancel()
-            activeSubscriptionTask = nil
-            inFlightConnectTask?.cancel()
-            inFlightConnectTask = nil
-            await voiceEngine?.resetForNewPairing()
-            keychainError = nil
-            credentials = paired
-            connectionStatus = .paired(label: paired.environmentLabel)
-            rebuildVoiceEngine()
-            return paired
-        } catch {
-            // Preserve the previous session, drafts, and connection on failed pairing attempts,
-            // without overwriting a newer connection error that arrived while pairing was in flight.
-            if case .connecting = connectionStatus {
-                connectionStatus = (credentials != nil) ? previousStatus : .error(error.localizedDescription)
-            }
-            throw error
-        }
-    }
-
     func selectBot(_ bot: BotProfile) {
         selectedBotId = bot.id
         UserDefaults.standard.set(bot.id, forKey: DefaultsKey.selectedBotId)
@@ -813,55 +790,13 @@ final class AppState {
         Task {
             await voiceEngine?.selectBot(id: bot.id)
         }
-        selectionGeneration &+= 1
-        let targetGeneration = selectionGeneration
-        let targetBotId = bot.id
-        let targetThreadId = bot.threadId
-
-        let shouldResubscribe: Bool
-        let label: String
-        switch connectionStatus {
-        case .connected(let currentLabel):
-            shouldResubscribe = true
-            label = currentLabel
-        case .connecting:
-            shouldResubscribe = credentials != nil
-            label = credentials?.environmentLabel ?? "T3"
-        default:
-            shouldResubscribe = false
-            label = ""
-        }
-
-        guard shouldResubscribe else { return }
-        activeSubscriptionTask?.cancel()
-        connectionStatus = .connecting
-        activeSubscriptionTask = Task {
-            do {
-                _ = try await t3Client.subscribeThread(threadId: targetThreadId)
-                try await t3Client.waitUntilSynchronized(threadId: targetThreadId)
-                guard !Task.isCancelled,
-                      self.selectionGeneration == targetGeneration,
-                      self.selectedBotId == targetBotId else {
-                    return
-                }
-                self.connectionStatus = .connected(label: label)
-            } catch is CancellationError {
-                return
-            } catch T3WebSocketError.authExpired {
-                guard self.selectionGeneration == targetGeneration else { return }
-                self.connectionStatus = .authExpired
-            } catch {
-                guard self.selectionGeneration == targetGeneration else { return }
-                self.connectionStatus = .error(error.localizedDescription)
-            }
-        }
     }
 
     func completeOnboarding() {
         onboardingCompleted = true
         UserDefaults.standard.set(true, forKey: DefaultsKey.onboardingCompleted)
         rebuildVoiceEngine()
-        Task { await connectIfPaired() }
+        Task { await connectToServer() }
         Task {
             await healthSyncManager.startBackgroundDeliveryIfNeeded()
             _ = await healthSyncManager.syncNow(reason: "onboarding_complete")
@@ -881,106 +816,30 @@ final class AppState {
         let pushTask = Task {
             await pushRegistrationManager.registerForRemoteNotificationsIfAuthorized()
         }
-        await connectIfPaired()
+        await connectToServer()
         await healthTask.value
         await pushTask.value
     }
 
-    func connectIfPaired() async {
-        guard let credentials else {
-            connectionStatus = .disconnected
-            return
+    func connectToServer() async {
+        guard let botClient else { return }
+        startEventListenerIfNeeded()
+        connectionStatus = .connecting
+        do {
+            try await botClient.connect()
+            if self.botClient === botClient { connectionStatus = .connected(label: "Automation Server") }
+        } catch {
+            if self.botClient === botClient { connectionStatus = .error(error.localizedDescription) }
         }
-        if await t3Client.isConnected, case .connected = connectionStatus {
-            return
-        }
-        if let existingTask = inFlightConnectTask {
-            await existingTask.value
-            return
-        }
-
-        let targetDisconnectGen = disconnectGeneration
-        let task = Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer { self.inFlightConnectTask = nil }
-
-            self.activeSubscriptionTask?.cancel()
-            self.connectionStatus = .connecting
-            self.startEventListenerIfNeeded()
-            await self.voiceEngine?.startObservingTransport()
-            do {
-                _ = try await self.t3Client.verifyPairedEnvironment()
-                try await self.t3Client.connect()
-                guard self.disconnectGeneration == targetDisconnectGen else { return }
-
-                // Subscribe the latest requested bot (preserving any cold widget/Action Button target).
-                var attempts = 0
-                while attempts < 4 {
-                    attempts += 1
-                    guard self.disconnectGeneration == targetDisconnectGen else { return }
-                    guard let bot = self.selectedBot else { break }
-                    let expectedBotId = bot.id
-                    _ = try await self.t3Client.subscribeThread(threadId: bot.threadId)
-                    try await self.t3Client.waitUntilSynchronized(threadId: bot.threadId)
-                    guard self.disconnectGeneration == targetDisconnectGen else { return }
-                    if self.selectedBotId == expectedBotId {
-                        break
-                    }
-                }
-                guard self.disconnectGeneration == targetDisconnectGen else { return }
-                self.connectionStatus = .connected(label: credentials.environmentLabel)
-            } catch T3WebSocketError.authExpired {
-                guard self.disconnectGeneration == targetDisconnectGen else { return }
-                self.connectionStatus = .authExpired
-            } catch T3AuthError.sessionExpired {
-                guard self.disconnectGeneration == targetDisconnectGen else { return }
-                self.connectionStatus = .authExpired
-            } catch T3AuthError.environmentMismatch {
-                guard self.disconnectGeneration == targetDisconnectGen else { return }
-                self.connectionStatus = .authExpired
-            } catch {
-                guard self.disconnectGeneration == targetDisconnectGen else { return }
-                self.connectionStatus = .error(error.localizedDescription)
-            }
-        }
-        inFlightConnectTask = task
-        await task.value
     }
 
     func disconnect() async {
-        disconnectGeneration &+= 1
-        activeSubscriptionTask?.cancel()
-        activeSubscriptionTask = nil
-        inFlightConnectTask?.cancel()
-        inFlightConnectTask = nil
-        selectionGeneration &+= 1
         await voiceEngine?.stopSession(preserveDraft: true)
         await voiceEngine?.resetSubscriptions()
         eventListenerTask?.cancel()
         eventListenerTask = nil
-        await t3Client.disconnect()
-        if let credentials {
-            if case .connected = connectionStatus {
-                connectionStatus = .paired(label: credentials.environmentLabel)
-            } else if case .connecting = connectionStatus {
-                connectionStatus = .paired(label: credentials.environmentLabel)
-            }
-        } else {
-            connectionStatus = .disconnected
-        }
-    }
-
-    func clearPairing() async throws {
-        await disconnect()
-        do {
-            try await auth.clearSession()
-            keychainError = nil
-            credentials = nil
-            connectionStatus = .disconnected
-        } catch {
-            keychainError = "Failed to clear Keychain session: \(error.localizedDescription)"
-            throw error
-        }
+        await botClient?.disconnect()
+        connectionStatus = .disconnected
     }
 
     func resetOnboarding() async {
@@ -1031,20 +890,19 @@ final class AppState {
     private func installFreshVoiceEngine(restoring preserved: [String: VoiceSessionEngine.PreservedBotState]) {
         voiceStateTask?.cancel()
         voiceStateTask = nil
+        eventListenerTask?.cancel()
+        eventListenerTask = nil
+        if let previous = botClient { Task { await previous.disconnect() } }
+        botClient = nil
         let previousEngine = voiceEngine
         if let previousEngine {
             Task { await previousEngine.shutdown() }
         }
 
-        let previousInstalledThreads = Set(installedVoiceEngineBundle?.bots.map(\.threadId) ?? [])
-
         guard let bundle = setupBundle else {
             voiceEngine = nil
             installedVoiceEngineBundle = nil
             voiceState = VoiceUIState.empty()
-            for oldThreadId in previousInstalledThreads.sorted() {
-                Task { try? await self.t3Client.unsubscribeThread(threadId: oldThreadId) }
-            }
             liveAudioSession.setCallbacks(
                 onRemotePlayPause: nil,
                 onRouteDisconnected: nil,
@@ -1059,37 +917,56 @@ final class AppState {
         }
 
         let skirosURL = try? SetupBundle.normalizeOriginURL(bundle.skirosBaseURL)
-        let effectiveT3Origin = credentials?.baseURL ?? bundle.t3OriginURL
-        let probe = HTTPReachabilityProbe(
-            t3BaseURL: effectiveT3Origin,
-            skirosBaseURL: skirosURL
-        )
+        guard let skirosURL, skirosURL.scheme == "https", !bundle.skirosToken.isEmpty else {
+            voiceEngine = nil
+            connectionStatus = .error("Enroll with Automation Server")
+            return
+        }
+        let client = MobileBotTransport(origin: skirosURL, token: bundle.skirosToken, photos: { PhonePhotos() }, probeHandler: { url in
+            let schemes = Bundle.main.object(forInfoDictionaryKey: "LSApplicationQueriesSchemes") as? [String] ?? []
+            guard let scheme = url.scheme?.lowercased(), schemes.contains(scheme) else { return "unknown" }
+            return UIApplication.shared.canOpenURL(url) ? "available" : "unavailable"
+        })
+        botClient = client
+        let probe = HTTPReachabilityProbe(t3BaseURL: nil, skirosBaseURL: skirosURL)
         let scribeFactory = DefaultScribeSessionFactory(apiKey: bundle.elevenLabsKey)
         let ttsClient = ElevenTTSClient(apiKey: bundle.elevenLabsKey)
         let jevKey = bundle.jevKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let gatekeeper: any TurnEndGatekeeper = JevTurnEndGatekeeper(apiKey: jevKey)
+        let gatekeeper = JevTurnEndGatekeeper(apiKey: jevKey)
 
         let engine = VoiceSessionEngine(
-            bots: bundle.bots,
+            bots: bundle.mobileBots,
             initialBotId: selectedBotId,
+            draftStore: VoiceDraftStore(server: skirosURL.absoluteString, installation: pushRegistrationManager.installationID),
             actionButtonDefaultBotId: bundle.pinnedBots.first?.id ?? bundle.bots.first?.id,
             config: VoiceTimingConfig(maxWords: maxWords),
             scribeFactory: scribeFactory,
-            transport: t3Client,
+            transport: client,
             ttsClient: ttsClient,
             audioCues: audioCuePlayer,
             audioIO: liveAudioSession,
             reachabilityProbe: probe,
             gatekeeper: gatekeeper,
-            bargeInEnabled: voiceBargeInEnabled
+            playbackClassifier: gatekeeper,
+            bargeInEnabled: voiceBargeInEnabled,
+            openLink: { [weak self] url in
+                let navigating = url.scheme == "yandexnavi"
+                guard UIApplication.shared.applicationState == .active else {
+                    if navigating { self?.navigationError = "Open Automation Mobile and ask again to launch Yandex Navigator." }
+                    return
+                }
+                if navigating { self?.navigationError = nil }
+                UIApplication.shared.open(url, options: [:]) { [weak self] opened in
+                    if !navigating && !opened { self?.navigationError = "iOS couldn’t open this link." }
+                    if navigating && !opened {
+                        self?.navigationError = "Couldn’t open Yandex Navigator. Check that the standalone app is installed."
+                    }
+                }
+            },
+            onCommand: { [weak self] command in await self?.performVoiceCommand(command) }
         )
         self.voiceEngine = engine
         self.installedVoiceEngineBundle = bundle
-        let nextThreads = Set(bundle.bots.map(\.threadId))
-        let removedThreads = previousInstalledThreads.subtracting(nextThreads)
-        for oldThreadId in removedThreads.sorted() {
-            Task { try? await self.t3Client.unsubscribeThread(threadId: oldThreadId) }
-        }
         if preserved.isEmpty {
             self.voiceState = VoiceUIState.empty(bots: bundle.bots, selectedBotId: selectedBotId)
         }
@@ -1118,12 +995,10 @@ final class AppState {
             for await snapshot in stream {
                 if Task.isCancelled { break }
                 self.voiceState = snapshot
+                self.refreshWalk()
                 if let activeId = snapshot.activeBot?.id, self.selectedBotId != activeId {
                     self.selectedBotId = activeId
                     UserDefaults.standard.set(activeId, forKey: DefaultsKey.selectedBotId)
-                }
-                if let threadToOpen = snapshot.openInT3ThreadId {
-                    self.openInT3(threadId: threadToOpen)
                 }
                 self.updateIdleTimer()
                 if self.pendingVoiceEngineRebuild && !snapshot.phase.isSessionActive {
@@ -1136,6 +1011,7 @@ final class AppState {
     }
 
     private func applyAudioRouteSnapshot(_ snapshot: AudioRouteSnapshot) {
+        microphoneRoute = snapshot
         audioRoutePreference = snapshot.preference
         availableAudioRoutes = snapshot.availableRoutes
         activeRouteDescription = snapshot.activeDescription
@@ -1145,7 +1021,8 @@ final class AppState {
         guard eventListenerTask == nil else { return }
         eventListenerTask = Task { [weak self] in
             guard let self else { return }
-            let stream = await self.t3Client.makeEventStream()
+            guard let client = self.botClient else { return }
+            let stream = await client.makeEventStream()
             for await event in stream {
                 if Task.isCancelled { break }
                 switch event {
@@ -1154,14 +1031,7 @@ final class AppState {
                 case .disconnected(let reason):
                     self.connectionStatus = .error("Disconnected: \(reason)")
                 case .reconnected:
-                    if let bot = self.selectedBot, let label = self.credentials?.environmentLabel {
-                        do {
-                            try await self.t3Client.waitUntilSynchronized(threadId: bot.threadId)
-                            self.connectionStatus = .connected(label: label)
-                        } catch {
-                            self.connectionStatus = .error(error.localizedDescription)
-                        }
-                    }
+                    self.connectionStatus = .connected(label: "Automation Server")
                 default:
                     break
                 }
@@ -1272,7 +1142,7 @@ final class AppState {
             action: action,
             isVoiceSessionActive: isVoiceSessionActive,
             isSpeaking: isSpeaking,
-            isCapturingAudio: voiceState.phase.isListeningLike,
+            isCapturingAudio: voiceState.isCapturing,
             activeBotId: selectedBotId,
             outputRoute: outputRoute,
             bots: bots
@@ -1412,5 +1282,453 @@ extension Color {
             b = 0.96
         }
         self.init(red: r, green: g, blue: b)
+    }
+}
+
+#if DEBUG
+import AVFoundation
+
+extension AppState {
+    func runEchoTest() async -> String {
+        let previous = UIApplication.shared.isIdleTimerDisabled
+        UIApplication.shared.isIdleTimerDisabled = true
+        defer { UIApplication.shared.isIdleTimerDisabled = previous }
+        do {
+            guard AVAudioApplication.shared.recordPermission == .granted else {
+                throw EchoProbe.Failure.microphonePermission
+            }
+            if CommandLine.arguments.contains("--route-check") {
+                let audio = LiveAudioSession(initialRoutePreference: .phone)
+                let bytes = OSAllocatedUnfairLock(initialState: 0)
+                let session = AVAudioSession.sharedInstance()
+                func report(_ stage: String) {
+                    let describe: (AVAudioSessionPortDescription) -> String = { "\($0.portType.rawValue) \($0.portName)" }
+                    EchoProbe.log("\(stage) available=\((session.availableInputs ?? []).map(describe)) input=\(session.currentRoute.inputs.map(describe)) output=\(session.currentRoute.outputs.map(describe)) rate=\(session.sampleRate) bytes=\(bytes.withLock { $0 })")
+                }
+                report("before")
+                try session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetoothA2DP])
+                try session.setActive(true)
+                try await Task.sleep(for: .seconds(1))
+                report("stereo")
+                try session.setActive(false)
+                try session.setCategory(.record, mode: .measurement)
+                try session.setActive(true)
+                try await Task.sleep(for: .seconds(1))
+                report("record")
+                try session.setActive(false)
+                do {
+                    try await audio.startCapture { chunk in bytes.withLock { $0 += chunk.count } }
+                    report("started")
+                    try await Task.sleep(for: .seconds(2))
+                    report("settled")
+                    let silence = AsyncThrowingStream<Data, Error> { continuation in
+                        continuation.yield(Data(count: 24000))
+                        continuation.finish()
+                    }
+                    try await audio.playPCM24kStream(silence)
+                    report("played")
+                } catch {
+                    report("failed")
+                    await audio.deactivateSession()
+                    throw error
+                }
+                await audio.deactivateSession()
+                EchoProbe.log("done route")
+                return "Checked"
+            }
+            guard let bundle = try keychain.loadSetupBundle(), let voice = bundle.bots.first?.voiceId else {
+                throw EchoProbe.Failure.noConfig
+            }
+            if CommandLine.arguments.contains("--intent-check") {
+                let jev = JevTurnEndGatekeeper(apiKey: bundle.jevKey)
+                for (index, text) in ["Uh-huh.", "I got it.", "Wait, I meant Tuesday.", "Repeat that, please.", "Yes, Andre, I-"].enumerated() {
+                    let start = ContinuousClock.now
+                    let result = await jev.playbackIntent(transcript: text, played: "Yes, Andrey. I got your whole phrase.")
+                    EchoProbe.log("intent \(index) \(result) time=\(ContinuousClock.now - start)")
+                }
+                EchoProbe.log("done intent")
+                return "Checked"
+            }
+            let probe = EchoProbe(key: bundle.elevenLabsKey, voice: voice)
+            if CommandLine.arguments.contains("--capture-background") {
+                let audio = LiveAudioSession(initialRoutePreference: .phone)
+                do {
+                    try await audio.startCapture { _ in }
+                    EchoProbe.log("switch")
+                    try await Task.sleep(for: .seconds(4))
+                    guard UIApplication.shared.applicationState == .background else { throw EchoProbe.Failure.route }
+                    let passed = try await probe.backgroundPlayback(audio)
+                    await audio.deactivateSession()
+                    let stayed = UIApplication.shared.applicationState == .background
+                    EchoProbe.log("done background=\(stayed) passed=\(passed && stayed)")
+                    return passed && stayed ? "Passed" : "Failed"
+                } catch {
+                    await audio.deactivateSession()
+                    throw error
+                }
+            }
+            let passed = try await probe.run(external: CommandLine.arguments.contains("--echo-external"))
+            return passed ? "Passed" : "Failed"
+        } catch {
+            EchoProbe.log("done failed \(EchoProbe.reason(error))")
+            return "Failed"
+        }
+    }
+}
+
+private struct EchoProbe: Sendable {
+    enum Failure: Error {
+        case noConfig, microphonePermission, timeout, clipLength, route, monitor, render, capture, scribe
+    }
+
+    let key: String
+    let voice: String
+
+    static func log(_ message: String) {
+        // devicectl --console may pipe stdout. Do not wait for stdio to flush before Mac say.
+        FileHandle.standardOutput.write(Data("PROBE \(message)\n".utf8))
+    }
+
+    static func reason(_ error: Error) -> String {
+        // Service errors may contain response bodies or request details.
+        if let failure = error as? Failure { return String(describing: failure) }
+        return String(describing: type(of: error))
+    }
+
+    private static func bounded<T: Sendable>(
+        seconds: Int, _ operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask(operation: operation)
+            group.addTask {
+                try await Task.sleep(for: .seconds(seconds))
+                throw Failure.timeout
+            }
+            defer { group.cancelAll() }
+            return try await group.next()!
+        }
+    }
+
+    private struct Clip: Sendable {
+        var chunks: [(delay: Duration, pcm: Data)] = []
+        var bytes = 0
+
+        // Keep the original arrival gaps and chunk boundaries. Start at first PCM.
+        func replay() -> AsyncThrowingStream<Data, Error> {
+            AsyncThrowingStream { sink in
+                let producer = Task {
+                    let start = ContinuousClock.now
+                    for chunk in chunks {
+                        try await Task.sleep(until: start + chunk.delay, clock: .continuous)
+                        sink.yield(chunk.pcm)
+                    }
+                    sink.finish()
+                }
+                sink.onTermination = { _ in producer.cancel() }
+            }
+        }
+    }
+
+    func backgroundPlayback(_ audio: LiveAudioSession) async throws -> Bool {
+        let clip = Clip(chunks: [(.zero, Data(count: 144000))], bytes: 144000)
+        await audio.stopCapture()
+        let result = try await play(clip, audio: audio, external: false)
+        return !result.interrupted
+    }
+
+    private func synthesize() async throws -> Clip {
+        let client = ElevenTTSClient(apiKey: key)
+        defer { withExtendedLifetime(client) {} }
+        let stream = try await client.synthesizeReply(
+            text: "Yes, Andrey. I got your whole phrase about fighting crosstalk, including the hesitation. Please check the calendar and tell me when the next meeting starts. Remember the purple umbrella.",
+            voiceId: voice, timing: SpeechTiming()
+        )
+        var clip = Clip()
+        var first: ContinuousClock.Instant?
+        for try await pcm in stream {
+            let now = ContinuousClock.now
+            let start = first ?? now
+            first = start
+            clip.bytes += pcm.count
+            guard clip.bytes <= 15 * 48_000 else {
+                await client.cancelAll()
+                throw Failure.clipLength
+            }
+            clip.chunks.append((now - start, pcm))
+        }
+        try Task.checkCancellation()
+        guard clip.bytes >= 3 * 48_000 else { throw Failure.clipLength }
+        return clip
+    }
+
+    func run(external: Bool) async throws -> Bool {
+        Self.log("start pairs=2 external=\(external)")
+        let clip = try await Self.bounded(seconds: 20) { try await synthesize() }
+        Self.log("clip frames=\(clip.bytes / 2) chunks=\(clip.chunks.count)")
+        var falsePositives = 0
+        var echoTrials = 0
+        var inconclusive = 0
+        var detected = false
+        for pair in 1...2 {
+            let audio = LiveAudioSession(initialRoutePreference: .phone)
+            do {
+                let trials = ["cold", "warm"] + (external && pair == 2 ? ["external"] : [])
+                for trial in trials {
+                    try Task.checkCancellation()
+                    let control = trial == "external"
+                    Self.log("trial pair=\(pair) kind=\(trial)")
+                    let result = try await Self.bounded(seconds: 25) {
+                        try await play(clip, audio: audio, external: control)
+                    }
+                    if control {
+                        detected = result.interrupted && result.afterCue
+                        Self.log("external detected=\(detected)")
+                        continue
+                    }
+                    if result.interrupted { falsePositives += 1 }
+                    do {
+                        if try await checkEcho(result.capture) { echoTrials += 1 }
+                    } catch {
+                        try Task.checkCancellation()
+                        inconclusive += 1
+                        Self.log("scribe inconclusive=\(Self.reason(error))")
+                    }
+                }
+            } catch {
+                await audio.deactivateSession()
+                throw error
+            }
+            await audio.deactivateSession()
+        }
+        let passed = falsePositives == 0 && echoTrials == 0 && inconclusive == 0 && (!external || detected)
+        Self.log("done trials=4 falsePositives=\(falsePositives) echoTrials=\(echoTrials) inconclusive=\(inconclusive) passed=\(passed)")
+        return passed
+    }
+
+    private struct Measurement: Sendable {
+        var loudSamples = 0
+        var cueScheduled = false
+        var cueTime: ContinuousClock.Instant?
+        var routeLost = false
+        var interrupted = false
+        var afterCue = false
+        var capture = Data()
+    }
+
+    private static func speakerphone() -> Bool {
+        let session = AVAudioSession.sharedInstance()
+        let route = session.currentRoute
+        return session.mode == .voiceChat && session.outputVolume > 0
+            && route.inputs.map(\.portType) == [.builtInMic]
+            && route.outputs.map(\.portType) == [.builtInSpeaker]
+    }
+
+    private func play(_ clip: Clip, audio: LiveAudioSession, external: Bool) async throws -> Measurement {
+        let measurement = OSAllocatedUnfairLock(initialState: Measurement())
+        await audio.startBargeInMonitoring(enabled: true) { _ in
+            measurement.withLock {
+                $0.interrupted = true
+                if let cue = $0.cueTime {
+                    // A confirmation already in flight when the host gets the cue isn't a positive control.
+                    $0.afterCue = ContinuousClock.now - cue >= .milliseconds(150)
+                }
+            }
+        }
+        let session = AVAudioSession.sharedInstance()
+        let route = session.currentRoute
+        Self.log("route inputs=\(route.inputs.map { $0.portType.rawValue }) outputs=\(route.outputs.map { $0.portType.rawValue }) mode=\(session.mode.rawValue) volume=\(session.outputVolume)")
+        guard Self.speakerphone() else { throw Failure.route }
+        guard let mixer = audio.debugEchoMixer() else { throw Failure.monitor }
+        audio.setCallbacks(onRemotePlayPause: nil, onRouteDisconnected: nil) { _ in
+            if !Self.speakerphone() { measurement.withLock { $0.routeLost = true } }
+        }
+        defer { audio.setCallbacks(onRemotePlayPause: nil, onRouteDisconnected: nil, onRouteChanged: nil) }
+        // Measure the mix after ducking and TimePitch. A drained player alone can be silent.
+        mixer.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
+            guard let channel = buffer.floatChannelData?[0] else { return }
+            var loud = 0
+            for i in 0..<Int(buffer.frameLength) where abs(channel[i * buffer.stride]) > 0.005 {
+                loud += 1
+            }
+            let threshold = Int(buffer.format.sampleRate * 0.20)
+            let cue = measurement.withLock { [loud] value in
+                value.loudSamples += loud
+                guard external, !value.cueScheduled, value.loudSamples > threshold else {
+                    return false
+                }
+                value.cueScheduled = true
+                return true
+            }
+            if cue {
+                DispatchQueue.main.async {
+                    measurement.withLock { $0.cueTime = .now }
+                    Self.log("SAY_NOW")
+                }
+            }
+        }
+        defer { mixer.removeTap(onBus: 0) }
+        try await audio.playPCM24kStream(clip.replay())
+        try Task.checkCancellation()
+        let ended = ContinuousClock.now
+        let rendered = audio.renderedSpeechSeconds() ?? 0
+        let monitoring = audio.debugEchoMonitorActive()
+        // Discard any false interruption's handoff buffer. Only new post-playback audio goes to Scribe.
+        await audio.stopBargeInMonitoring()
+        if !external {
+            try await audio.startCapture { chunk in
+                measurement.withLock { $0.capture.append(chunk) }
+            }
+            let gap = ContinuousClock.now - ended
+            try await Task.sleep(for: .milliseconds(1250))
+            await audio.stopCapture()
+            Self.log("capture gap=\(gap) bytes=\(measurement.withLock { $0.capture.count })")
+            guard gap < .milliseconds(150) else { throw Failure.capture }
+        }
+        let result = measurement.withLock { $0 }
+        Self.log("play rendered=\(rendered) loudSamples=\(result.loudSamples) interrupted=\(result.interrupted)")
+        guard !result.routeLost, Self.speakerphone() else { throw Failure.route }
+        guard monitoring || result.interrupted else { throw Failure.monitor }
+        guard result.loudSamples > 2400 || CommandLine.arguments.contains("--capture-background"), rendered >= Double(clip.bytes) / 48_000 * 0.9 else { throw Failure.render }
+        guard external || result.capture.count >= 32_000 else { throw Failure.capture }
+        return result
+    }
+
+    private func checkEcho(_ capture: Data) async throws -> Bool {
+        let scribe = DefaultScribeSessionFactory(apiKey: key).makeSession()
+        do {
+            let echo = try await Self.bounded(seconds: 7) {
+                let events = await scribe.makeEventStream()
+                try await scribe.start()
+                var matches = 0
+                for await event in events {
+                    switch event {
+                    case .connected:
+                        await withTaskCancellationHandler {
+                            await scribe.sendAudio(capture)
+                            await scribe.commit()
+                        } onCancel: {
+                            Task { await scribe.stop() }
+                        }
+                    case .partial(let text), .committed(let text):
+                        let words = Set(text.lowercased().split { !$0.isLetter })
+                        let hits = words.intersection(["andrey", "andre", "phrase", "fighting", "crosstalk", "hesitation", "calendar", "meeting", "starts", "remember", "purple", "umbrella"])
+                        matches = max(matches, hits.count)
+                        if case .committed = event {
+                            Self.log("scribe finalWords=\(words.count) maxMatches=\(matches)")
+                            return matches > 0
+                        }
+                    case .disconnected: throw Failure.scribe
+                    case .turnProbability: break
+                    }
+                }
+                throw Failure.scribe
+            }
+            await scribe.stop()
+            return echo
+        } catch {
+            await scribe.stop()
+            throw error
+        }
+    }
+}
+#endif
+
+extension AppState {
+    private var currentSpeed: Int {
+        UserDefaults.standard.object(forKey: LiveAudioSession.speedKey) as? Int ?? LiveAudioSession.defaultSpeedTenths
+    }
+
+    func setVoiceSpeed(_ value: Int) {
+        VoiceDiagnostics.record("speed", String(value))
+        let speed = min(20, max(5, value))
+        UserDefaults.standard.set(speed, forKey: LiveAudioSession.speedKey)
+        liveAudioSession.setSpeakingSpeed(tenths: speed)
+        refreshWalk()
+    }
+
+    func bindWalkActions() {
+        WalkActions.start = { [weak self] in
+            guard let self else { throw WalkError.unavailable }
+            try await self.startWalk()
+        }
+        WalkActions.stop = { [weak self] in
+            guard let self, self.walk != nil else { return }
+            await self.stopVoiceSession()
+            self.endWalk()
+        }
+        WalkActions.changeSpeed = { [weak self] delta in
+            guard let self, self.walk != nil else { return }
+            self.setVoiceSpeed(self.currentSpeed + delta)
+        }
+        for stale in Activity<WalkAttributes>.activities {
+            Task { [id = stale.id] in await Self.publishWalk(id: id, state: nil) }
+        }
+    }
+
+    private func startWalk() async throws {
+        guard !startingWalk else { return }
+        guard !needsOnboarding, let voiceEngine, setupBundle?.bots.contains(where: { $0.id == "chief" }) == true,
+              AVAudioApplication.shared.recordPermission == .granted else { throw WalkError.unavailable }
+        startingWalk = true
+        defer { startingWalk = false }
+        if walk == nil {
+            let state = WalkAttributes.ContentState(status: "Connecting", speed: currentSpeed)
+            let activity = try Activity.request(attributes: WalkAttributes(),
+                content: ActivityContent(state: state, staleDate: nil), pushType: nil)
+            walk = activity
+            lastWalkState = state
+            walkObserver = Task { [weak self] in
+                for await status in activity.activityStateUpdates {
+                    guard !Task.isCancelled, self?.walk?.id == activity.id else { return }
+                    if status == .dismissed || status == .ended {
+                        self?.endWalk()
+                        await self?.stopVoiceSession()
+                        return
+                    }
+                }
+            }
+        }
+        startEventListenerIfNeeded()
+        guard await voiceEngine.startListeningForBot(id: "chief"), walk != nil else {
+            endWalk()
+            throw WalkError.unavailable
+        }
+        startingWalk = false
+        refreshWalk(await voiceEngine.currentState())
+    }
+
+    private func refreshWalk(_ snapshot: VoiceUIState? = nil) {
+        guard let walk, !startingWalk else { return }
+        let current = snapshot ?? voiceState
+        guard current.activeBot?.id == "chief" else { endWalk(); return }
+        let status: String
+        switch current.phase {
+        case .paused, .idle, .offline: endWalk(); return
+        case .speaking: status = "Speaking"
+        case .working, .queued, .waitingForApproval: status = "Working"
+        default: status = "Listening"
+        }
+        let state = WalkAttributes.ContentState(status: status, speed: currentSpeed)
+        guard lastWalkState != state else { return }
+        lastWalkState = state
+        Task { [id = walk.id] in await Self.publishWalk(id: id, state: state) }
+    }
+
+    private func endWalk() {
+        guard let walk else { return }
+        self.walk = nil
+        walkObserver?.cancel()
+        walkObserver = nil
+        lastWalkState = nil
+        Task { [id = walk.id] in await Self.publishWalk(id: id, state: nil) }
+    }
+
+    nonisolated private static func publishWalk(id: String, state: WalkAttributes.ContentState?) async {
+        guard let activity = Activity<WalkAttributes>.activities.first(where: { $0.id == id }) else { return }
+        if let state {
+            await activity.update(ActivityContent(state: state, staleDate: nil))
+        } else {
+            await activity.end(nil, dismissalPolicy: .immediate)
+        }
     }
 }

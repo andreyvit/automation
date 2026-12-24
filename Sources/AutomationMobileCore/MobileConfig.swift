@@ -43,8 +43,8 @@ public struct BotProfile: Codable, Sendable, Equatable, Identifiable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.id = try container.decode(String.self, forKey: .id).trimmingCharacters(in: .whitespacesAndNewlines)
         self.name = try container.decode(String.self, forKey: .name).trimmingCharacters(in: .whitespacesAndNewlines)
-        self.threadId = try container.decode(String.self, forKey: .threadId).trimmingCharacters(in: .whitespacesAndNewlines)
-        self.environmentId = try container.decode(String.self, forKey: .environmentId).trimmingCharacters(in: .whitespacesAndNewlines)
+        self.threadId = try container.decodeIfPresent(String.self, forKey: .threadId)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? id
+        self.environmentId = try container.decodeIfPresent(String.self, forKey: .environmentId)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         self.voiceId = try container.decode(String.self, forKey: .voiceId).trimmingCharacters(in: .whitespacesAndNewlines)
         self.accentHex = try container.decode(String.self, forKey: .accentHex).trimmingCharacters(in: .whitespacesAndNewlines)
         self.turnPolicy = try container.decode(TurnPolicy.self, forKey: .turnPolicy)
@@ -125,7 +125,7 @@ public struct SetupBundle: Codable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.t3BaseURL = try container.decode(String.self, forKey: .t3BaseURL)
+        self.t3BaseURL = try container.decodeIfPresent(String.self, forKey: .t3BaseURL) ?? ""
         self.skirosBaseURL = try container.decodeIfPresent(String.self, forKey: .skirosBaseURL) ?? ""
         self.skirosToken = try container.decodeIfPresent(String.self, forKey: .skirosToken) ?? ""
         self.elevenLabsKey = try container.decodeIfPresent(String.self, forKey: .elevenLabsKey) ?? ""
@@ -150,7 +150,7 @@ public struct SetupBundle: Codable, Sendable, Equatable {
     }
 
     public func validate() throws {
-        _ = try Self.normalizeOriginURL(t3BaseURL)
+        _ = try Self.normalizeOriginURL(t3BaseURL.isEmpty ? skirosBaseURL : t3BaseURL)
         let trimmedSkiros = skirosBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedSkiros.isEmpty {
             _ = try Self.normalizeOriginURL(trimmedSkiros)
@@ -457,5 +457,16 @@ public enum VoiceTextSplitter {
             result = newlineRegex.stringByReplacingMatches(in: result, range: range, withTemplate: "\n\n")
         }
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+extension SetupBundle {
+    /// Previously enrolled devices may still have a direct T3 config in Keychain.
+    /// Always route through the server's bot ID, even before the next config refresh.
+    public var mobileBots: [BotProfile] {
+        bots.map { bot in
+            BotProfile(id: bot.id, name: bot.name, threadId: bot.id, environmentId: "",
+                       voiceId: bot.voiceId, accentHex: bot.accentHex, turnPolicy: bot.turnPolicy, pinned: bot.pinned)
+        }
     }
 }

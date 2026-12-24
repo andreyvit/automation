@@ -1,3 +1,4 @@
+import AutomationShared
 import Foundation
 
 /// One Scribe v3 Live recording. Only the serial queue touches mutable state.

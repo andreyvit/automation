@@ -1,0 +1,328 @@
+import Foundation
+
+/// The voice engine calls its local routing key threadId. Only bot IDs cross the wire.
+public actor MobileBotTransport: T3VoiceTransport, BotHistorySource {
+    private struct Message: Encodable { let commandId, messageId, text: String }
+    private struct Receipt: Decodable { let runId: String; let queued: Bool }
+    struct Update: Decodable {
+        let messageId: String?
+        let type: String
+        let text: String?
+        let openURL: String?
+        let navigation: NavigatorDestination?
+
+        enum Keys: CodingKey { case type, text, openURL, navigation, messageId }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: Keys.self)
+            type = try fields.decode(String.self, forKey: .type)
+            messageId = try? fields.decode(String.self, forKey: .messageId)
+            text = try fields.decodeIfPresent(String.self, forKey: .text)
+            // A malformed destination must neither discard the answer nor open an alternate app.
+            navigation = try? fields.decode(NavigatorDestination.self, forKey: .navigation)
+            openURL = fields.contains(.navigation) ? nil : try? fields.decode(String.self, forKey: .openURL)
+        }
+    }
+    private let origin: URL
+    private let token: String
+    private let session: URLSession
+    private var observers: [UUID: AsyncStream<T3RunEvent>.Continuation] = [:]
+    private var streams: [String: Task<Void, Never>] = [:]
+    private var owners: [String: String] = [:]
+    private var generation = 0
+    public private(set) var isConnected = false
+
+    private let photos: (any MobilePhotoSource)?
+    public init(origin: URL, token: String, photos: (@Sendable () -> any MobilePhotoSource)? = nil, probeHandler: (@MainActor @Sendable (URL) -> String)? = nil) {
+        self.init(origin: origin, token: token, configuration: .ephemeral, photos: photos, probeHandler: probeHandler)
+    }
+
+    init(origin: URL, token: String, configuration config: URLSessionConfiguration, photos: (@Sendable () -> any MobilePhotoSource)? = nil, probeHandler: (@MainActor @Sendable (URL) -> String)? = nil) {
+        self.photos = photos?()
+        self.probeHandler = probeHandler
+        self.origin = origin
+        self.token = token
+        config.urlCache = nil
+        config.httpShouldSetCookies = false
+        config.urlCredentialStorage = nil
+        session = URLSession(configuration: config, delegate: SkirosNoRedirectSessionDelegate(), delegateQueue: nil)
+    }
+
+    deinit { session.invalidateAndCancel() }
+
+    public func makeEventStream() -> AsyncStream<T3RunEvent> {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<T3RunEvent>.makeStream()
+        observers[id] = continuation
+        continuation.onTermination = { [weak self] _ in Task { await self?.remove(id) } }
+        return stream
+    }
+
+    private func remove(_ id: UUID) { observers[id] = nil }
+    private func emit(_ event: T3RunEvent) { for observer in observers.values { observer.yield(event) } }
+
+    private func request(_ parts: String...) throws -> URLRequest {
+        guard origin.scheme == "https", !token.isEmpty else { throw URLError(.badURL) }
+        var url = origin
+        for part in parts {
+            guard !part.isEmpty, part != ".", part != ".." else { throw URLError(.badURL) }
+            url.append(component: part)
+        }
+        var request = URLRequest(url: url)
+        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        return request
+    }
+
+    private func validate(_ response: URLResponse) throws {
+        let status = (response as? HTTPURLResponse)?.statusCode
+        if status == 401 {
+            isConnected = false
+            emit(.authExpired)
+            throw URLError(.userAuthenticationRequired)
+        }
+        guard status == 200 else { throw URLError(.badServerResponse) }
+    }
+
+    public func connect() async throws {
+        let epoch = generation
+        let (_, response) = try await session.data(for: request("healthz"))
+        guard epoch == generation else { throw CancellationError() }
+        try validate(response)
+        isConnected = true
+        emit(.reconnected)
+    }
+
+    public func disconnect() {
+        generation += 1
+        isConnected = false
+        for task in streams.values { task.cancel() }
+        streams.removeAll()
+        owners.removeAll()
+    }
+
+    public func reconnectAndResubscribe() async throws { try await connect() }
+    public func subscribeThread(threadId: String, afterSequence: Int?) -> String { threadId }
+    public func waitUntilSynchronized(threadId: String) {}
+
+    public func dispatchUserMessage(threadId: String, text: String, commandId: String, messageId: String) async throws -> T3DispatchResult {
+        let epoch = generation
+        var post = try request("v1", "mobile", "bots", threadId, "messages")
+        post.httpMethod = "POST"
+        post.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        post.httpBody = try JSONEncoder().encode(Message(commandId: commandId, messageId: messageId, text: text))
+        let start = ContinuousClock.now
+        let (data, response) = try await session.data(for: post)
+        guard epoch == generation else { throw CancellationError() }
+        try validate(response)
+        let receipt = try JSONDecoder().decode(Receipt.self, from: data)
+        let run = receipt.runId
+        VoiceDiagnostics.record("accepted", "\(messageId) \(run) \(start.duration(to: .now))")
+        let get = try request("v1", "mobile", "bots", threadId, "runs", run)
+        // Steering transfers the final answer to the latest message on the same run.
+        owners[run] = messageId
+        emit(.working(threadId: threadId, runId: run, userMessageId: messageId))
+        if streams[run] == nil {
+            streams[run] = Task { await self.follow(get, bot: threadId, run: run, epoch: epoch) }
+        }
+        return T3DispatchResult(commandId: commandId, messageId: messageId, sequence: 0)
+    }
+
+    private let probeHandler: (@MainActor @Sendable (URL) -> String)?
+
+    struct ProbeReply: Codable {
+        let requestId: String
+        let status: String
+    }
+
+    func deviceReply(_ query: MobilePhotoRequest, source: any MobilePhotoSource) async throws -> Data? {
+        let encoder = JSONEncoder()
+        if let type = query.type {
+            guard type == "canOpenURL" else { return nil }
+            var status = "unknown"
+            if let url = query.url.flatMap(VoicePromptBuilder.mobileLink), let probeHandler {
+                status = await probeHandler(url)
+            }
+            return try encoder.encode(ProbeReply(requestId: query.requestId, status: status))
+        }
+        guard query.url == nil else { return nil }
+        let reply = await source.reply(to: query)
+        guard reply.requestId == query.requestId else { return nil }
+        let body = try encoder.encode(reply)
+        return body.count < 8 * 1024 * 1024 ? body :
+            try encoder.encode(MobilePhotoReply(query, error: "Request a smaller image."))
+    }
+
+    public func serveDeviceRequests() async {
+        guard let source = photos else { return }
+        let epoch = generation
+        while !Task.isCancelled, epoch == generation {
+            do {
+                var get = try request("v1", "mobile", "photo-requests")
+                get.url?.append(queryItems: [.init(name: "device", value: "1")])
+                if probeHandler != nil { get.setValue("1", forHTTPHeaderField: "X-Mobile-Probes") }
+                get.timeoutInterval = 65
+                let (data, response) = try await session.data(for: get)
+                try Task.checkCancellation()
+                let code = (response as? HTTPURLResponse)?.statusCode
+                if code == 204 { continue }
+                if code == 408 || code == 429 || (code ?? 0) >= 500 { throw URLError(.badServerResponse) }
+                guard code == 200 else { return }
+                let query = try JSONDecoder().decode(MobilePhotoRequest.self, from: data)
+                guard epoch == generation, !query.requestId.isEmpty else { continue }
+                guard let body = try await deviceReply(query, source: source) else { continue }
+                try Task.checkCancellation()
+                guard epoch == generation else { return }
+                var post = try request("v1", "mobile", "photo-replies")
+                post.httpMethod = "POST"
+                post.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                post.httpBody = body
+                let (_, result) = try await session.data(for: post)
+                if (result as? HTTPURLResponse)?.statusCode == 401 { return }
+            } catch {
+                guard !Task.isCancelled else { return }
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+    }
+
+    private func follow(_ get: URLRequest, bot: String, run: String, epoch: Int) async {
+        guard epoch == generation, !Task.isCancelled else { return }
+        let started = ContinuousClock.now
+        var message: String { owners[run] ?? "" }
+        defer {
+            if epoch == generation {
+                owners[run] = nil
+                streams[run] = nil
+            }
+        }
+        // A broken stream resumes the same run. Never resubmit an accepted message.
+        var delay = 0
+        while !Task.isCancelled, epoch == generation {
+            do {
+                if delay > 0 { try await Task.sleep(for: .seconds(delay)) }
+                try Task.checkCancellation()
+                let (bytes, response) = try await session.bytes(for: get)
+                try Task.checkCancellation()
+                if let status = (response as? HTTPURLResponse)?.statusCode,
+                   (400..<500).contains(status), ![401, 408, 429].contains(status) {
+                    emit(.failed(threadId: bot, runId: run, userMessageId: message,
+                                 reason: "The server cannot retrieve this reply (HTTP \(status))."))
+                    return
+                }
+                try validate(response)
+                for try await line in bytes.lines {
+                    try Task.checkCancellation()
+                    let event = try JSONDecoder().decode(Update.self, from: Data(line.utf8))
+                    delay = 0
+                    switch event.type {
+                    case "progress":
+                        if let id = event.messageId, !id.isEmpty, let text = event.text,
+                           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            emit(.commentary(threadId: bot, runId: run, userMessageId: message, messageId: id, text: text))
+                        }
+                    case "completed":
+                        guard let answer = event.text else { throw URLError(.cannotParseResponse) }
+                        VoiceDiagnostics.record("run.completed", "\(message) \(started.duration(to: .now))")
+                        emit(.completed(threadId: bot, runId: run, userMessageId: message, answerText: answer, openURL: event.openURL, navigation: event.navigation))
+                        return
+                    case "failed":
+                        emit(.failed(threadId: bot, runId: run, userMessageId: message, reason: event.text ?? "Bot failed"))
+                        return
+                    default: continue
+                    }
+                }
+            } catch {
+                if Task.isCancelled { return }
+                VoiceDiagnostics.record("stream.error", "\(message) \((error as NSError).code)")
+                if (error as? URLError)?.code == .userAuthenticationRequired || error is DecodingError { break }
+            }
+            // Keep the accepted run alive through network changes. A progress
+            // heartbeat resets the delay. Disconnect cancels the sleep and GET.
+            delay = min(30, max(1, delay * 2))
+        }
+        guard epoch == generation, !Task.isCancelled else { return }
+        emit(.failed(threadId: bot, runId: run, userMessageId: message, reason: "Lost connection to the reply. Your message was accepted."))
+    }
+}
+
+public struct MobileVoiceState: Decodable, Sendable {
+    public let speedTenths: Int
+    public let botId: String
+    public let switchRevision: Int
+}
+
+extension MobileBotTransport {
+    private struct History: Decodable {
+        struct Message: Decodable {
+            let id, role, text, createdAt: String
+        }
+        let messages: [Message]
+    }
+
+    // The server may already have removed the header, leaving only playback context.
+    // Consume complete leading blocks only. XML in the transcript belongs to the user.
+    private static func historyUserText(_ text: String) -> String {
+        var body = text[...]
+        for tags in [["mobile_voice", "voice_mode"], ["voice_context"]] {
+            let start = body.drop(while: { $0.isWhitespace })
+            guard let tag = tags.first(where: { start.hasPrefix("<\($0)>") }),
+                  let end = start.range(of: "</\(tag)>") else { continue }
+            body = start[end.upperBound...].drop(while: { $0.isWhitespace })
+        }
+        return String(body)
+    }
+
+    public func history(botId: String) async throws -> [VoiceTurn] {
+        let epoch = generation
+        let (data, response) = try await session.data(for: request("v1", "mobile", "bots", botId, "messages"))
+        guard epoch == generation, !Task.isCancelled else { throw CancellationError() }
+        try validate(response)
+        let history = try JSONDecoder().decode(History.self, from: data)
+        var seen = Set<String>()
+        return history.messages.compactMap { message in
+            guard let role = VoiceTurn.Role(rawValue: message.role),
+                  !message.id.isEmpty, !message.text.isEmpty, seen.insert(message.id).inserted else { return nil }
+            let date = (try? Date(message.createdAt, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
+                ?? (try? Date(message.createdAt, strategy: .iso8601)) ?? .distantPast
+            let text = role == .user ? Self.historyUserText(message.text) : message.text
+            guard !text.isEmpty else { return nil }
+            let split = VoiceTextSplitter.split(text)
+            return VoiceTurn(id: "history-\(botId.utf8.count)-\(botId)-\(message.id)", role: role, botId: botId,
+                             fullText: role == .user ? text : split.full,
+                             spokenText: role == .user ? text : split.spoken, createdAt: date)
+        }
+    }
+
+    public func updateState(speedTenths: Int? = nil, botId: String? = nil) async throws -> MobileVoiceState {
+        struct Patch: Encodable { let speedTenths: Int?; let botId: String? }
+        var patch = try request("v1", "mobile", "state")
+        patch.httpMethod = "PATCH"
+        patch.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        patch.httpBody = try JSONEncoder().encode(Patch(speedTenths: speedTenths, botId: botId))
+        let (data, response) = try await session.data(for: patch)
+        try validate(response)
+        return try JSONDecoder().decode(MobileVoiceState.self, from: data)
+    }
+
+    public func observeState(_ receive: @Sendable (MobileVoiceState) async -> Void) async throws {
+        let (bytes, response) = try await session.bytes(for: request("v1", "mobile", "state"))
+        defer { bytes.task.cancel() }
+        try validate(response)
+        for try await line in bytes.lines {
+            try Task.checkCancellation()
+            guard line != "{}" else { continue }
+            let state = try JSONDecoder().decode(MobileVoiceState.self, from: Data(line.utf8))
+            await receive(state)
+        }
+    }
+}
+
+public struct NavigatorDestination: Decodable, Sendable, Equatable {
+    let latitude: Double
+    let longitude: Double
+
+    var url: URL? {
+        guard (-90...90).contains(latitude), (-180...180).contains(longitude) else { return nil }
+        return URL(string: "yandexnavi://build_route_on_map?lat_to=\(latitude)&lon_to=\(longitude)")
+    }
+}

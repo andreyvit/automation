@@ -12,11 +12,11 @@ public protocol PushRegistrationClient: Sendable {
 }
 
 public struct SkirosPushRegistrationClient: PushRegistrationClient {
-    private let http: any HTTPTransport
+    private let http: (any HTTPTransport)?
     private let allowInsecureHTTPForTesting: Bool
 
     public init(
-        http: any HTTPTransport = URLSessionHTTPTransport(),
+        http: (any HTTPTransport)? = nil,
         allowInsecureHTTPForTesting: Bool = false
     ) {
         self.http = http
@@ -110,7 +110,7 @@ public struct PushDeviceMetadata: Sendable, Equatable {
     public let appVersion: String
 
     public init(
-        bundleId: String = "com.andreyvit.AutomationMobile",
+        bundleId: String = "com.tarantsov.automation.mobile",
         deviceName: String = "iPhone",
         appVersion: String = "0.1.0"
     ) {
@@ -367,11 +367,12 @@ public actor PushRegistrationCoordinator {
             return
         }
 
+        // Reassert the first live APNs token each launch. The server may have deactivated it.
         let needsUpload = force
             || lastUploadedToken != fingerprint.deviceToken
             || lastUploadedEnvironment != fingerprint.apnsEnvironment
             || lastUploadedBaseURL != fingerprint.baseURL
-            || (lastUploadedBearerToken != nil && lastUploadedBearerToken != fingerprint.bearerToken)
+            || lastUploadedBearerToken != fingerprint.bearerToken
             || skirosUploadError != nil
 
         guard needsUpload else { return }

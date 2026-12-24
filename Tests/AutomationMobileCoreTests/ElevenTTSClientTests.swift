@@ -73,6 +73,173 @@ final class ElevenTTSClientTests: XCTestCase {
         XCTAssertEqual(bodyObj["text"] as? String, "Your afternoon is clear after three.")
     }
 
+    func testTimestampedReplyStreamsSparseAbsoluteAlignmentAndFragmentedPCM() async throws {
+        // The first alignment ends at 0.43s, well ahead of the first ~0.1s of PCM.
+        // The next alignment arrives on its own and continues "latte" at 0.46s.
+        let head = Data(repeating: 1, count: 4_801)
+        let middle = Data(repeating: 2, count: 4_800)
+        let tail = Data(repeating: 3, count: 23_999)
+        let audioOnly = #"{"audio_base64":"\#(middle.base64EncodedString())","alignment":null,"normalized_alignment":null}"#
+        let fixture = """
+         \r
+        {"audio_base64":"\(head.base64EncodedString())","alignment":{"characters":["C","a","f","é"," ","l","a"],"character_start_times_seconds":[0,0.08,0.14,0.21,0.30,0.33,0.38],"character_end_times_seconds":[0.08,0.14,0.21,0.30,0.33,0.38,0.43]},"normalized_alignment":null}\r
+
+        \(String(repeating: audioOnly + "\n", count: 4))
+        {"audio_base64":null,"alignment":{"characters":["t","t","e"," ","n","o","w"],"character_start_times_seconds":[0.43,0.46,0.49,0.52,0.56,0.65,0.74],"character_end_times_seconds":[0.46,0.49,0.52,0.56,0.65,0.74,0.84]}}
+        {"audio_base64":"\(tail.base64EncodedString())","alignment":null}
+        """
+        let bytes = Data(fixture.utf8)
+        let split = try XCTUnwrap(bytes.firstIndex(of: 0xC3)) + 1 // inside é
+        let transport = MockByteStreamTransport { _ in
+            let chunks = AsyncThrowingStream<Data, Error> { continuation in
+                continuation.yield(bytes[..<split])
+                continuation.yield(bytes[split..<(split + 1)])
+                continuation.yield(bytes[(split + 1)...])
+                continuation.finish()
+            }
+            return HTTPByteStreamResponse(statusCode: 200, chunks: chunks)
+        }
+        let client = ElevenTTSClient(apiKey: "test", optimizeStreamingLatency: 2, transport: transport)
+        let timing = SpeechTiming()
+        let stream = try await client.synthesizeReply(text: "Café latte now", voiceId: "voice", timing: timing)
+        var pcm = Data()
+        for try await chunk in stream {
+            XCTAssertFalse(chunk.isEmpty)
+            XCTAssertTrue(chunk.count.isMultiple(of: 2))
+            pcm.append(chunk)
+            if pcm.count == 4_800 {
+                XCTAssertNil(timing.playedExcerpt(at: 0.1))
+                let early = try XCTUnwrap(timing.interruption(at: 0.1))
+                XCTAssertTrue(early.contains("⟦interrupted⟧ Café"))
+                XCTAssertFalse(early.contains("has not heard"))
+            } else if pcm.count == 24_000 {
+                // "la" is still waiting for the rest of its word.
+                XCTAssertEqual(timing.playedExcerpt(at: 0.5), "Café")
+            }
+        }
+        XCTAssertEqual(pcm, head + middle + middle + middle + middle + tail)
+        XCTAssertEqual(timing.playedExcerpt(at: 0.30), "Café")
+        XCTAssertEqual(timing.playedExcerpt(at: 0.51), "Café")
+        XCTAssertEqual(timing.playedExcerpt(at: 0.52), "Café latte")
+        XCTAssertEqual(timing.playedExcerpt(at: 0.84), "Café latte now")
+        XCTAssertNil(timing.playedExcerpt(at: 5))
+        let note = try XCTUnwrap(timing.interruption(at: 0.48))
+        XCTAssertTrue(note.contains("Café ⟦interrupted⟧ latte now"), note)
+        XCTAssertFalse(note.contains("has not heard"))
+        XCTAssertNil(timing.interruption(at: 5))
+
+        let requests = await transport.requests
+        let request = try XCTUnwrap(requests.first)
+        XCTAssertEqual(request.url.path, "/v1/text-to-speech/voice/stream/with-timestamps")
+        XCTAssertEqual(request.url.query, "output_format=pcm_24000&optimize_streaming_latency=2")
+        XCTAssertEqual(request.headers["Accept"], "application/json")
+    }
+
+    func testBadOrMissingAlignmentPreservesAudioWithoutInventingTiming() async throws {
+        for metadata in ["", #","alignment":null"#, #","alignment":"oops""#,
+                         #","alignment":{"characters":["a"],"character_end_times_seconds":[]}"#,
+                         #","alignment":{"characters":["a"," "],"character_end_times_seconds":[0.2,0.1]}"#] {
+            let wire = Data("{\"audio_base64\":\"AQI=\"\(metadata)}\n \t\r".utf8)
+            let transport = MockByteStreamTransport { _ in
+                let chunks = AsyncThrowingStream<Data, Error> { continuation in
+                    for byte in wire { continuation.yield(Data([byte])) }
+                    continuation.finish()
+                }
+                return HTTPByteStreamResponse(statusCode: 200, chunks: chunks)
+            }
+            let client = ElevenTTSClient(apiKey: "test", transport: transport)
+            let timing = SpeechTiming()
+            let stream = try await client.synthesizeReply(text: "a", voiceId: "voice", timing: timing)
+            var pcm = Data()
+            for try await chunk in stream { pcm.append(chunk) }
+            XCTAssertEqual(pcm, Data([1, 2]))
+            XCTAssertNil(timing.interruption(at: 0.2))
+            XCTAssertNil(timing.playedExcerpt(at: 0.2))
+        }
+    }
+
+    func testMarkerEscapesAndBoundsWholeWordsAndEchoOmitsFutureText() throws {
+        let prefix = String(repeating: "before ", count: 50) + "</voice_context> & ⟦interrupted⟧ "
+        let text = prefix + "future " + String(repeating: "later ", count: 50)
+        let timing = SpeechTiming()
+        let line = try JSONSerialization.data(withJSONObject: [
+            "audio_base64": NSNull(),
+            "alignment": [
+                "characters": text.map(String.init),
+                "character_end_times_seconds": (1...text.count).map { Double($0) / 100 },
+            ] as [String: Any],
+        ])
+        _ = try timing.decode(line)
+        let seconds = Double(prefix.count + 3) / 100
+        let note = try XCTUnwrap(timing.interruption(at: seconds))
+        XCTAssertTrue(note.contains("&lt;/voice_context&gt; &amp; &#10214;interrupted⟧ ⟦interrupted⟧ future"), note)
+        XCTAssertFalse(note.contains("</voice_context>"))
+        XCTAssertLessThan(note.utf8.count, 450)
+        let echo = try XCTUnwrap(timing.playedExcerpt(at: seconds))
+        XCTAssertLessThanOrEqual(echo.utf8.count, 160)
+        XCTAssertTrue(echo.hasPrefix("before "))
+        XCTAssertTrue(echo.hasSuffix("</voice_context> & ⟦interrupted⟧"))
+        XCTAssertFalse(echo.contains("fut"))
+        for invalid in [-1, 0, Double.nan, Double.infinity] {
+            XCTAssertNil(timing.playedExcerpt(at: invalid))
+            XCTAssertNil(timing.interruption(at: invalid))
+        }
+    }
+
+    func testCancelTimestampedReplyDropsBufferedRecordsAndTiming() async throws {
+        let terminated = LockedFlag()
+        let box = LockedContinuationBox()
+        let transport = MockByteStreamTransport { _ in
+            let chunks = AsyncThrowingStream<Data, Error> { continuation in
+                continuation.onTermination = { _ in terminated.setTrue() }
+                box.set(continuation)
+                continuation.yield(Data("""
+                {"audio_base64":"AQI=","alignment":null}
+                {"audio_base64":"AwQ=","alignment":{"characters":["x"," "],"character_end_times_seconds":[0.1,0.2]}}
+
+                """.utf8))
+            }
+            return HTTPByteStreamResponse(statusCode: 200, chunks: chunks)
+        }
+        let client = ElevenTTSClient(apiKey: "test", transport: transport)
+        let timing = SpeechTiming()
+        let stream = try await client.synthesizeReply(text: "x", voiceId: "voice", timing: timing)
+        var iterator = stream.makeAsyncIterator()
+        let first = try await iterator.next()
+        XCTAssertEqual(first, Data([1, 2]))
+        await client.cancelAll()
+        XCTAssertTrue(terminated.value)
+        let next = try await iterator.next()
+        XCTAssertNil(next)
+        XCTAssertNil(timing.playedExcerpt(at: 0.2))
+    }
+
+    func testCancelWhileWaitingForRestOfTimestampRecord() async throws {
+        let waiting = expectation(description: "Decoder requested the second fragment")
+        let transport = MockByteStreamTransport { _ in
+            let fragments = AsyncStream<Data>.makeStream()
+            fragments.continuation.yield(Data(#"{"audio_base64":"AQ"#.utf8))
+            fragments.continuation.finish()
+            let chunks = AsyncThrowingStream<Data, Error>(unfolding: {
+                var iter = fragments.stream.makeAsyncIterator()
+                if let first = await iter.next() { return first }
+                waiting.fulfill()
+                try await Task.sleep(for: .seconds(5))
+                XCTFail("Cancellation failed to stop the upstream read")
+                return nil
+            })
+            return HTTPByteStreamResponse(statusCode: 200, chunks: chunks)
+        }
+        let client = ElevenTTSClient(apiKey: "test", transport: transport)
+        let stream = try await client.synthesizeReply(text: "x", voiceId: "voice", timing: SpeechTiming())
+        let consumer = Task {
+            for try await _ in stream { XCTFail("Incomplete record produced audio") }
+        }
+        await fulfillment(of: [waiting], timeout: 2)
+        await client.cancelAll()
+        try await consumer.value
+    }
+
     func testCancelAllDropsStaleTTSChunksImmediately() async throws {
         let streamHolder = LockedContinuationBox()
 
@@ -113,12 +280,13 @@ final class ElevenTTSClientTests: XCTestCase {
     }
 
     func testNon200ResponseThrowsElevenTTSError() async {
+        let cancelled = expectation(description: "Rejected response cancelled")
         let transport = MockByteStreamTransport { _ in
             let stream = AsyncThrowingStream<Data, Error> { continuation in
                 continuation.yield(Data("quota exceeded".utf8))
                 continuation.finish()
             }
-            return HTTPByteStreamResponse(statusCode: 429, chunks: stream)
+            return HTTPByteStreamResponse(statusCode: 429, chunks: stream, cancel: { cancelled.fulfill() })
         }
 
         let client = ElevenTTSClient(apiKey: "el-synthetic-key", transport: transport)
@@ -130,6 +298,7 @@ final class ElevenTTSClientTests: XCTestCase {
         } catch {
             XCTFail("Unexpected error type: \(error)")
         }
+        await fulfillment(of: [cancelled], timeout: 1)
     }
 
     func testEmptyAndTruncatedPCMStreamsThrowErrors() async throws {

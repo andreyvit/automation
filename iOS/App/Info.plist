@@ -2,6 +2,46 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>http</string>
+		<string>https</string>
+		<string>tel</string>
+		<string>sms</string>
+		<string>mailto</string>
+		<string>facetime</string>
+		<string>facetime-audio</string>
+		<string>yandexnavi</string>
+		<string>tg</string>
+		<string>whatsapp</string>
+		<string>signal</string>
+		<string>slack</string>
+		<string>notion</string>
+		<string>shortcuts</string>
+		<string>calshow</string>
+		<string>maps</string>
+		<string>music</string>
+		<string>spotify</string>
+		<string>youtube</string>
+		<string>zoomus</string>
+		<string>googlegmail</string>
+		<string>googledrive</string>
+		<string>googlechrome</string>
+		<string>twitter</string>
+		<string>instagram</string>
+		<string>discord</string>
+		<string>obsidian</string>
+		<string>workflowy</string>
+		<string>things</string>
+		<string>bear</string>
+		<string>x-apple-reminder</string>
+		<string>app-settings</string>
+		<string>automationmobile</string>
+	</array>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>com.tarantsov.automation.mobile.healthsync</string>
+	</array>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
@@ -18,36 +58,39 @@
 	<string>$(PRODUCT_BUNDLE_PACKAGE_TYPE)</string>
 	<key>CFBundleShortVersionString</key>
 	<string>$(MARKETING_VERSION)</string>
-	<key>CFBundleVersion</key>
-	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
 			<key>CFBundleTypeRole</key>
 			<string>Editor</string>
 			<key>CFBundleURLName</key>
-			<string>com.andreyvit.AutomationMobile</string>
+			<string>com.tarantsov.automation.mobile</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>automationmobile</string>
 			</array>
 		</dict>
 	</array>
+	<key>CFBundleVersion</key>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSCameraUsageDescription</key>
 	<string>Automation Mobile uses the camera to scan setup bundle and T3 pairing QR codes.</string>
 	<key>NSHealthShareUsageDescription</key>
 	<string>Automation Mobile reads Apple Health metrics to export daily summaries to your Automation Server.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Share recent image thumbnails and selected photos with agents connected to your Automation server on request. Limited access shows only photos you select.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Automation Mobile uses the microphone for hands-free voice conversations with your T3 bots.</string>
-	<key>BGTaskSchedulerPermittedIdentifiers</key>
-	<array>
-		<string>com.andreyvit.AutomationMobile.healthsync</string>
-	</array>
-	<key>UIBackgroundModes</key>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
+	<key>NSAlarmKitUsageDescription</key>
+    <string>Allow emergency wake-up requests from your agents to ring even in Silent Mode and Sleep Focus.</string>
+    <key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>
+        <string>remote-notification</string>
 		<string>fetch</string>
 	</array>
 	<key>UILaunchScreen</key>

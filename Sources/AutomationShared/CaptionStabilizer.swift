@@ -1,6 +1,8 @@
 import Foundation
 
-struct CaptionStabilizer: Sendable {
+package struct CaptionStabilizer: Sendable {
+    package init() {}
+
     private static let sentencePunctuation: Set<Character> = [".", ",", "!", "?", ";", ":", "…"]
 
     private var shownWords: [String] = []
@@ -15,12 +17,12 @@ struct CaptionStabilizer: Sendable {
         return result.isEmpty ? original : result
     }
 
-    mutating func reset() {
+    package mutating func reset() {
         shownWords = []
         previousNorm = nil
     }
 
-    mutating func update(_ rawPartial: String) -> String {
+    package mutating func update(_ rawPartial: String) -> String {
         let newWords = rawPartial.trimmingCharacters(in: .whitespacesAndNewlines)
             .split(whereSeparator: \.isWhitespace)
             .map(String.init)

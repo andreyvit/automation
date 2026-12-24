@@ -313,7 +313,7 @@ final class T3WebSocketClientTests: XCTestCase {
             var collected: [T3RunEvent] = []
             for await event in stream {
                 collected.append(event)
-                if case .completed(_, let runId, _, _) = event, runId == "run-sentinel" {
+                if case .completed(_, let runId, _, _, _, _) = event, runId == "run-sentinel" {
                     break
                 }
             }

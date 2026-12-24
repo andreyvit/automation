@@ -138,6 +138,9 @@ final class JevTurnEndGatekeeperTests: XCTestCase {
             "check my calendar, go ahead.",
             "Check my calendar, over!",
             "Check my calendar. Over.",
+            "Check my calendar. That's it over.",
+            "Check my calendar. Thats it over.",
+            "Check my calendar. That’s it, over.",
             "Send the summary. Execute on that.",
             "Okay, do it.",
             "Here is my plan, what do you think?",
@@ -354,7 +357,193 @@ final class JevTurnEndGatekeeperTests: XCTestCase {
         XCTAssertEqual(RedirectStubURLProtocol.requestedURLs.map(\.absoluteString), ["https://api.typesafe.ai/v1/systemone"])
     }
 
+    func testVoiceControlsUseConfiguredTargetsAndRequireStrongDiscardEvidence() async throws {
+        let bot = BotProfile(id: "automation-mobile", name: "Automation Mobile", threadId: "fixture",
+                             environmentId: "fixture", voiceId: "voice", accentHex: "#aaaaaa", turnPolicy: .brisk, pinned: true)
+        for (text, choice, score, expected) in [
+            ("Switched automation.", "bot0", 0.91, VoiceCommand.agent(bot.id) as VoiceCommand?),
+            ("Switch somewhere.", "bot0", 0.55, nil),
+            ("Throw away this dictation.", "discard", 0.99, .discardDictation),
+            ("Clear the draft email.", "discard", 1.0, nil),
+            ("Please clear my draft.", "discard", 0.87, nil),
+            ("Do not clear my draft.", "discard", 1.0, nil),
+            ("I said clear my draft.", "discard", 1.0, nil),
+            ("«Сотри диктовку»", "discard", 1.0, nil),
+            ("Сотри диктовку.", "discard", 1.0, .discardDictation)
+        ] {
+            let transport = MockJevTransport { _ in
+                var probabilities = ["none": 1 - score, "discard": 0.0, "bot0": 0.0]
+                probabilities[choice] = score
+                return try self.jsonResponse(["model": JevTurnEndClient.defaultModel, "answers": [
+                    "action": ["type": "choice", "choice": choice, "probabilities": probabilities]
+                ]])
+            }
+            let gate = JevTurnEndGatekeeper(apiKey: syntheticKey, http: transport)
+            let result = await gate.voiceControl(text, bots: [bot])
+            XCTAssertEqual(result, expected, text)
+        }
+    }
+
+    func testSendItIsAHandoffForBothPolicies() async throws {
+        for policy in [TurnGatekeeperPolicy.brisk, .patient] {
+            let transport = MockJevTransport { request in
+                let body = try XCTUnwrap(request.body)
+                XCTAssertTrue(String(decoding: body, as: UTF8.self).contains("send it"))
+                return try self.jsonResponse(["model": JevTurnEndClient.defaultModel, "answers": [
+                    "turn_action": ["type":"choice", "choice":"send", "confidence":1.0,
+                                    "probabilities":["send":1.0, "wait":0.0]]
+                ]])
+            }
+            let gate = JevTurnEndGatekeeper(apiKey: syntheticKey, http: transport)
+            let decision = await gate.evaluate(draft: "I felt anxious at lunch. Send it.", policy: policy)
+            XCTAssertEqual(decision.outcome, .send)
+            XCTAssertEqual(decision.source, .jev)
+        }
+    }
+
+    func testDictationStartChecksWholePhraseAndRejectsMalformedScores() async throws {
+        for (score, expected) in [(0.1, DictationIntent.background), (0.5, .uncertain), (0.9, .directed), (1.2, nil)] {
+            let transport = MockJevTransport { _ in
+                try self.jsonResponse(["model": JevTurnEndClient.defaultModel, "answers": [
+                    "addressed": ["type": "noul", "noul": score]
+                ]])
+            }
+            let gate = JevTurnEndGatekeeper(client: JevTurnEndClient(apiKey: syntheticKey, http: transport))
+            do {
+                let result = try await gate.dictationIntent("Uh yeah check flights", recentReply: "Tomorrow?")
+                XCTAssertEqual(result, expected)
+            } catch JevClientError.invalidResponse {
+                XCTAssertNil(expected)
+            }
+            let requests = await transport.requests
+            let body = try XCTUnwrap(requests.first?.body)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            let state = try XCTUnwrap(json["state"] as? [String: Any])
+            XCTAssertEqual(state["transcript"] as? String, "Uh yeah check flights")
+            XCTAssertEqual(state["bot_last_sentence"] as? String, "Tomorrow?")
+            let questions = try XCTUnwrap(json["questions"] as? [String: Any])
+            XCTAssertEqual(Set(questions.keys), ["addressed"])
+        }
+    }
+
+    // MARK: - Intent while the assistant is still speaking
+
+    func testPlaybackUsesOnlyInterruptionAndRepeatQuestionsInOneRequest() async throws {
+        let transport = MockJevTransport { _ in
+            try self.jsonResponse(["model": JevTurnEndClient.defaultModel, "answers": [
+                "wants_interrupt": ["type": "noul", "noul": 0.01],
+                "wants_repeat": ["type": "noul", "noul": 0.01],
+            ]])
+        }
+        let gate: any PlaybackIntentClassifier = JevTurnEndGatekeeper(client: JevTurnEndClient(
+            apiKey: syntheticKey, maxBotSentenceWords: 3, http: transport
+        ))
+        let intent = await gate.playbackIntent(transcript: "I got it", played: "You said “stop talking”")
+        XCTAssertEqual(intent, .keepSpeaking)
+        let requests = await transport.requests
+        XCTAssertEqual(requests.count, 1)
+        let body = try XCTUnwrap(requests.first?.body)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let state = try XCTUnwrap(json["state"] as? [String: Any])
+        XCTAssertEqual(state["transcript"] as? String, "I got it")
+        XCTAssertEqual(state["bot_last_sentence"] as? String, "said “stop talking”")
+        XCTAssertEqual(state["after_barge_in"] as? Bool, false)
+        XCTAssertNil(state["silence_seconds"])
+        let questions = try XCTUnwrap(json["questions"] as? [String: [String: String]])
+        XCTAssertEqual(Set(questions.keys), ["wants_interrupt", "wants_repeat"])
+        XCTAssertEqual(questions["wants_interrupt"]?["type"], "noul")
+        XCTAssertEqual(questions["wants_repeat"]?["type"], "noul")
+    }
+
+    func testPlaybackRequiresClearConsistentScoresBeforeActing() async {
+        let cases: [(String, Double, Double, PlaybackIntent)] = [
+            ("uh-huh", 0.20, 0.20, .keepSpeaking),
+            ("She said “repeat that”", 0.01, 0.01, .keepSpeaking),
+            ("stop", 0.80, 0.01, .interrupt),
+            ("No, Tuesday", 0.99, 0.01, .interrupt),
+            ("What about tomorrow?", 0.99, 0.01, .interrupt),
+            ("Повтори ответ", 0.99, 0.90, .repeatReply),
+            ("What?", 0.50, 0.01, .uncertain),
+            ("Again?", 0.99, 0.89, .uncertain),
+            ("repeat", 0.01, 0.99, .uncertain),
+        ]
+        for (transcript, interrupt, replay, expected) in cases {
+            let transport = MockJevTransport { _ in
+                try self.jsonResponse(["model": JevTurnEndClient.defaultModel, "answers": [
+                    "wants_interrupt": ["type": "noul", "noul": interrupt],
+                    "wants_repeat": ["type": "noul", "noul": replay],
+                ]])
+            }
+            let gate = JevTurnEndGatekeeper(apiKey: syntheticKey, http: transport)
+            let intent = await gate.playbackIntent(transcript: transcript, played: nil)
+            XCTAssertEqual(intent, expected, transcript)
+        }
+    }
+
+    func testPlaybackUnavailableOrInvalidAnswersAreUncertain() async throws {
+        let yes = ["type": "noul", "noul": 0.99] as [String: Any]
+        let badAnswers: [[String: Any]] = [
+            ["wants_interrupt": yes],
+            ["wants_repeat": yes],
+            ["wants_interrupt": ["type": "choice", "noul": 0.99], "wants_repeat": yes],
+            ["wants_interrupt": yes, "wants_repeat": ["type": "noul", "noul": 1.01]],
+        ]
+        for answers in badAnswers {
+            let response = try jsonResponse(["model": JevTurnEndClient.defaultModel, "answers": answers])
+            let gate = JevTurnEndGatekeeper(apiKey: syntheticKey, http: MockJevTransport { _ in response })
+            let intent = await gate.playbackIntent(transcript: "Say that again", played: nil)
+            XCTAssertEqual(intent, .uncertain)
+        }
+        let offline = MockJevTransport { _ in throw URLError(.notConnectedToInternet) }
+        for key in ["", syntheticKey] {
+            let gate = JevTurnEndGatekeeper(apiKey: key, http: offline)
+            let intent = await gate.playbackIntent(transcript: "stop", played: nil)
+            XCTAssertEqual(intent, .uncertain)
+        }
+        let requestCount = await offline.requestCount()
+        XCTAssertEqual(requestCount, 1)
+    }
+
+    func testPlaybackSkipsEmptyOrTruncatedInput() async {
+        let transport = MockJevTransport { _ in
+            XCTFail("No playback classification expected")
+            throw CancellationError()
+        }
+        let gate = JevTurnEndGatekeeper(client: JevTurnEndClient(apiKey: syntheticKey, maxDraftWords: 2, http: transport))
+        let empty = await gate.playbackIntent(transcript: "  ", played: nil)
+        let truncated = await gate.playbackIntent(transcript: "Don't repeat that", played: nil)
+        XCTAssertEqual(empty, .keepSpeaking)
+        XCTAssertEqual(truncated, .uncertain)
+    }
+
     // MARK: - Request Encoding, Bounded Payload & Safe Stop-Only Eligibility
+
+    func testPlaybackRiskBypassesFastPathsAndChecksBothVoicesTogether() async throws {
+        for (draft, interrupted, user, expected) in [
+            ("go ahead", false, 0.01, GatekeeperOutcome.echoOnly),
+            ("stop talking", true, 0.01, .echoOnly),
+            ("go ahead no", false, 0.99, .mixedSend),
+            ("go ahead no", true, 0.4, .mixedWait)
+        ] {
+            let transport = MockJevTransport { _ in
+                try self.jsonResponse(["model": "jev-1.16.0", "answers": [
+                    "turn_action": ["type": "choice", "choice": "send", "confidence": 0.99,
+                                    "probabilities": ["wait": 0.01, "send": 0.99]],
+                    "has_crosstalk": ["type": "noul", "noul": 0.99],
+                    "has_user_speech": ["type": "noul", "noul": user],
+                ]])
+            }
+            let gate = JevTurnEndGatekeeper(apiKey: syntheticKey, http: transport)
+            let outcome = await gate.evaluate(draftTail: draft, botLastSentence: "go ahead stop talking",
+                policy: .brisk, afterBargeIn: interrupted)
+            XCTAssertEqual(outcome, expected)
+            let request = await transport.lastRequest()
+            let body = try XCTUnwrap(request?.body)
+            let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            let questions = try XCTUnwrap(decoded["questions"] as? [String: Any])
+            XCTAssertEqual(Set(questions.keys), ["turn_action", "has_crosstalk", "has_user_speech"])
+        }
+    }
 
     func testShortBargeInDraftIncludesParallelStopOnlyQuestion() async throws {
         let transport = MockJevTransport { _ in

@@ -7,6 +7,9 @@ public enum GatekeeperOutcome: String, Sendable, Equatable {
     case wait
     case send
     case stopOnly
+    case echoOnly
+    case mixedWait
+    case mixedSend
 }
 
 public protocol TurnEndGatekeeper: Sendable {
