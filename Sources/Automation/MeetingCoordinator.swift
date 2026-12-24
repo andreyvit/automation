@@ -21,6 +21,10 @@ final class MeetingCoordinator {
     private var isStarting = false
     private var cancelPendingStart = false
     private var pendingTerminateSender: NSApplication?
+    private var startPromptState: MeetingStartPromptStateMachine
+    private let startPromptModel = MeetingStartPromptModel()
+    private var startPromptPanel: MeetingStartPromptPanel?
+    private var startCountdownTask: Task<Void, Never>?
     private var stopPromptState: MeetingStopPromptStateMachine
     private let stopPromptModel = MeetingStopPromptModel()
     private var stopPromptPanel: MeetingStopPromptPanel?
@@ -40,6 +44,7 @@ final class MeetingCoordinator {
         initialTimeout: TimeInterval = MeetingStopPromptStateMachine.defaultInitialTimeout,
         snoozeTimeout: TimeInterval = MeetingStopPromptStateMachine.defaultSnoozeTimeout,
         countdownSeconds: Int = MeetingStopPromptStateMachine.defaultCountdownSeconds,
+        startCountdownSeconds: Int = MeetingStartPromptStateMachine.defaultCountdownSeconds,
         meetingEndedGrace: TimeInterval = MeetingStopPromptStateMachine.defaultMeetingEndedGrace,
         now: @escaping () -> Date = Date.init,
         beep: (() -> Void)? = nil,
@@ -48,6 +53,7 @@ final class MeetingCoordinator {
         self.store = store ?? MeetingStore()
         self.t3MCP = t3MCP
         self.pipeline = MeetingPipeline(t3MCP: t3MCP)
+        self.startPromptState = MeetingStartPromptStateMachine(countdownSeconds: startCountdownSeconds)
         self.stopPromptState = MeetingStopPromptStateMachine(
             initialTimeout: initialTimeout,
             snoozeTimeout: snoozeTimeout,
@@ -57,6 +63,7 @@ final class MeetingCoordinator {
         self.now = now
         self.beepHandler = beep
         self.showPromptPanel = showPromptPanel
+        self.startPromptModel.totalSeconds = startCountdownSeconds
         self.stopPromptModel.totalSeconds = countdownSeconds
         wireActions()
     }
@@ -88,6 +95,7 @@ final class MeetingCoordinator {
     }
 
     func stop() {
+        cancelStartPrompt()
         cancelStopTimersAndPrompt()
         speakerReader.stopSampling()
         monitor.stop()
@@ -121,6 +129,11 @@ final class MeetingCoordinator {
         store.onConnectT3 = { [weak self] in self?.connectT3() }
         store.onRefreshT3Status = { [weak self] in self?.refreshT3Status() }
         store.onOpenRecordings = { [weak self] in self?.openRecordingsHandler() }
+        startPromptModel.onIgnore = { [weak self] in self?.ignoreCurrentMeeting() }
+        startPromptModel.onRecord = { [weak self] in
+            guard let self else { return }
+            self.applyStartPromptAction(self.startPromptState.recordNow(), trigger: .manual)
+        }
         stopPromptModel.onIgnore = { [weak self] in self?.keepRecording() }
         stopPromptModel.onFinish = { [weak self] in self?.stopRecording() }
     }
@@ -136,6 +149,7 @@ final class MeetingCoordinator {
                 store.ignoredMeetingKey = nil
             }
             if store.isRecording {
+                cancelStartPrompt()
                 stopProposalTask?.cancel()
                 stopProposalTask = nil
                 applyStopPromptAction(stopPromptState.meetingDetected())
@@ -148,14 +162,75 @@ final class MeetingCoordinator {
                 } else {
                     stopZoomSpeakerSampling()
                 }
+            } else if !isStarting {
+                let action = startPromptState.meetingDetected(
+                    meeting,
+                    isRecording: false,
+                    ignoredMeetingKey: store.ignoredMeetingKey,
+                    at: now()
+                )
+                applyStartPromptAction(action, trigger: .auto)
             }
         } else {
             store.ignoredMeetingKey = nil
             stopZoomSpeakerSampling()
+            applyStartPromptAction(startPromptState.meetingEnded(), trigger: .auto)
             if store.isRecording && stopPromptState.recordingSawMeeting && previous != nil {
                 scheduleStopProposal()
             }
         }
+    }
+
+    private func startStartCountdownLoop() {
+        startCountdownTask?.cancel()
+        startCountdownTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled, let self, !self.store.isRecording, !self.isStarting,
+                      self.startPromptState.isPromptOpen else { return }
+                let action = self.startPromptState.tickCountdown(at: self.now())
+                self.applyStartPromptAction(action, trigger: .auto)
+                if case .startRecording = action { return }
+            }
+        }
+    }
+
+    private func applyStartPromptAction(_ action: MeetingStartPromptAction, trigger: MeetingTrigger) {
+        switch action {
+        case .none:
+            return
+        case .showPrompt(let meeting, let remainingSeconds):
+            startPromptModel.meeting = meeting
+            startPromptModel.remainingSeconds = remainingSeconds
+            startPromptModel.totalSeconds = startPromptState.countdownSeconds
+            if showPromptPanel {
+                let panel = startPromptPanel ?? MeetingStartPromptPanel(model: startPromptModel)
+                startPromptPanel = panel
+                panel.showCentered()
+            }
+            startStartCountdownLoop()
+            log.notice("Proposing start recording for \(meeting.appName, privacy: .public) (\(remainingSeconds)s countdown)")
+        case .updatePrompt(let meeting, let remainingSeconds):
+            startPromptModel.meeting = meeting
+            startPromptModel.remainingSeconds = remainingSeconds
+        case .dismissPrompt:
+            startCountdownTask?.cancel()
+            startCountdownTask = nil
+            startPromptPanel?.orderOut(nil)
+        case .startRecording:
+            startCountdownTask?.cancel()
+            startCountdownTask = nil
+            startPromptPanel?.orderOut(nil)
+            log.notice("Starting meeting recording from start prompt (trigger=\(trigger.rawValue, privacy: .public))")
+            startRecording(trigger: trigger)
+        }
+    }
+
+    private func cancelStartPrompt() {
+        startCountdownTask?.cancel()
+        startCountdownTask = nil
+        _ = startPromptState.recordingStarted()
+        startPromptPanel?.orderOut(nil)
     }
 
     private func scheduleStopProposal() {
@@ -278,11 +353,14 @@ final class MeetingCoordinator {
 
     private func ignoreCurrentMeeting() {
         store.ignoredMeetingKey = store.activeMeeting?.key
+        applyStartPromptAction(startPromptState.ignore(), trigger: .auto)
+        log.notice("Ignored start recording prompt for current meeting")
     }
 
     // MARK: - Start / Stop Recording (Non-Toggle)
 
     func startRecording(trigger: MeetingTrigger = .manual) {
+        cancelStartPrompt()
         guard !store.isRecording, !isStarting else {
             log.notice("Start recording ignored: already recording or starting")
             return
@@ -399,9 +477,13 @@ final class MeetingCoordinator {
             return
         }
 
+        cancelStartPrompt()
         cancelStopTimersAndPrompt()
         stopZoomSpeakerSampling()
         monitor.setRecordingActive(false)
+        if let active = store.activeMeeting {
+            store.ignoredMeetingKey = active.key
+        }
 
         let finalSpeakers = store.recordingSpeakers
         let finalMeeting = store.recordingMeeting
@@ -702,6 +784,7 @@ final class MeetingCoordinator {
     }
 
     private func stopAndTerminate(_ sender: NSApplication) {
+        cancelStartPrompt()
         cancelStopTimersAndPrompt()
         stopZoomSpeakerSampling()
         monitor.setRecordingActive(false)

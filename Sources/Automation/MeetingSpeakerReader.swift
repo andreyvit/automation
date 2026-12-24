@@ -639,8 +639,10 @@ final class MeetingSpeakerReader {
         DumpCheckpoint(tag: "start", delaySeconds: 0),
         DumpCheckpoint(tag: "2m", delaySeconds: 120),
         DumpCheckpoint(tag: "10m", delaySeconds: 600),
+        DumpCheckpoint(tag: "20m", delaySeconds: 1200),
     ]
 
+    static let defaultMaxSamplingDuration: TimeInterval = 20 * 60
     private static let maxNodes = 600
     private static let maxDepth = 12
     private static let maxDumpBytes = 32_768
@@ -765,7 +767,7 @@ final class MeetingSpeakerReader {
         }
 
         let elapsed = max(0, nowProvider().timeIntervalSince(startedAt ?? nowProvider()))
-        if elapsed > 610 {
+        if elapsed > Self.defaultMaxSamplingDuration + 10 {
             stopSamplingLocked()
             return
         }
@@ -785,7 +787,7 @@ final class MeetingSpeakerReader {
                 )
             }
         }
-        if postElapsed >= 600 {
+        if postElapsed >= Self.defaultMaxSamplingDuration {
             stopSamplingLocked()
         }
 
