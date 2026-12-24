@@ -101,7 +101,54 @@ func (o *observer) observe(i turnItem) {
 	o.report(i.MessageID, i.Text)
 }
 
+func screenOnly(text string) bool {
+	for text != "" {
+		body, ok := strings.CutPrefix(text, "<screen_only>")
+		if !ok {
+			return false
+		}
+		_, tail, ok := strings.Cut(body, "</screen_only>")
+		if !ok {
+			return false
+		}
+		text = strings.TrimSpace(tail)
+	}
+	return true
+}
+
+// Background wakeups can append a display-only final to the same run.
+// Keep explicit finals together for Mobile, without promoting progress,
+// delegated messages or unphased streaming snapshots to spoken answers.
+func mobileAnswer(items []turnItem, best turnItem) string {
+	text := strings.TrimSpace(best.Text)
+	if best.Phase != "final_answer" || text == "" || !screenOnly(text) {
+		return best.Text
+	}
+	var earlier []turnItem
+	for _, i := range items {
+		if i.Ordinal < best.Ordinal && i.Phase == "final_answer" && i.Delivery != "async" &&
+			i.settled(best.ThreadID, best.RunID) && (i.MessageID == "" || i.MessageID != best.MessageID) {
+			earlier = append(earlier, i)
+		}
+	}
+	slices.SortStableFunc(earlier, func(a, b turnItem) int { return cmp.Compare(a.Ordinal, b.Ordinal) })
+	var parts []string
+	seen := map[string]bool{}
+	for _, i := range earlier {
+		if i.MessageID != "" && seen[i.MessageID] {
+			continue
+		}
+		seen[i.MessageID] = true
+		parts = append(parts, strings.TrimSpace(i.Text))
+	}
+	return strings.Join(append(parts, text), "\n\n")
+}
+
 func (p projection) result(thread, id string) (bridge.Result, error) {
+	return p.runResult(thread, id, false)
+}
+
+func (p projection) runResult(thread, id string, mobile bool) (bridge.Result, error) {
 	var result bridge.Result
 	if p.Thread.ID != thread {
 		return result, ErrProtocol
@@ -157,6 +204,9 @@ func (p projection) result(thread, id string) (bridge.Result, error) {
 			}
 		}
 		result.Text = best.Text
+		if mobile {
+			result.Text = mobileAnswer(p.TurnItems, best)
+		}
 		result.OpenURL, result.Navigation = p.actions(thread, id)
 	}
 	return result, nil
@@ -282,7 +332,7 @@ func (c *Client) Wait(ctx context.Context, thread, id string, progress bridge.Pr
 			default:
 				return zero, ErrProtocol
 			}
-			result, err := p.result(thread, id)
+			result, err := p.runResult(thread, id, progress != nil)
 			if err != nil {
 				return zero, err
 			}

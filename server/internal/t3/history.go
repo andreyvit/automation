@@ -110,10 +110,14 @@ func (p projection) history() []bridge.HistoryMessage {
 			finals[i.RunID] = i
 		}
 	}
-	answers := map[string]bool{}
+	answers := map[string]string{}
 	for _, r := range p.Runs {
 		if r.ThreadID == p.Thread.ID && r.Status == "completed" && (human[r.UserMessageID] || humanRuns[r.ID]) {
-			answers[finals[r.ID].MessageID] = true
+			best := finals[r.ID]
+			answers[best.MessageID] = ""
+			if combined := mobileAnswer(p.TurnItems, best); combined != best.Text {
+				answers[best.MessageID] = combined
+			}
 		}
 	}
 	sort.SliceStable(p.Messages, func(i, j int) bool { return p.Messages[i].CreatedAt.Before(p.Messages[j].CreatedAt) })
@@ -124,10 +128,14 @@ func (p projection) history() []bridge.HistoryMessage {
 			continue
 		}
 		text := strings.TrimSpace(m.Text)
+		answer, isAnswer := answers[m.ID]
 		switch {
 		case m.Role == "user" && human[m.ID]:
 			text = stripVoice(text)
-		case m.Role == "assistant" && answers[m.ID]:
+		case m.Role == "assistant" && isAnswer:
+			if answer != "" {
+				text = strings.TrimSpace(answer)
+			}
 		default:
 			continue
 		}

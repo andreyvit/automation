@@ -55,3 +55,36 @@ func TestOlderConversationItems(t *testing.T) {
 		t.Fatal("older message filtering")
 	}
 }
+
+func TestMobileScreenOnlyWakeup(t *testing.T) {
+	var p projection
+	p.Thread.ID = "t"
+	p.Runs = []run{{ID: "r", ThreadID: "t", UserMessageID: "u", Status: "completed"}}
+	at := time.Now()
+	p.Messages = []transcriptMessage{{ThreadID: "t", ID: "u", Role: "user", CreatedBy: "user", CreatedAt: at, Text: "Question"}}
+	item := func(n int64, text string) turnItem {
+		return turnItem{Type: "assistant_message", ThreadID: "t", RunID: "r", MessageID: strconv.Itoa(int(n)), Ordinal: n, Text: text, Status: "completed", Phase: "final_answer"}
+	}
+	first, second, last := item(1, "First."), item(3, "Second."), item(4, "\n\n<screen_only>Details</screen_only>")
+	for _, change := range []func(*turnItem){func(i *turnItem) { i.ThreadID = "other" }, func(i *turnItem) { i.RunID = "other" }, func(i *turnItem) { i.Delivery = "async" }, func(i *turnItem) { i.ParentItemID = "child" }, func(i *turnItem) { i.Streaming = true }, func(i *turnItem) { i.Phase = "commentary" }} {
+		x := item(2, "Excluded")
+		change(&x)
+		p.TurnItems = append(p.TurnItems, x)
+	}
+	p.TurnItems = append(p.TurnItems, last, second, first, first)
+	p.Messages = append(p.Messages, transcriptMessage{ThreadID: "t", ID: last.MessageID, Role: "assistant", CreatedAt: at, Text: last.Text})
+	want := "First.\n\nSecond.\n\n<screen_only>Details</screen_only>"
+	got, err := p.runResult("t", "r", true)
+	if err != nil || got.Text != want {
+		t.Fatalf("%q %v", got.Text, err)
+	}
+	if h := p.history(); len(h) != 2 || h[1].Text != want {
+		t.Fatal(h)
+	}
+	if plain, _ := p.result("t", "r"); plain.Text != last.Text {
+		t.Fatal("changed non-mobile reply")
+	}
+	if got := mobileAnswer(p.TurnItems, second); got != "Second." {
+		t.Fatal(got)
+	}
+}
