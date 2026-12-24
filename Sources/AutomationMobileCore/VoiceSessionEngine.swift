@@ -2004,7 +2004,7 @@ public actor VoiceSessionEngine {
         // would start an unrelated reply (and a second pre-speech beep).
         let segment = state.draft.provisionalText.isEmpty ? state.draft.committedSegments.last ?? "" : state.draft.provisionalText
         var resolved = VoiceCommand.draftControl(segment, bots: bots)
-        if resolved == nil, VoiceCommand.parse(segment, bots: bots) == nil,
+        if resolved == nil, !hasExplicitHandoff(state), VoiceCommand.parse(segment, bots: bots) == nil,
            state.pendingDispatch == nil, !state.mixedSpeech,
            let (sentence, kept) = VoiceCommand.controlSentence(segment),
            let classifier = gatekeeper as? any VoiceControlClassifier {
@@ -4320,6 +4320,17 @@ public actor VoiceSessionEngine {
         patientHoldingTask = nil
     }
 
+    // Scribe can revise away a clear ending during an otherwise silent pause.
+    // Give the normal gatekeeper an earlier look, without bypassing send grace.
+    private func hasExplicitHandoff(_ state: PerBotState) -> Bool {
+        guard !afterBargeIn, echoCandidate == nil, !state.mixedSpeech,
+              state.pendingDispatch == nil else { return false }
+        let text = state.draft.fullText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let last = Self.words(String(text.suffix(20))).last,
+              ["ahead", "it", "давай"].contains(last) else { return false }
+        return TurnEndRules.requestsEarlyEvaluation(text)
+    }
+
     private func schedulePauseEvaluationTimer(for bot: BotProfile) {
         cancelPauseEvaluationTimer()
         guard let state = botStates[bot.id], !state.visibleDraft.isEmpty else { return }
@@ -4329,7 +4340,7 @@ public actor VoiceSessionEngine {
             scheduleSendGrace(expectedRevision: state.draft.revision, for: bot)
             return
         }
-        let delay = TurnGatekeeperPolicy.forTurnPolicy(bot.turnPolicy).silenceThresholdSeconds
+        let delay = hasExplicitHandoff(state) ? 0.85 : TurnGatekeeperPolicy.forTurnPolicy(bot.turnPolicy).silenceThresholdSeconds
         let botId = bot.id
         let expectedSessionGen = sessionGeneration
         let expectedSpeechEpoch = speechEpoch

@@ -298,6 +298,13 @@ public enum TurnEndRules {
         (["прием"], "trailing_handoff_priem"),
     ]
 
+    // Timing hint only. Jev still judges “send it” in context.
+    static func requestsEarlyEvaluation(_ text: String) -> Bool {
+        guard !text.hasSuffix("?"), let clause = parseClauses(text).last,
+              !clause.containsQuote else { return false }
+        return [["send", "it"], ["go", "ahead"], ["давай"]].contains(clause.tokens)
+    }
+
     // Negation words that must never appear inside an instant-send handoff clause.
     private static let negationWords: Set<String> = [
         "don't", "dont", "didn't", "didnt", "never", "not", "не",

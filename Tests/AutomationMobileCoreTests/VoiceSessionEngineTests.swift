@@ -3167,6 +3167,42 @@ final class VoiceSessionEngineTests: XCTestCase {
 
     /// End-to-end pause-timer wiring with real `JevTurnEndGatekeeper` (rules path, zero network):
     /// 1.2 s pause on `.brisk` bot with trailing handoff -> `.grace` (600 ms) -> auto-dispatch!
+    func testPatientExplicitHandoffSurvivesShortStableWindow() async throws {
+        for ending in ["Go ahead.", "Go ahead. Go ahead.", "Send it.", "Давай."] {
+            let h = await EngineHarness.make(initialBotId: EngineHarness.patientBot.id, gatekeeperOutcome: .send)
+            await h.engine.tapOrb()
+            let scribe = try XCTUnwrap(h.scribeFactory.latestSession)
+            let text = "I've finished my thought. " + ending
+            XCTAssertTrue(TurnEndRules.requestsEarlyEvaluation(text))
+            await scribe.emit(.partial(text))
+            await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.85) }
+            await h.clock.advance(by: 0.86)
+            await h.clock.waitUntil { await h.engine.currentState().phase == .grace }
+            await h.clock.advance(by: 0.61)
+            await h.clock.waitUntil { await h.transport.dispatched.count == 1 }
+            await h.engine.shutdown()
+        }
+    }
+
+    func testPatientHandoffContinuationCancelsAndRestoresReflectivePause() async throws {
+        let h = await EngineHarness.make(initialBotId: EngineHarness.patientBot.id, gatekeeperOutcome: .send)
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.tapOrb()
+        let scribe = try XCTUnwrap(h.scribeFactory.latestSession)
+        await scribe.emit(.partial("My plan. Go ahead."))
+        await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.85) }
+        await h.clock.advance(by: 0.86)
+        await h.clock.waitUntil { await h.engine.currentState().phase == .grace }
+        for text in ["My plan. Go ahead and wait.", "Don't send it.", "I said ‘go ahead’.", "Should I go ahead?"] {
+            await scribe.emit(.partial(text))
+            await h.clock.waitUntil { await h.engine.currentState().liveDraftText == text }
+            await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 2.5) }
+            await h.clock.advance(by: 1.6)
+            let count = await h.transport.dispatched.count
+            XCTAssertEqual(count, 0)
+        }
+    }
+
     func testPauseTimerTriggersJevTurnEndGatekeeperAndGraceDispatch() async throws {
         let clock = FakeVoiceClock()
         let scribeFactory = FakeScribeFactory()

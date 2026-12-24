@@ -41,6 +41,8 @@ Say “Check my calendar. Over.” Leave a short pause. “That’s it, over”,
 | Chief, BH, Automation | After 1.2 seconds without a transcript change | A complete request, question, answer or clear handoff. Background context alone may wait. |
 | Therapy | After 2.5 seconds | A direct question or explicit handoff. Reflection alone can continue. After eight seconds you may see Holding. |
 
+For a separate closing phrase like “Go ahead”, “Send it” or “Давай”, the app checks after 0.85 seconds of stable text outside playback and echo checks. New speech can still cancel the send during grace. Jev still checks “Send it” in context.
+
 The app handles clear closing phrases locally. Jev judges ambiguous wording, including missing punctuation. “Think it over,” quoted examples and a bare “over” with no message are not radio commands. A send decision starts a 0.6-second grace period. Recognition, Jev and network time can add delay.
 
 After the agent asks a question, a short answer such as “Oh, yes. Absolutely. Over.” can go straight to the 0.6-second send countdown. This shortcut applies only within 90 seconds of a question played in the same chat. Keep talking to cancel the countdown. Without a recent question, the app still checks whether you are talking to the agent.
