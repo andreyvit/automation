@@ -45,6 +45,7 @@ type BotProfile struct {
 }
 
 type API struct {
+	wakeChanged     chan struct{}
 	healthMu        sync.Mutex
 	push            pushService
 	signal          stateSignal
@@ -77,7 +78,7 @@ func New(db *bolt.DB, b Bundle, routes map[string]string, client bridge.Client) 
 		}
 		allowed[bot.ID], threads[thread] = thread, true
 	}
-	return &API{db: db, routes: allowed, client: client, bundle: b, now: time.Now}, nil
+	return &API{wakeChanged: make(chan struct{}, 1), db: db, routes: allowed, client: client, bundle: b, now: time.Now}, nil
 }
 
 // Mint is called only from the private local socket. Restart discards any OTP.
@@ -112,6 +113,8 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("PUT /v1/health/days/{day}", a.putHealthDay)
 	mux.HandleFunc("PUT /v1/mobile/devices/{id}", a.registerPush)
 	mux.HandleFunc("POST /v1/mobile/alerts", a.alert)
+	mux.HandleFunc("POST /v1/mobile/wake", a.wake)
+	mux.HandleFunc("POST /v1/mobile/wake/ack", a.ackWake)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, 200, map[string]string{"status": "ok", "time": a.now().UTC().Format(time.RFC3339)})
 	})
