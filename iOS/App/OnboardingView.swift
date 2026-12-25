@@ -472,7 +472,7 @@ struct OnboardingView: View {
                 permissionRow(
                     icon: "heart.fill",
                     title: "Apple Health",
-                    subtitle: "Daily Health export including runs and workout cadence",
+                    subtitle: "Export daily Health and workout metrics to Automation Server",
                     status: healthStatusText,
                     granted: healthRequested
                 ) {

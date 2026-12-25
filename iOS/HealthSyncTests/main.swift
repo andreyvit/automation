@@ -56,7 +56,7 @@ precondition(events.last?["outcome"] as? String == "uploadedToday")
 print("Health sync scheduling, wakeups, coverage, unlock and timing checks passed")
 
 // An upgrade or failed request cannot silently expand background reads.
-let access = RunningHealthAccess(defaults: defaults)
+let access = ExpandedHealthAccess(defaults: defaults)
 precondition(!access.requested)
 do {
     try await access.request { throw CancellationError() }
@@ -64,7 +64,7 @@ do {
 } catch is CancellationError {}
 precondition(!access.requested)
 await access.request {}
-precondition(RunningHealthAccess(defaults: defaults).requested)
+precondition(ExpandedHealthAccess(defaults: defaults).requested)
 
 let day = now..<now.addingTimeInterval(86400)
 func run(_ offset: Double, active: Double = 60, steps: Double? = 175) -> RunningSegment {
@@ -78,4 +78,19 @@ let cadence = RunningSegment.averages(legs, day: day)
 precondition(cadence.map(\.value) == [175, 160, 175])
 precondition(cadence.map(\.date) == [now, now.addingTimeInterval(90), now.addingTimeInterval(86399)])
 precondition(RunningSegment.averages([run(-10), run(0)], day: day).isEmpty)
-print("Running access, pauses, overlapping recordings, missing steps and midnight checks passed")
+print("Expanded Health access, pauses, overlapping recordings, missing steps and midnight checks passed")
+
+// Duplicate, nested and cross-midnight sessions contribute only their union.
+func session(_ start: Double, _ end: Double, _ source: String = "Watch") -> MindfulSession {
+    .init(start: now.addingTimeInterval(start), end: now.addingTimeInterval(end), source: source)
+}
+let sessions = [session(90, 150, "Phone"), session(-60, 120), session(0, 120),
+                session(5, 10), session(150, 210), session(400, 400), session(500, 450),
+                session(86370, 86520), session(86400, 86500)]
+let minutes = MindfulSession.minutes(sessions, day: day)
+precondition(minutes.map(\.value) == [2.5, 1, 0.5])
+precondition(minutes[0].source == "Phone | Watch" && minutes[0].date == now)
+let tomorrow = now.addingTimeInterval(86400)
+let nextMinutes = MindfulSession.minutes(sessions, day: tomorrow..<tomorrow.addingTimeInterval(86400))
+precondition(nextMinutes.map(\.value) == [2] && nextMinutes[0].date == tomorrow)
+print("Mindfulness overlap and midnight checks passed")

@@ -3,7 +3,8 @@ import XCTest
 @testable import AutomationMobileCore
 
 final class HealthDayExporterTests: XCTestCase {
-    private let gmtPlus4TZ = TimeZone(secondsFromGMT: 4 * 3600)!
+    // Use an IANA identifier accepted by the server. A fixed offset encodes as GMT+0400.
+    private let gmtPlus4TZ = TimeZone(identifier: "Asia/Tbilisi")!
     private let newYorkTZ = TimeZone(identifier: "America/New_York")!
 
     private func makeDate(
@@ -21,10 +22,10 @@ final class HealthDayExporterTests: XCTestCase {
         return cal.date(from: comps)!
     }
 
-    // MARK: - All 27 Metrics & Exact Wire Units
+    // MARK: - All 31 Metrics & Exact Wire Units
 
-    func testAll27MetricsExportExactNamesUnitsAndShapes() throws {
-        XCTAssertEqual(HealthMetricName.allCases.count, 27)
+    func testAll31MetricsExportExactNamesUnitsAndShapes() throws {
+        XCTAssertEqual(HealthMetricName.allCases.count, 31)
 
         let day = HealthCalendarDay(year: 2026, month: 6, day: 15)
         let t0800 = makeDate(2026, 6, 15, 8, 0, 0)
@@ -99,6 +100,12 @@ final class HealthDayExporterTests: XCTestCase {
             scalars[metric] = [HealthScalarSample(date: t0815, value: 12.75, source: "Synthetic Watch")]
         }
 
+        for metric: HealthMetricName in [.vo2Max, .cardioRecovery, .mindfulMinutes] {
+            scalars[metric] = [HealthScalarSample(date: t081530, value: 21.25, source: "Synthetic Watch")]
+        }
+        let pressure = try XCTUnwrap(HealthBloodPressureSample(date: t081530, systolic: [120],
+                                                              diastolic: [80], source: "Synthetic Cuff"))
+
         let hrSamples = [
             HealthHeartRateSample(date: t0815, bpm: 64, source: "Synthetic Watch"),
             HealthHeartRateSample(date: t081530, bpm: 74, source: "Synthetic Watch"),
@@ -133,15 +140,16 @@ final class HealthDayExporterTests: XCTestCase {
             querySucceeded: true,
             scalarSamples: scalars,
             heartRateSamples: hrSamples,
-            sleepIntervals: sleepIntervals
+            sleepIntervals: sleepIntervals,
+            bloodPressureSamples: [pressure]
         )
 
         let doc = HealthDayExporter.buildDocument(from: input)
         XCTAssertEqual(doc.schemaVersion, 1)
         XCTAssertEqual(doc.day, "2026-06-15")
         XCTAssertEqual(doc.dayComplete, true)
-        XCTAssertEqual(doc.data.metrics.count, 27)
-        XCTAssertEqual(doc.metricLastSampleAt.count, 27)
+        XCTAssertEqual(doc.data.metrics.count, 31)
+        XCTAssertEqual(doc.metricLastSampleAt.count, 31)
 
         let jsonData = try HealthDayExporter.encodeJSON(doc)
         let root = try XCTUnwrap(try JSONSerialization.jsonObject(with: jsonData) as? [String: Any])
@@ -150,7 +158,7 @@ final class HealthDayExporterTests: XCTestCase {
 
         let dataObj = try XCTUnwrap(root["data"] as? [String: Any])
         let metrics = try XCTUnwrap(dataObj["metrics"] as? [[String: Any]])
-        XCTAssertEqual(metrics.count, 27)
+        XCTAssertEqual(metrics.count, 31)
 
         var byName: [String: [String: Any]] = [:]
         for m in metrics {
@@ -186,13 +194,31 @@ final class HealthDayExporterTests: XCTestCase {
             "running_speed": "mi/hr",
             "running_power": "W",
             "running_cadence": "count/min",
+            "vo2_max": "ml/(kg·min)",
+            "mindful_minutes": "min",
+            "cardio_recovery": "count/min",
+            "blood_pressure": "mmHg",
         ]
-        XCTAssertEqual(expectedUnits.count, 27)
+        XCTAssertEqual(expectedUnits.count, 31)
 
         for (metricName, expectedUnit) in expectedUnits {
             let entry = try XCTUnwrap(byName[metricName], "Missing metric \(metricName)")
             XCTAssertEqual(entry["units"] as? String, expectedUnit, "Wrong wire unit for \(metricName)")
         }
+
+        for name in ["vo2_max", "mindful_minutes", "cardio_recovery"] {
+            let rows = try XCTUnwrap(byName[name]?["data"] as? [[String: Any]])
+            XCTAssertEqual(rows.first?["date"] as? String, "2026-06-15 08:15:00 +0400")
+            XCTAssertEqual(rows.first?["qty"] as? Double, 21.25)
+            XCTAssertEqual(doc.metricLastSampleAt[name], "2026-06-15T08:15:30+04:00")
+        }
+        let pairs = try XCTUnwrap(byName["blood_pressure"]?["data"] as? [[String: Any]])
+        XCTAssertEqual(pairs.count, 1)
+        XCTAssertEqual(Set(pairs[0].keys), ["date", "systolic", "diastolic", "source"])
+        XCTAssertEqual(pairs[0]["date"] as? String, "2026-06-15 08:15:30 +0400")
+        XCTAssertEqual(pairs[0]["systolic"] as? Double, 120)
+        XCTAssertEqual(pairs[0]["diastolic"] as? Double, 80)
+        XCTAssertEqual(pairs[0]["source"] as? String, "Synthetic Cuff")
 
         let stepRows = try XCTUnwrap(byName["step_count"]?["data"] as? [[String: Any]])
         XCTAssertEqual(stepRows[0]["date"] as? String, "2026-06-15 08:15:00 +0400")
@@ -217,6 +243,34 @@ final class HealthDayExporterTests: XCTestCase {
 
         let decoded = try JSONDecoder().decode(HealthDayDocument.self, from: jsonData)
         XCTAssertEqual(decoded, doc)
+    }
+
+    func testBloodPressureRequiresOneCompleteCorrelationAndPreservesCorrections() throws {
+        let start = makeDate(2026, 6, 15, 9, 0)
+        let end = makeDate(2026, 6, 16, 0, 0)
+        func pair(_ systolic: [Double], _ diastolic: [Double], at date: Date) -> HealthBloodPressureSample? {
+            .init(date: date, systolic: systolic, diastolic: diastolic, source: nil)
+        }
+        let invalid = [pair([120], [], at: start), pair([], [80], at: start),
+                       pair([120, 122], [80], at: start), pair([120], [80, 81], at: start),
+                       pair([0], [80], at: start), pair([120], [.nan], at: start)]
+        XCTAssertTrue(invalid.allSatisfy { $0 == nil })
+        var input = HealthDayInput(day: HealthCalendarDay(date: start, timeZone: gmtPlus4TZ),
+                                   timeZone: gmtPlus4TZ, exportedAt: end, queriedThrough: end)
+        input.bloodPressureSamples = [try XCTUnwrap(pair([110], [70], at: end))]
+        input.scalarSamples[.bloodPressure] = [.init(date: start, value: 120, source: nil)]
+        let absent = HealthDayExporter.buildDocument(from: input)
+        XCTAssertNil(absent.metric(named: .bloodPressure))
+        XCTAssertNil(absent.metricLastSampleAt["blood_pressure"])
+        input.bloodPressureSamples = [try XCTUnwrap(pair([120], [80], at: start))]
+        let first = HealthDayExporter.buildDocument(from: input)
+        let restored = HealthDayExporter.mergePreservingPreviousMetrics(incoming: absent, previousDocument: first)
+        XCTAssertEqual(restored.document, first)
+        input.bloodPressureSamples = [try XCTUnwrap(pair([118], [78], at: start.addingTimeInterval(5)))]
+        let corrected = HealthDayExporter.buildDocument(from: input)
+        let merged = HealthDayExporter.mergePreservingPreviousMetrics(incoming: corrected, previousDocument: first)
+        XCTAssertEqual(merged.document, corrected)
+        XCTAssertEqual(merged.document.metricLastSampleAt["blood_pressure"], "2026-06-15T09:00:05+04:00")
     }
 
     func testRunningPermissionsAndCorrectionsPreservePriorMetrics() throws {

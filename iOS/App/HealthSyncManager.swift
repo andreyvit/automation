@@ -73,8 +73,8 @@ extension HealthSyncPlan {
 
 // This records that iOS processed a request, never that the user granted it.
 // Upgrades with only the original 21 permissions keep the old query set.
-struct RunningHealthAccess {
-    private static let key = "mobile.health.requestedRunningReads.v1"
+struct ExpandedHealthAccess {
+    private static let key = "mobile.health.requestedExpandedReads.v2"
     let defaults: UserDefaults
     var requested: Bool { defaults.bool(forKey: Self.key) }
 
@@ -82,6 +82,40 @@ struct RunningHealthAccess {
     func request(_ authorize: () async throws -> Void) async rethrows {
         try await authorize()
         defaults.set(true, forKey: Self.key)
+    }
+}
+
+struct MindfulSession {
+    let start: Date
+    let end: Date
+    let source: String
+
+    // Intersect each interval with the actual local day, then take the union
+    // so overlapping watches, apps and duplicate sessions count only once.
+    static func minutes(_ sessions: [Self], day: Range<Date>) -> [HealthScalarSample] {
+        var rows: [HealthScalarSample] = []
+        var start = day.lowerBound
+        var end = start
+        var sources = Set<String>()
+        func flush() {
+            guard start < end else { return }
+            rows.append(.init(date: start, value: end.timeIntervalSince(start) / 60,
+                              source: sources.sorted().joined(separator: " | ")))
+        }
+        for session in sessions.sorted(by: { $0.start < $1.start }) {
+            let lower = max(day.lowerBound, session.start)
+            let upper = min(day.upperBound, session.end)
+            guard lower < upper else { continue }
+            if lower >= end {
+                flush()
+                start = lower
+                sources.removeAll()
+            }
+            end = max(end, upper)
+            if !session.source.isEmpty { sources.insert(session.source) }
+        }
+        flush()
+        return rows
     }
 }
 
@@ -185,7 +219,7 @@ final class HealthSyncManager {
     private(set) var lastError: String?
     private(set) var isSyncing: Bool = false
     private(set) var pendingDayCount: Int = 0
-    private let runningAccess: RunningHealthAccess
+    private let expandedAccess: ExpandedHealthAccess
     private(set) var hasPermanentError: Bool = false
 
     var isStale: Bool {
@@ -237,7 +271,7 @@ final class HealthSyncManager {
     init(healthStore: HKHealthStore = HKHealthStore(), defaults: UserDefaults = .standard) {
         self.healthStore = healthStore
         self.defaults = defaults
-        self.runningAccess = RunningHealthAccess(defaults: defaults)
+        self.expandedAccess = ExpandedHealthAccess(defaults: defaults)
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         self.cacheDirectoryURL = appSupport.appendingPathComponent("HealthSyncCache", isDirectory: true)
@@ -280,9 +314,14 @@ final class HealthSyncManager {
             .distanceWalkingRunning,
             .walkingSpeed,
             .walkingStepLength,
+            .vo2Max,
+            .heartRateRecoveryOneMinute,
+            // Request the two component types. Correlations are query-only.
+            .bloodPressureSystolic,
+            .bloodPressureDiastolic,
         ]
 
-        var types: Set<HKObjectType> = [HKObjectType.workoutType()]
+        var types: Set<HKObjectType> = [HKObjectType.workoutType(), HKCategoryType(.mindfulSession)]
         for id in quantityIDs + runningQuantities.map({ $0.1 }) {
             if let qType = HKObjectType.quantityType(forIdentifier: id) {
                 types.insert(qType)
@@ -320,7 +359,7 @@ final class HealthSyncManager {
         if let sleep = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) {
             list.append((sleep, .immediate))
         }
-        if runningAccess.requested { list.append((HKObjectType.workoutType(), .immediate)) }
+        if expandedAccess.requested { list.append((HKObjectType.workoutType(), .immediate)) }
         return list
     }
 
@@ -387,7 +426,7 @@ final class HealthSyncManager {
         guard HKHealthStore.isHealthDataAvailable() else {
             throw HealthQueryFailure.queryFailed(metric: "healthkit", description: "Health data unavailable on this device.")
         }
-        try await runningAccess.request {
+        try await expandedAccess.request {
             try await healthStore.requestAuthorization(toShare: [], read: Self.allReadTypes)
         }
         await startBackgroundDeliveryIfNeeded()
@@ -1057,7 +1096,34 @@ final class HealthSyncManager {
 
         // Upgrades continue exporting the original types until a foreground
         // authorization request has completed. Never prompt on a background wake.
-        if runningAccess.requested {
+        var pressure: [HealthBloodPressureSample] = []
+        if expandedAccess.requested {
+            let oxygenUnit = HKUnit.literUnit(with: .milli)
+                .unitDivided(by: .gramUnit(with: .kilo)).unitDivided(by: .minute())
+            try Task.checkCancellation()
+            scalarSamples[.vo2Max] = try await queryQuantitySamples(
+                identifier: .vo2Max, unit: oxygenUnit, start: dayStart, end: nextDayStart)
+            try Task.checkCancellation()
+            scalarSamples[.cardioRecovery] = try await queryQuantitySamples(
+                identifier: .heartRateRecoveryOneMinute, unit: bpmUnit, start: dayStart, end: nextDayStart)
+
+            let overlap = HKQuery.predicateForSamples(withStart: dayStart, end: nextDayStart)
+            let sessions = try await samples(.categorySample(type: HKCategoryType(.mindfulSession), predicate: overlap))
+            scalarSamples[.mindfulMinutes] = MindfulSession.minutes(sessions.map {
+                MindfulSession(start: $0.startDate, end: $0.endDate, source: $0.sourceRevision.source.name)
+            }, day: dayStart..<nextDayStart)
+
+            let startsToday = HKQuery.predicateForSamples(withStart: dayStart, end: nextDayStart, options: .strictStartDate)
+            let pairs = try await samples(.correlation(type: HKCorrelationType(.bloodPressure), predicate: startsToday))
+            pressure = pairs.compactMap { pair in
+                func readings(_ id: HKQuantityTypeIdentifier) -> [Double] {
+                    pair.objects(for: HKQuantityType(id)).compactMap {
+                        ($0 as? HKQuantitySample)?.quantity.doubleValue(for: .millimeterOfMercury())
+                    }
+                }
+                return HealthBloodPressureSample(date: pair.startDate, systolic: readings(.bloodPressureSystolic),
+                    diastolic: readings(.bloodPressureDiastolic), source: pair.sourceRevision.source.name)
+            }
             for (metric, identifier, unit) in Self.runningQuantities {
                 try Task.checkCancellation()
                 scalarSamples[metric] = try await queryMinuteQuantities(
@@ -1082,24 +1148,27 @@ final class HealthSyncManager {
             scalarSamples: scalarSamples,
             heartRateSamples: [],
             heartRateBuckets: heartRateBuckets,
-            sleepIntervals: sleepIntervals
+            sleepIntervals: sleepIntervals,
+            bloodPressureSamples: pressure
         )
+    }
+
+    private func samples<Sample: HKSample>(_ predicate: HKSamplePredicate<Sample>) async throws -> [Sample] {
+        try Task.checkCancellation()
+        do {
+            return try await HKSampleQueryDescriptor(predicates: [predicate], sortDescriptors: []).result(for: healthStore)
+        } catch {
+            if Self.isDatabaseInaccessible(error) { throw HealthQueryFailure.databaseInaccessible }
+            if Self.isNoDataError(error) { return [] }
+            throw error
+        }
     }
 
     private func queryRunningCadence(start: Date, end: Date) async throws -> [HealthScalarSample] {
         // Include workouts crossing midnight. Assign each running activity only
         // to its local start day, even if the containing workout started earlier.
         let predicate = HKQuery.predicateForSamples(withStart: start, end: end)
-        let query = HKSampleQueryDescriptor(predicates: [.workout(predicate)], sortDescriptors: [])
-        let workouts: [HKWorkout]
-        do {
-            workouts = try await query.result(for: healthStore)
-        } catch {
-            if Self.isDatabaseInaccessible(error) { throw HealthQueryFailure.databaseInaccessible }
-            if Self.isNoDataError(error) { return [] }
-            throw error
-        }
-
+        let workouts = try await samples(.workout(predicate))
         let steps = HKQuantityType(.stepCount)
         var segments: [RunningSegment] = []
         for workout in workouts {

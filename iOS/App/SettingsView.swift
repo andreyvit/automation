@@ -223,7 +223,7 @@ struct SettingsView: View {
                         }
                     }
                     .disabled(requestingHealthAccess || !appState.healthSyncManager.isConfigured)
-                    Text(healthAccessNote ?? "Allow running metrics and workouts to include average cadence. Routes stay private.")
+                    Text(healthAccessNote ?? "Request read access for running, workouts, cardio fitness and recovery, mindfulness and blood pressure. No routes.")
                         .font(.footnote).foregroundStyle(.secondary)
 
                     Button(appState.healthSyncManager.isSyncing ? "Syncing…" : "Sync Health Now") {

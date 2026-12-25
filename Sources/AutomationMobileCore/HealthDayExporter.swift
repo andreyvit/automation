@@ -140,6 +140,10 @@ public enum HealthMetricName: String, CaseIterable, Codable, Sendable, Hashable 
     case runningSpeed = "running_speed"
     case runningPower = "running_power"
     case runningCadence = "running_cadence"
+    case vo2Max = "vo2_max"
+    case mindfulMinutes = "mindful_minutes"
+    case cardioRecovery = "cardio_recovery"
+    case bloodPressure = "blood_pressure"
 
     /// Exact `HealthAutoExport` wire unit string expected by LifeBase & downstream readers.
     public var wireUnit: String {
@@ -171,6 +175,10 @@ public enum HealthMetricName: String, CaseIterable, Codable, Sendable, Hashable 
         case .runningSpeed: return "mi/hr"
         case .runningPower: return "W"
         case .runningCadence: return "count/min"
+        case .vo2Max: return "ml/(kg·min)"
+        case .mindfulMinutes: return "min"
+        case .cardioRecovery: return "count/min"
+        case .bloodPressure: return "mmHg"
         }
     }
 
@@ -374,6 +382,24 @@ public struct HealthSleepInterval: Sendable, Equatable {
     }
 }
 
+/// Each initializer call represents a single HealthKit correlation. Never
+/// combine samples by timestamp or substitute a zero for a hidden reading.
+public struct HealthBloodPressureSample: Sendable, Equatable {
+    let date: Date
+    let systolic: Double
+    let diastolic: Double
+    let source: String?
+
+    public init?(date: Date, systolic: [Double], diastolic: [Double], source: String?) {
+        guard systolic.count == 1, diastolic.count == 1,
+              systolic[0].isFinite, systolic[0] > 0, diastolic[0].isFinite, diastolic[0] > 0 else { return nil }
+        self.date = date
+        self.systolic = systolic[0]
+        self.diastolic = diastolic[0]
+        self.source = source
+    }
+}
+
 /// All raw HealthKit inputs collected for one calendar day.
 public struct HealthDayInput: Sendable, Equatable {
     public let day: HealthCalendarDay
@@ -384,7 +410,7 @@ public struct HealthDayInput: Sendable, Equatable {
     public let queriedThrough: Date
     /// Must be `true` only when HealthKit queries completed without protected-data or transport errors.
     public let querySucceeded: Bool
-    /// Scalar samples keyed by metric name (all metrics except `heart_rate` and `sleep_analysis`).
+    /// Scalar samples keyed by metric name (all metrics except `heart_rate`, `blood_pressure` and `sleep_analysis`).
     /// For `resting_heart_rate` and `walking_heart_rate_average`, samples are stamped at local midnight.
     /// For percentage metrics, values are HealthKit `.percent()` fractions (`0.0...1.0`) scaled ×100 on export.
     public var scalarSamples: [HealthMetricName: [HealthScalarSample]]
@@ -394,6 +420,7 @@ public struct HealthDayInput: Sendable, Equatable {
     public var heartRateBuckets: [HealthHeartRateBucket]
     /// Raw sleep intervals spanning the previous evening through the end of the wake day.
     public var sleepIntervals: [HealthSleepInterval]
+    public var bloodPressureSamples: [HealthBloodPressureSample]
 
     public init(
         day: HealthCalendarDay,
@@ -404,7 +431,8 @@ public struct HealthDayInput: Sendable, Equatable {
         scalarSamples: [HealthMetricName: [HealthScalarSample]] = [:],
         heartRateSamples: [HealthHeartRateSample] = [],
         heartRateBuckets: [HealthHeartRateBucket] = [],
-        sleepIntervals: [HealthSleepInterval] = []
+        sleepIntervals: [HealthSleepInterval] = [],
+        bloodPressureSamples: [HealthBloodPressureSample] = []
     ) {
         self.day = day
         self.timeZone = timeZone
@@ -415,6 +443,7 @@ public struct HealthDayInput: Sendable, Equatable {
         self.heartRateSamples = heartRateSamples
         self.heartRateBuckets = heartRateBuckets
         self.sleepIntervals = sleepIntervals
+        self.bloodPressureSamples = bloodPressureSamples
     }
 }
 
@@ -430,6 +459,13 @@ public struct HealthQuantityRow: Codable, Sendable, Equatable {
         self.qty = qty
         self.source = source
     }
+}
+
+public struct HealthBloodPressureRow: Codable, Sendable, Equatable {
+    public let date: String
+    public let systolic: Double
+    public let diastolic: Double
+    public let source: String?
 }
 
 public struct HealthHeartRateRow: Codable, Sendable, Equatable {
@@ -505,12 +541,14 @@ public struct HealthSleepSummaryRow: Codable, Sendable, Equatable {
 public enum HealthMetricRows: Sendable, Equatable {
     case quantity([HealthQuantityRow])
     case heartRate([HealthHeartRateRow])
+    case bloodPressure([HealthBloodPressureRow])
     case sleep([HealthSleepSummaryRow])
 
     public var isEmpty: Bool {
         switch self {
         case .quantity(let rows): return rows.isEmpty
         case .heartRate(let rows): return rows.isEmpty
+        case .bloodPressure(let rows): return rows.isEmpty
         case .sleep(let rows): return rows.isEmpty
         }
     }
@@ -519,6 +557,7 @@ public enum HealthMetricRows: Sendable, Equatable {
         switch self {
         case .quantity(let rows): return rows.count
         case .heartRate(let rows): return rows.count
+        case .bloodPressure(let rows): return rows.count
         case .sleep(let rows): return rows.count
         }
     }
@@ -547,6 +586,8 @@ public struct HealthExportMetric: Codable, Sendable, Equatable {
         self.units = try container.decode(String.self, forKey: .units)
         if name == HealthMetricName.heartRate.rawValue {
             self.data = .heartRate(try container.decode([HealthHeartRateRow].self, forKey: .data))
+        } else if name == HealthMetricName.bloodPressure.rawValue {
+            self.data = .bloodPressure(try container.decode([HealthBloodPressureRow].self, forKey: .data))
         } else if name == HealthMetricName.sleepAnalysis.rawValue {
             self.data = .sleep(try container.decode([HealthSleepSummaryRow].self, forKey: .data))
         } else {
@@ -562,6 +603,8 @@ public struct HealthExportMetric: Codable, Sendable, Equatable {
         case .quantity(let rows):
             try container.encode(rows, forKey: .data)
         case .heartRate(let rows):
+            try container.encode(rows, forKey: .data)
+        case .bloodPressure(let rows):
             try container.encode(rows, forKey: .data)
         case .sleep(let rows):
             try container.encode(rows, forKey: .data)
@@ -923,6 +966,17 @@ public enum HealthDayExporter {
                     }
                 }
 
+            case .bloodPressure:
+                let samples = input.bloodPressureSamples.filter { (dayStart..<nextDayStart).contains($0.date) }
+                    .sorted { $0.date < $1.date }
+                guard let latest = samples.last else { continue }
+                let rows = samples.map {
+                    HealthBloodPressureRow(date: dateFormatter.string(from: $0.date), systolic: $0.systolic,
+                                           diastolic: $0.diastolic, source: nonEmptySource($0.source))
+                }
+                exportedMetrics.append(.init(name: metric.rawValue, units: metric.wireUnit, data: .bloodPressure(rows)))
+                metricLastSampleAt[metric.rawValue] = rfc3339Local.string(from: latest.date)
+
             case .sleepAnalysis:
                 if let merged = HealthSleepMerger.summarize(
                     intervals: input.sleepIntervals,
@@ -965,10 +1019,14 @@ public enum HealthDayExporter {
                     ]
                 } else {
                     latestSampleDate = finiteSamples.last!.date
+                    // Match the archive's minute labels without rounding durations
+                    // or losing precision in the last-sample watermark.
+                    let minuteLabel = metric == .vo2Max || metric == .mindfulMinutes || metric == .cardioRecovery
                     rows = finiteSamples.map { sample in
+                        let date = minuteLabel ? HealthTimestampFormatter.floorToAbsoluteMinute(sample.date) : sample.date
                         let value = metric.scalesPercentFractionToPoints ? sample.value * 100.0 : sample.value
                         return HealthQuantityRow(
-                            date: dateFormatter.string(from: sample.date),
+                            date: dateFormatter.string(from: date),
                             qty: value,
                             source: nonEmptySource(sample.source)
                         )
