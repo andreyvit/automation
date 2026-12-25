@@ -155,17 +155,16 @@ struct AssistantReplyLine: View {
             TranscriptMark(fontSize: fontSize)
                 .hidden()
                 .overlay {
-                    if !speaking {
-                        Button(action: replay) {
-                            Image(systemName: "play.fill")
-                                .font(.system(size: fontSize * 0.54))
-                                .foregroundStyle(.white.opacity(0.65))
-                                .frame(width: 44, height: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.borderless)
-                        .accessibilityLabel("Replay reply")
+                    Button(action: replay) {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: fontSize * 0.54))
+                            .foregroundStyle(.white.opacity(0.65))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Replay reply")
+                    .disabled(speaking)
                 }
         }
     }

@@ -61,7 +61,7 @@ Open the latest turns on launch, chat change and return. Usually one or two turn
 
 **Transcript scrolling · Andrey via Mobile, 25 Dec 2026 at 16:47.** Keep the bottom visible as dictation grows, messages arrive, delivery changes or lines rewrap. When a reply starts playing, put its first line below the top fade if there is enough content below it. Keep it there during the next cue, then follow each new spoken reply. Return to the bottom after the last reply, an interruption or a return to dictation.
 
-**Reply controls · Andrey via Mobile, 25 Dec 2026 at 17:07.** Replace each “Tap to replay” line with a small play icon aligned with the delivery check. Keep a 44 pt tap target without adding a wide gutter. Keep the row height steady during speech. Links and inline code keep their own actions. Phone release pending.
+**Reply controls · Andrey via Mobile, 25 Dec 2026 at 17:07.** Replace each “Tap to replay” line with a small play icon aligned with the delivery check. Keep a 44 pt tap target without adding a wide gutter. Show the icon from the first frame and disable it while its reply plays. Keep the icon visible and the text, button positions and row height fixed through playback so the transcript never jumps (Andrey via Mobile, 25 Dec 2026 at 17:12). Links and inline code keep their own actions. Phone release pending.
 
 **Bottom limit · Andrey via Mobile, 25 Dec 2026 at 17:05.** Never add blank space to align playback. Stop at the natural bottom so a short latest reply stays still through preparation, playback and finish. This replaces the extra padding used in build 17. Phone release pending.
 

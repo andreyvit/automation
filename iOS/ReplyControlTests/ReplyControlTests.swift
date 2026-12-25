@@ -16,11 +16,25 @@ import XCTest
             image.name = size
             image.lifetime = .keepAlways
             add(image)
-            let y = second.frame.midY
+            let firstFrame = first.frame
+            let secondFrame = second.frame
+            let textFrame = app.staticTexts["Yes."].frame
+            func verifyLayout() {
+                XCTAssertEqual(first.frame, firstFrame)
+                XCTAssertEqual(second.frame, secondFrame)
+                XCTAssertEqual(app.staticTexts["Yes."].frame, textFrame)
+            }
             first.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5)).tap()
             XCTAssertEqual(app.staticTexts["result"].label, "Playing")
-            XCTAssertEqual(buttons.firstMatch.frame.midY, y, accuracy: 1)
-            app.buttons.matching(identifier: "Replay reply").firstMatch.tap()
+            verifyLayout()
+            XCTAssertFalse(first.isEnabled)
+            let playing = XCTAttachment(screenshot: app.screenshot())
+            playing.name = "\(size)-playing"
+            playing.lifetime = .keepAlways
+            add(playing)
+            second.tap()
+            verifyLayout()
+            XCTAssertTrue(first.isEnabled)
             XCTAssertEqual(app.staticTexts["result"].label, "Second")
             let end = second.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
             end.withOffset(CGVector(dx: size == "Large" ? -220 : -280, dy: size == "Large" ? -48 : -34)).tap()
