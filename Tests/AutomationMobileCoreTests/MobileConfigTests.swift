@@ -211,19 +211,19 @@ final class MobileConfigTests: XCTestCase {
         let examples = [
             ("The [product specs](/Users/example/docs/spec/README.md) are on GitHub.",
              "The product specs are on GitHub."),
-            (#"See [source](/My Files/a(b(c)).swift:12) and [notes](<file:///a b)> "title )")."#,
-             "See source and notes."),
-            (#"[Open](t3://thread/a\)b 'title') or ![view](photo.png)."#, "Open or view."),
-            ("[![Map](map.png)](maps://place) and [step [2]](../two)", "Map and step [2]"),
+            (#"See [source](/My Files/a(b(c)).swift:12) and [notes](<file:///a b)> "title )") below."#,
+             "See source and notes below."),
+            (#"[Open](t3://thread/a\)b 'title') or ![view](photo.png) now."#, "Open or view now."),
+            ("[![Map](map.png)](maps://place) and [step [2]](../two) here", "Map and step [2] here"),
             ("Привет, [мир](https://пример.рф)! [地図](maps://tokyo)です。", "Привет, мир! 地図です。"),
-            ("See [guide][ID], [FAQ][] and [more].\n\n[id]: /docs \"Guide\"\n[FAQ]: <faq.md>\n[more]: app://x",
-             "See guide, FAQ and more."),
+            ("See [guide][ID], [FAQ][] and [more] below.\n\n[id]: /docs \"Guide\"\n[FAQ]: <faq.md>\n[more]: app://x",
+             "See guide, FAQ and more below."),
             ("Go <https://example.org/a> now. See https://example.org/wiki/A_(B). Next.", "Go now. See. Next."),
-            ("Done (www.example.com). Next <app://open/1>!", "Done. Next!"),
+            ("Done (www.example.com). Next <app://open/1>! Yes.", "Done. Next! Yes."),
             ("[https://example.org](https://example.org) <test@example.org>.", ""),
             ("https://example.org", ""),
-            ("[https://example.org](https://example.org)[Read](app://abc)", "Read"),
-            ("[Build]: OK\n[Status]: Done.\nCall foo() and [read](guide.md).", "[Build]: OK\n[Status]: Done.\nCall foo() and read."),
+            ("[https://example.org](https://example.org)[Read](app://abc) now", "Read now"),
+            ("[Build]: OK\n[Status]: Done.\nCall foo() and [read](guide.md) now.", "[Build]: OK\n[Status]: Done.\nCall foo() and read now."),
             ("Here https://example.org/a。次です。", "Here。次です。"),
             ("[Ready] (almost). Use array[0], [a][b], 2 < 3, or foo.bar.", "[Ready] (almost). Use array[0], [a][b], 2 < 3, or foo.bar."),
             ("[Note]: This is ordinary prose. [unfinished](a", "[Note]: This is ordinary prose. [unfinished](a")
@@ -233,6 +233,53 @@ final class MobileConfigTests: XCTestCase {
             XCTAssertEqual(result.spoken, expected, input)
             XCTAssertEqual(result.full, input)
         }
+    }
+
+    func testVoiceTextSplitterSkipsTrailingDetails() {
+        let examples = [
+            ("The [product specs](/Users/example/docs/spec/README.md) are on GitHub. [Specs](/docs)", "The product specs are on GitHub."),
+            ("All 68 links passed verification.\n\n- [Specs](/docs/a(b))\n- [Proposal](file:///tmp/x)\n- `AB  12\t34`.", "All 68 links passed verification."),
+            ("Contact details.\n1. [Call](tel:+15550100)\n2. [Email](mailto:a@example.org)", "Contact details."),
+            ("Готово! • [Сайт](https://example.org) · `42`", "Готово!"),
+            ("Saved: `  AB  12  `", "Saved"),
+            ("Use `main` for [the build](app://build) today. [Logs](/logs), `id`; <https://example.org>.", "Use main for the build today."),
+            ("[Read][doc]\n\n[doc]: /file", ""),
+            ("[Call](tel:+15550100) | [Email](mailto:a@example.org)", ""),
+            ("• `AB  123`\n• `45`", ""),
+            ("`  AB  123  `", ""),
+            ("tel:+15550100", ""),
+            ("mailto:a@example.org", ""),
+            ("1. [Call](tel:+15550100)\n2. `AB`", ""),
+            ("See [version](/v) 2. [Release notes](/docs)", "See version 2."),
+            ("Done.\n- [https://example.org](https://example.org)", "Done."),
+            ("I paid 12. [Receipt](/receipt)", "I paid 12."),
+            ("See [docs](/docs) and ordinary prose.", "See docs and ordinary prose."),
+            ("Ready. `see https://example.com here`", "Ready."),
+            ("`see https://example.com here`", ""),
+            ("`[Label](url)`", ""),
+            ("Done. `copy [Label](url) here`", "Done."),
+            ("Done.\n- `see https://example.com here`\n- `[Label](url)`", "Done."),
+            ("Done.\r\n` first\r\nsecond\t `", "Done."),
+            ("Keep ``two``", "Keep ``two``"),
+            ("Keep `unfinished", "Keep `unfinished")
+        ]
+        for (input, expected) in examples {
+            let result = VoiceTextSplitter.split(input)
+            XCTAssertEqual(result.spoken, expected, input)
+            XCTAssertEqual(result.full, input)
+        }
+    }
+
+    func testReplaySkipsDisplayOnlyDetails() {
+        let turns = ["First", "Second", "`see https://example.com here`", "`[Label](url)`", "[Call](tel:+15550100)"]
+            .map { source in
+                let split = VoiceTextSplitter.split(source)
+                return VoiceTurn(id: source, role: .assistant, botId: "test", fullText: split.full,
+                                 spokenText: split.spoken, createdAt: .distantPast)
+            }
+        XCTAssertEqual(turns.replyID(previous: false), "Second")
+        XCTAssertEqual(turns.replyID(previous: true), "First")
+        XCTAssertNil(Array(turns.dropFirst(2)).replyID(previous: false))
     }
 
     func testVoiceTextSplitterKeepsHiddenLinkLabelsSilent() {

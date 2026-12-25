@@ -423,8 +423,9 @@ public enum VoiceTextSplitter {
         }
 
         return SplitVoiceText(
-            spoken: normalizeWhitespace(speechWithoutLinks(spoken)),
-            full: normalizeWhitespace(full)
+            spoken: normalizeWhitespace(speechText(spoken)),
+            // Spaces and tabs in copyable values are significant.
+            full: full.contains("`") ? full : normalizeWhitespace(full)
         )
     }
 
@@ -434,11 +435,15 @@ public enum VoiceTextSplitter {
         pattern: #"(?m)^ {0,3}\[([^\]\r\n]+)\]:[ \t]*(?:<[^>\r\n]+>|\S+)(?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^()\r\n]*\)))?[ \t]*$"#
     )
     private static let address = try! NSRegularExpression(
-        pattern: #"(?i)<(?:[a-z][a-z0-9+.\-]+:[^<>\s]+|[^<>\s@]+@[^<>\s@]+)>|(?<![a-z0-9_])(?:[a-z][a-z0-9+.\-]*://|www\.|mailto:)[^\s<>“”「」。、，！？]+"#
+        pattern: #"(?i)<(?:[a-z][a-z0-9+.\-]+:[^<>\s]+|[^<>\s@]+@[^<>\s@]+)>|(?<![a-z0-9_])(?:[a-z][a-z0-9+.\-]*://|www\.|mailto:|tel:)[^\s<>`“”「」。、，！？]+"#
     )
 
-    private static func speechWithoutLinks(_ input: String) -> String {
+    private static let inlineValue = try! NSRegularExpression(pattern: #"(?<![`\\])`([^`]+)`(?!`)"#)
+    private static let listMarker = try! NSRegularExpression(pattern: #"(?m)^[ \t]*[0-9]{1,9}[.)][ \t]+"#)
+
+    private static func speechText(_ input: String) -> String {
         var text = input
+        var details: [Range<String.Index>] = []
         if input.contains("[") {
             let definitions = definition.matches(in: input, range: NSRange(input.startIndex..., in: input)).filter { match in
                 // A standalone status such as "[Build]: OK" is also valid Markdown.
@@ -457,9 +462,31 @@ public enum VoiceTextSplitter {
             for match in definitions.reversed() {
                 if let range = Range(match.range, in: text) { text.removeSubrange(range) }
             }
-            text = replacingLinks(text, references: ids)
+            text = replacingLinks(text, references: ids, details: &details)
         }
 
+        // Before flattening code or removing addresses, walk backwards over the
+        // final group. Any prose between two items keeps the earlier item audible.
+        let whole = NSRange(text.startIndex..., in: text)
+        for pattern in [inlineValue, address] {
+            details += pattern.matches(in: text, range: whole).compactMap { Range($0.range, in: text) }
+        }
+        // Consider the outer span first. An address inside a code value must
+        // never make the words after that address look like ordinary prose.
+        var suffix: String.Index?
+        for detail in details.sorted(by: { $0.upperBound > $1.upperBound }) {
+            let end = suffix ?? text.endIndex
+            if detail.upperBound < end && !isSeparator(text[detail.upperBound..<end], startsLine: false) { break }
+            suffix = min(end, detail.lowerBound)
+        }
+        if let end = suffix {
+            var prefix = text[..<end]
+            let lineStart = prefix.lastIndex(where: { $0.isNewline }).map { prefix.index(after: $0) } ?? prefix.startIndex
+            if isSeparator(prefix[lineStart...]) { prefix = prefix[..<lineStart] }
+            while let last = prefix.last, last.isWhitespace || ",:;–—-•|*(".contains(last) { prefix.removeLast() }
+            text = String(prefix)
+        }
+        text = inlineValue.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "$1")
         let addresses = address.matches(in: text, range: NSRange(text.startIndex..., in: text))
         for match in addresses.reversed() {
             guard let range = Range(match.range, in: text) else { continue }
@@ -489,7 +516,15 @@ public enum VoiceTextSplitter {
         return text.contains(where: { !$0.isWhitespace && !$0.isPunctuation }) ? text : ""
     }
 
-    private static func replacingLinks(_ text: String, references: Set<String>) -> String {
+    private static func isSeparator(_ gap: Substring, startsLine: Bool = true) -> Bool {
+        // A number immediately after a label may be prose ("version 2.").
+        let text = String(gap)
+        let start = startsLine ? text.startIndex : (text.firstIndex(where: { $0.isNewline }) ?? text.endIndex)
+        let remainder = listMarker.stringByReplacingMatches(in: text, range: NSRange(start..., in: text), withTemplate: "")
+        return remainder.allSatisfy { $0.isWhitespace || $0.isPunctuation || "+|>▪◦".contains($0) }
+    }
+
+    private static func replacingLinks(_ text: String, references: Set<String>, details: inout [Range<String.Index>]) -> String {
         var output = ""
         var openings: [String.Index] = []
         var cursor = text.startIndex
@@ -522,7 +557,10 @@ public enum VoiceTextSplitter {
             let prefix = image ? output.index(before: start) : start
             let isAddress = label.contains("://") || label.lowercased().hasPrefix("www.")
             let urlOnly = isAddress && !label.contains(where: { $0.isWhitespace })
+            // A linked image replaces the detail range of its nested image.
+            while let previous = details.last, previous.lowerBound >= prefix { details.removeLast() }
             output.removeSubrange(prefix..<(urlOnly ? output.endIndex : output.index(after: start)))
+            details.append(prefix..<output.endIndex)
         }
         return output
     }
