@@ -700,3 +700,31 @@ func TestProgressReplay(t *testing.T) {
 		}
 	}
 }
+
+func TestMobilePhotoSteerRecovery(t *testing.T) {
+	var n atomic.Int32
+	m := bridge.Message{Thread: "thread", ID: "mobile:photo", Steer: true, Text: "Photo attached.", Photos: []bridge.Photo{{Name: "photo.jpg", MIME: "image/jpeg", Data: []byte{0, 1, 2}}}}
+	f := setup(t, func(w *wire) {
+		w.expect("orchestration.getThreadProjection")
+		p := state(runRecord("active", "running"))
+		if n.Add(1) == 1 {
+			w.success(p)
+			w.expect("attachments.createUploadUrl")
+			w.success(object{"attachmentId": "pending-00000000-0000-4000-a000-000000000000", "relativeUrl": "/api/attachments/upload/slot.signature"})
+			c := w.expect("orchestration.dispatchCommand")
+			if c["deliveryIntent"] != "steer" || c["messageId"] != bridge.CommandKey(m.ID) || len(c["attachments"].([]any)) != 1 || c["creationSource"] != "mobile" {
+				t.Error("wrong photo dispatch")
+			}
+			return // lost receipt
+		}
+		p["turnItems"] = []object{{"type": "user_message", "threadId": "thread", "messageId": bridge.CommandKey(m.ID), "runId": "active"}}
+		w.success(p)
+	})
+	if _, err := f.client.Submit(t.Context(), m); !errors.Is(err, ErrTransport) {
+		t.Fatal(err)
+	}
+	if id, err := f.client.Submit(t.Context(), m); id != "active" || err != nil || f.uploads.Load() != 1 {
+		t.Fatal(id, err)
+	}
+	f.contract(t)
+}

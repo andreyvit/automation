@@ -535,8 +535,14 @@ For live voice sessions, a `progress` event with a stable `messageId` and nonemp
 
 Automation Server maps each bot ID to a T3 thread. The phone needs only the enrollment token and bot IDs. Both endpoints use device Bearer auth.
 
-- `POST /v1/mobile/bots/{botID}/messages` accepts JSON `{commandId,messageId,text}`. Reuse both IDs (1–256 bytes) and the exact text on ambiguous failure. HTTP 200 returns `{runId,queued}`. The opaque run ID belongs to this installation and bot. A follow-up steers active work. For a shared run ID, keep one stream and associate its answer with the latest accepted message.
+- `POST /v1/mobile/bots/{botID}/messages` accepts JSON `{commandId,messageId,text}` with optional `imageJPEGBase64`. Reuse both IDs (1–256 bytes), the exact text and identical image bytes on ambiguous failure. HTTP 200 returns `{userMessageId,runId,queued}`. The opaque run ID belongs to this installation and bot. A follow-up steers active work. For a shared run ID, keep one stream and associate its answer with the latest accepted message.
 - `GET /v1/mobile/bots/{botID}/runs/{runId}` streams newline-delimited JSON objects with `type` and `text`. Ignore empty progress heartbeats. A terminal `completed` carries the full reply and `failed` carries the reason. On interrupted streams reopen the same GET. The server replays finished answers.
+
+### Send a confirmed photo
+
+After the user confirms a camera or library image for the selected bot, normalize orientation and strip metadata on the phone. Send the usual voice header and `Photo attached.` as text. Put one JPEG in `imageJPEGBase64` using standard padded Base64 without a data URL or line breaks. Omit the field for text alone. The JPEG must decode, fit in 4 MiB and contain at most 16,000,000 pixels. Invalid images return 422 `invalid_request`. Adding, changing or removing the image on a reserved command returns 409 `command_conflict`.
+
+The server forwards the JPEG unchanged as `photo.jpg` using the same immediate steering and run stream as text. The receipt binds the bytes through a digest. The server keeps the JPEG in memory only and excludes attachment data from diagnostics. T3 and the provider may retain the image. This path does not require a pending photo request.
 
 ## 9. Paired device requests
 

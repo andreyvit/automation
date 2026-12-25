@@ -69,8 +69,11 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, "unknown_bot")
 		return
 	}
-	var input struct{ CommandID, MessageID, Text string }
-	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	var input struct {
+		CommandID, MessageID, Text string
+		Image                      messageJPEG `json:"imageJPEGBase64"`
+	}
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxMessageBody))
 	d.DisallowUnknownFields()
 	if d.Decode(&input) != nil || d.Decode(new(any)) != io.EOF || strings.TrimSpace(input.CommandID) == "" || len(input.CommandID) > 256 || strings.TrimSpace(input.MessageID) == "" || len(input.MessageID) > 256 || strings.TrimSpace(input.Text) == "" || len(utf16.Encode([]rune(input.Text))) > 120000 {
 		fail(w, 422, "invalid_request")
@@ -81,6 +84,10 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request) {
 	key := digest(device, input.CommandID)
 
 	rec := receipt{AllowNavigation: bridge.WantsNavigation(input.Text), Start: a.now().UTC(), MessageHash: digest(input.MessageID), AllowOpen: bridge.WantsLink(input.Text), Installation: device, Bot: bot, Thread: thread, Fingerprint: digest(input.MessageID, input.Text)}
+	if input.Image != nil {
+		// Preserve the original fingerprint for text-only clients and old receipts.
+		rec.Fingerprint = digest(input.MessageID, input.Text, fmt.Sprintf("%x", sha256.Sum256(input.Image)))
+	}
 	err := a.db.Update(func(tx *bolt.Tx) error {
 		old, err := loadReceipt(tx, key)
 		if err != nil {
@@ -113,7 +120,7 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request) {
 		a.record(rec, key, "submit", body)
 		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 		defer cancel()
-		run, err := a.client.Submit(ctx, bridge.Message{Steer: true, ID: "mobile:" + key, Thread: thread, Text: input.Text})
+		run, err := a.client.Submit(ctx, bridge.Message{Steer: true, ID: "mobile:" + key, Thread: thread, Text: input.Text, Photos: input.Image.photos()})
 		if err != nil || run == "" {
 			a.record(rec, key, "dispatch_unavailable", "")
 			fail(w, 503, "dispatch_unavailable")
