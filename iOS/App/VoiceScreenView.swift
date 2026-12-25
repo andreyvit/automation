@@ -908,6 +908,8 @@ struct VoiceScreenView: View {
 
     @State private var transcriptPosition = ScrollPosition(edge: .bottom)
 
+    @State private var copyConfirmation: UUID?
+
     private var transcriptArea: some View {
         Group {
             ScrollView {
@@ -962,6 +964,22 @@ struct VoiceScreenView: View {
                 .padding(.horizontal, 22)
                 .padding(.top, 44)
                 .padding(.bottom, 20)
+            }
+            .overlay(alignment: .top) {
+                if let confirmation = copyConfirmation {
+                    Label("Copied", systemImage: "checkmark")
+                        .font(.caption.bold())
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(.regularMaterial, in: Capsule())
+                        .padding(.top, 44)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                        .task(id: confirmation) {
+                            try? await Task.sleep(for: .seconds(1))
+                            if !Task.isCancelled { copyConfirmation = nil }
+                        }
+                }
             }
             .scrollIndicators(.hidden)
             .defaultScrollAnchor(.bottom, for: .initialOffset)
@@ -1022,7 +1040,7 @@ struct VoiceScreenView: View {
         }()
 
         return VStack(alignment: .leading, spacing: 6) {
-            Text((try? AttributedString(markdown: turn.fullText, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(turn.fullText))
+            AssistantReplyText(source: turn.fullText) { copyConfirmation = UUID() }
                 .font(.system(size: replyFontSize))
                 .foregroundStyle(Color.white.opacity(0.96))
                 .tint(.cyan)
