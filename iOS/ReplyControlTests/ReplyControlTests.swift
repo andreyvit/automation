@@ -1,6 +1,35 @@
 import XCTest
 
 @MainActor final class ReplyControlTests: XCTestCase {
+    func testHistoryNotice() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--history"]
+        app.launch()
+        let loading = app.staticTexts["Loading history…"]
+        let failed = app.staticTexts["Couldn’t load history"]
+        let retry = app.buttons["Retry"]
+        func verifyBlank() {
+            XCTAssertFalse(loading.exists)
+            XCTAssertFalse(failed.exists)
+            XCTAssertFalse(retry.exists)
+        }
+        XCTAssertTrue(loading.waitForExistence(timeout: 4))
+        app.buttons["Toggle content"].tap()
+        verifyBlank()
+        app.buttons["Fail"].tap()
+        verifyBlank()
+        app.buttons["Toggle content"].tap()
+        XCTAssertTrue(failed.exists)
+        XCTAssertFalse(loading.exists)
+        XCTAssertGreaterThanOrEqual(retry.frame.height, 44)
+        retry.tap()
+        XCTAssertTrue(loading.exists)
+        XCTAssertFalse(retry.exists)
+        XCTAssertFalse(failed.exists)
+        app.buttons["Load"].tap()
+        verifyBlank()
+    }
+
     func testReplyActions() {
         let app = XCUIApplication()
         app.launch()

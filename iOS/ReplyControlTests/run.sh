@@ -5,6 +5,8 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/App" "$tmp/Tests"
 cp ../App/AssistantReplyText.swift Fixture.swift "$tmp/App/"
+sed -n '/^private struct HistoryNotice:/,/^}/p' ../App/VoiceScreenView.swift >> "$tmp/App/Fixture.swift"
+sed -n '/^public enum VoiceHistoryState:/,/^}/p' ../../Sources/AutomationMobileCore/VoiceSessionEngine.swift >> "$tmp/App/Fixture.swift"
 cp ReplyControlTests.swift "$tmp/Tests/"
 cd "$tmp"
 cat >project.yml <<'YAML'

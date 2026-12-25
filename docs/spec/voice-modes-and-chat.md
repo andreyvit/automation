@@ -58,6 +58,10 @@ Keep names stationary unless the list exceeds the screen. Mark the selected agen
 
 ## VC4 · History, replay and unread replies
 
+**Empty history · Andrey via Mobile, 25 Dec 2026 at 17:14.** Leave an empty chat blank once loaded. Remove the repeated chat name and instructions so only a real delay or failure calls for attention. Show “Loading history…” while waiting or “Couldn’t load history” and Retry on failure. Hide both notices as soon as a turn or draft appears. Phone release pending.
+
+Give the live stream eight seconds to deliver history so a slow first response does not trigger a duplicate request too soon. If it fails or ends first, start recovery immediately. Request one backup snapshot on a separate connection and allow it up to 14 seconds. If that request fails or times out before history arrives, offer Retry. Keep listening for live history during recovery and after a failure. Catch up silently and preserve newer messages.
+
 Open the latest turns on launch, chat change and return. Usually one or two turns suffice. The user considered ten plenty. Current history keeps twenty messages in order. Older paging is optional. Follow the selected chat while visible, including messages begun elsewhere. Stop following it when hidden. Continue tracking work the phone submitted so a missed reply can be signaled.
 
 **Transcript scrolling · Andrey via Mobile, 25 Dec 2026 at 16:47.** Keep the bottom visible as dictation grows, messages arrive, delivery changes or lines rewrap. When a reply starts playing, put its first line below the top fade if there is enough content below it. Keep it there during the next cue, then follow each new spoken reply. Return to the bottom after the last reply, an interruption or a return to dictation.

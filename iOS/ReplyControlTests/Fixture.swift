@@ -1,7 +1,15 @@
 import SwiftUI
 
 @main struct Fixture: App {
-    var body: some Scene { WindowGroup { Chat() } }
+    var body: some Scene {
+        WindowGroup {
+            if CommandLine.arguments.contains("--history") {
+                HistoryFixture()
+            } else {
+                Chat()
+            }
+        }
+    }
 }
 
 struct Chat: View {
@@ -22,5 +30,18 @@ struct Chat: View {
         .frame(width: large ? 276 : 349)
         .preferredColorScheme(.dark)
         .onOpenURL { _ in result = "Link" }
+    }
+}
+
+private struct HistoryFixture: View {
+    @State var state = VoiceHistoryState.loading
+    @State var empty = true
+    var body: some View {
+        VStack {
+            HistoryNotice(state: state, isEmpty: empty, retry: { state = .loading })
+            Button("Fail") { state = .failed }
+            Button("Load") { state = .loaded }
+            Button("Toggle content") { empty.toggle() }
+        }
     }
 }

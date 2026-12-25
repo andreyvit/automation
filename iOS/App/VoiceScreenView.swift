@@ -21,6 +21,33 @@ struct TactileButtonStyle<S: Shape>: ButtonStyle {
     }
 }
 
+private struct HistoryNotice: View {
+    let state: VoiceHistoryState
+    let isEmpty: Bool
+    let retry: () -> Void
+
+    var body: some View {
+        if isEmpty {
+            switch state {
+            case .loaded:
+                EmptyView()
+            case .loading:
+                Text("Loading history…").foregroundStyle(.secondary)
+            case .failed:
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Couldn’t load history")
+                    Button(action: retry) {
+                        Text("Retry")
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+        }
+    }
+}
+
 private enum Keys {
     static let wide: CGFloat = 110
     static let middle: CGFloat = 64
@@ -88,7 +115,6 @@ struct VoiceScreenView: View {
 
     @ScaledMetric(relativeTo: .title2) private var replyFontSize: CGFloat = 24
     @ScaledMetric(relativeTo: .headline) private var orbLabelFontSize: CGFloat = 16
-    @ScaledMetric(relativeTo: .title) private var emptyTitleFontSize: CGFloat = 30
 
     private var voiceState: VoiceUIState {
         appState.voiceState
@@ -934,10 +960,9 @@ struct VoiceScreenView: View {
             }
             TranscriptScrollView(playback: transcriptPlayback, replayRequest: replayRequest) {
                 VStack(alignment: .leading, spacing: 18) {
-                    if transcript.isEmpty && voiceState.liveDraftPreview.isEmpty {
-                        emptyTranscriptView
-                            .padding(.top, hasActiveUrgentAlert ? 8 : 24)
-                    }
+                    HistoryNotice(state: voiceState.historyState,
+                                  isEmpty: transcript.isEmpty && voiceState.liveDraftPreview.isEmpty,
+                                  retry: { appState.retryHistory() })
 
                     ForEach(transcript) { turn in
                         if voiceState.photoStatuses[turn.id] == .sent {
@@ -985,39 +1010,6 @@ struct VoiceScreenView: View {
                         }
                 }
             }
-        }
-    }
-
-    private var emptyTranscriptView: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if let bot = voiceState.activeBot {
-                Text(bot.name)
-                    .font(.system(size: emptyTitleFontSize, weight: .regular, design: .serif))
-                    .foregroundStyle(Color.white.opacity(0.92))
-                Text(emptyTranscriptSubtitle)
-                    .font(.system(size: 15, weight: .regular))
-                    .foregroundStyle(Color.white.opacity(0.42))
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var emptyTranscriptSubtitle: String {
-        switch voiceState.phase {
-        case .idle where voiceState.isPlayMode:
-            return "New messages will be read aloud"
-        case .listening:
-            return "Listening — speak naturally"
-        case .working:
-            return "Working on your request…"
-        case .queued:
-            return "Queued behind an active run…"
-        case .waitingForApproval:
-            return "Waiting for your approval in T3"
-        case .offline:
-            return "Connection unavailable"
-        default:
-            return "Tap below to start talking"
         }
     }
 
