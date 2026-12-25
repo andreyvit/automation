@@ -74,7 +74,7 @@ Open the latest turns on launch, chat change and return. Usually one or two turn
 
 **Continuous playback · relayed decision, 25 Dec 2026.** If the answer arrives while the phone is reading an update, go straight to the answer. Play [one cue per spoken message](audio-routing-and-cues.md#aud-4--give-each-sound-a-clear-meaning). Do not restart the mic between queued messages. After the last one, Listening resumes capture and Play keeps the mic off. The user can still interrupt.
 
-**Open idea.** An agent might mark an earlier update as superseded by a newer one. No such rule has been adopted. A newer answer alone does not cancel a queued update.
+**Disposable progress · Andrey via Mobile, 25 Dec 2026 at 15:59. Implemented in source. Phone release pending.** To avoid hearing stale updates after dictation, an agent can start a progress message with `▶ ` (U+25B6, optional text or emoji variation selector, then whitespace and a body). Keep the marker in chat. Omit it from speech, including explicit replay. While dictation or a listening hold blocks speech, skip automatic playback and its cue for marked updates. A newer update or result from the same run replaces only marked progress that has not started playing. Let audible speech finish. Keep unmarked messages, confirmed results and explicit replay. Never infer a shared run when the ID is missing. Leave user text, standalone triangles and triangles inside prose alone.
 
 ### VC5a · What goes with the message
 

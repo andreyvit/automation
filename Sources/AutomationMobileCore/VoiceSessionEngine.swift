@@ -259,7 +259,30 @@ public struct VoiceTurn: Sendable, Equatable, Identifiable {
     public let runId: String?
     public let userMessageId: String?
     public let canonicalMessageId: String?
-    fileprivate var hasSpeech: Bool { !spokenText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    // Only the automatic queue marks its own copies. A result or explicit
+    // replay remains essential even when its text starts with a triangle.
+    fileprivate var disposable = false
+
+    private static func markerBody(_ text: String) -> Substring? {
+        guard let first = text.first, first == "▶" || first == "▶︎" || first == "▶️" else { return nil }
+        let tail = text.dropFirst()
+        guard tail.first?.isWhitespace == true else { return nil }
+        return tail.drop(while: { $0.isWhitespace })
+    }
+
+    fileprivate var markedProgress: Bool {
+        role == .assistant && Self.markerBody(fullText)?.isEmpty == false
+    }
+
+    fileprivate var playbackText: String {
+        let text = spokenText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard markedProgress else { return text }
+        // Speech filtering can remove the entire body (a link or screen-only text).
+        if text == "▶" || text == "▶︎" || text == "▶️" { return "" }
+        return Self.markerBody(text).map(String.init) ?? text
+    }
+
+    fileprivate var hasSpeech: Bool { !playbackText.isEmpty }
 
     public init(
         id: String = UUID().uuidString.lowercased(),
@@ -567,7 +590,7 @@ public actor VoiceSessionEngine {
                     continue
                 }
                 bufferedIDs.remove(id)
-                if handledIDs.insert(id).inserted, turn.hasSpeech { ready.append(turn) }
+                if handledIDs.insert(id).inserted { ready.append(turn) }
             }
             return ready
         }
@@ -802,7 +825,13 @@ public actor VoiceSessionEngine {
                     state.silentIDs.insert(id)
                     state.bufferedIDs.remove(id)
                 } else if snapshot.newAssistantIds.contains(id), !state.silentIDs.contains(id), !state.handledIDs.contains(id) {
-                    state.bufferedIDs.insert(id)
+                    if row.markedProgress && !canQueueProgress(state) {
+                        // Suppress a later commentary callback, never a confirmed result.
+                        state.handledIDs.insert(id)
+                        state.bufferedIDs.remove(id)
+                    } else {
+                        state.bufferedIDs.insert(id)
+                    }
                 }
             }
             let match = local.lastIndex { item in
@@ -822,7 +851,7 @@ public actor VoiceSessionEngine {
         state.historyIDs = Set(merged.map(\.id))
         state.turns = Array((merged + local).suffix(20))
         state.bufferedIDs.formIntersection(merged.compactMap(\.canonicalMessageId))
-        if acceptsSpeech { pendingUpdates += state.drainHistory() }
+        if acceptsSpeech { queueHistory(state: &state) }
         botStates[bot.id] = state
         publishState()
         if acceptsSpeech { playPendingIfReady(for: bot) }
@@ -2099,6 +2128,7 @@ public actor VoiceSessionEngine {
     private func reserveListening(for bot: BotProfile) {
         deferredForSound = false
         cancelOnset()
+        discardProgress { _ in true }
         cancelPreparation()
         followUpStarted = true
         cancelSlowWaitTimer()
@@ -2143,6 +2173,7 @@ public actor VoiceSessionEngine {
         }
         // A bump, breath or beep must never permanently suppress a reply.
         guard !followUpStarted, onsetTask == nil else { return }
+        discardProgress { _ in true }
         let capture = route
         onsetTask = Task { [weak self, clock] in
             do { try await clock.sleep(for: 0.9) } catch { return }
@@ -3114,6 +3145,7 @@ public actor VoiceSessionEngine {
     // A hidden transcript may become real dictation. Give the classifier a
     // bounded head start without dropping progress or blocking a final forever.
     private func holdCandidate(for bot: BotProfile) {
+        discardProgress { _ in true }
         candidateHold?.cancel()
         candidateHold = Task { [weak self, clock] in
             do { try await clock.sleep(for: 2) } catch { return }
@@ -3710,10 +3742,8 @@ public actor VoiceSessionEngine {
         guard activeBotId == bot.id, foreground, !audioSuspendedByDisconnect,
               isPlayMode || activeScribe != nil || (isCurrentlySpeaking && !micOffReplay),
               var state = botStates[bot.id], !state.bufferedIDs.isEmpty else { return }
-        let ready = state.drainHistory()
+        queueHistory(state: &state)
         botStates[bot.id] = state
-        guard !ready.isEmpty else { return }
-        pendingUpdates += ready
         playPendingIfReady(for: bot)
     }
 
@@ -3862,14 +3892,9 @@ public actor VoiceSessionEngine {
             VoiceDiagnostics.record("commentary", "\(bot.id) \(runId) \(messageId) \(text)")
             publishState()
             guard !state.silentIDs.contains(messageId), !awaitingOwners.contains(owner), activeBotId == bot.id else { return }
-            if canPlay, (existing ?? turn).hasSpeech {
-                pendingUpdates.append(existing ?? turn)
-                playPendingIfReady(for: bot)
-                return
-            }
-            guard !isPlayMode, !isPausedPhase, !audioSuspendedByDisconnect,
-                  activeScribe != nil || isCurrentlySpeaking, !split.spoken.isEmpty else { return }
-            pendingUpdates.append(turn)
+            guard canPlay || (!isPlayMode && !isPausedPhase && !audioSuspendedByDisconnect &&
+                              (activeScribe != nil || isCurrentlySpeaking)) else { return }
+            queueUpdate(existing ?? turn, state: state)
             playPendingIfReady(for: bot)
 
         case .completed(let threadId, let runId, let eventMessageId, let answerText, let openURL, let navigation, let messageId):
@@ -3919,20 +3944,21 @@ public actor VoiceSessionEngine {
                 publishState()
                 return
             }
+            supersedeProgress(botID: bot.id, runID: runId)
             let stale = messageId.map(state.silentIDs.contains) == true || userMessageId.map(awaitingOwners.contains) == true
             if isPlayMode {
                 if canPlay, bot.id == activeBotId {
                     if !stale, turn.hasSpeech {
                         pendingUpdates.append(turn)
                     }
-                    pendingUpdates += state.drainHistory()
+                    queueHistory(state: &state)
                 }
             } else if !stale, phase.isSessionActive {
                 if turn.hasSpeech {
                     state.pendingRepliesToSpeak.append(turn)
                     if bot.id == activeBotId { pendingUpdates.append(turn) }
                 }
-                if bot.id == activeBotId { pendingUpdates += state.drainHistory() }
+                if bot.id == activeBotId { queueHistory(state: &state) }
             }
             let notify = !stale &&
                 markOffscreenReply(bot, owner: userMessageId, state: &state)
@@ -3988,6 +4014,7 @@ public actor VoiceSessionEngine {
             if let userMessageId, !userMessageId.isEmpty {
                 state.settledUserMessageIds.insert(userMessageId)
             }
+            supersedeProgress(botID: bot.id, runID: runId)
             if !isPlayMode { pendingUpdates.removeAll { $0.botId == bot.id && $0.runId == runId } }
             state.removeRun(runId: runId, userMessageId: userMessageId)
             state.unresolvedRuns.insert(runId)
@@ -4205,6 +4232,46 @@ public actor VoiceSessionEngine {
         return false
     }
 
+    private func canQueueProgress(_ state: PerBotState) -> Bool {
+        guard !audioSuspendedByDisconnect, !isPausedPhase, !isOfflinePhase,
+              !finalizing, state.pendingDispatch == nil, !state.isCommittingOrDispatching else { return false }
+        if isPlayMode { return canPlay }
+        return (activeScribe != nil || isCurrentlySpeaking) && !followUpStarted &&
+            state.visibleDraft.isEmpty && onsetTask == nil && candidateHold == nil
+    }
+
+    private func queueHistory(state: inout PerBotState) {
+        for turn in state.drainHistory() { queueUpdate(turn, state: state) }
+    }
+
+    private func queueUpdate(_ turn: VoiceTurn, state: PerBotState) {
+        supersedeProgress(botID: turn.botId, runID: turn.runId)
+        guard turn.hasSpeech else { return }
+        var update = turn
+        if turn.markedProgress {
+            guard canQueueProgress(state) else { return }
+            update.disposable = true
+        }
+        pendingUpdates.append(update)
+    }
+
+    private func supersedeProgress(botID: String, runID: String?) {
+        guard let runID, !runID.isEmpty else { return }
+        discardProgress { $0.botId == botID && $0.runId == runID }
+    }
+
+    private func discardProgress(where matches: (VoiceTurn) -> Bool) {
+        pendingUpdates.removeAll { $0.disposable && matches($0) }
+        guard let turn = preparingReply, turn.disposable, matches(turn),
+              let bot = activeBotProfile(), bot.id == turn.botId else { return }
+        // Cancel only synthesis and the lead-in. Once committed, preparingReply
+        // is nil and the current audio must finish. Keep the monitor token.
+        speakingTask?.cancel()
+        speakingTask = Task { [weak self] in
+            await self?.advanceAfterSkippedProgress(turn, bot: bot)
+        }
+    }
+
     // Between messages the capture pipeline is already closed. Keep the speaking
     // phase and existing queue priority until there is nothing eligible to play.
     @discardableResult
@@ -4282,6 +4349,34 @@ public actor VoiceSessionEngine {
         }
     }
 
+    // A newer message may arrive during synthesis or the cue. Keep the
+    // current capture/monitor and move on without interrupting audible speech.
+    private func advanceAfterSkippedProgress(_ turn: VoiceTurn, bot: BotProfile) async {
+        guard !Task.isCancelled, preparingReply?.id == turn.id, activeBotId == bot.id else { return }
+        preparingReply = nil
+        deliveryTurn = nil
+        speakingTask = nil
+        if playPendingIfReady(for: bot, continuingSpeech: true) { return }
+        if isPlayMode {
+            restorePlayPhase(bot)
+            publishState()
+            await audioIO.deactivateSession()
+        } else if activeScribe != nil {
+            if let run = botStates[bot.id]?.primaryActiveRun {
+                restorePhaseForActiveRun(run, bot: bot)
+            } else {
+                phase = .listening(hasDraft: false)
+                scheduleIdleCutoff(for: bot)
+                publishState()
+            }
+        } else {
+            activeBargeInToken = nil
+            await audioIO.stopBargeInMonitoring()
+            guard !Task.isCancelled, activeBotId == bot.id, isCurrentlySpeaking, speakingTask == nil else { return }
+            await resumeCaptureAndReplies(for: bot)
+        }
+    }
+
     private func runSpeakingPipeline(
         turn: VoiceTurn,
         bot: BotProfile,
@@ -4293,7 +4388,7 @@ public actor VoiceSessionEngine {
         guard !Task.isCancelled, speechGeneration == generation else { return }
         // Synthesis may run during the beep. Playback still waits the full lead
         // interval after the audio device finishes the cue.
-        let spoken = turn.spokenText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let spoken = turn.playbackText
         let timing = SpeechTiming()
         async let prepared = Self.prepareSpeech(ttsClient, spoken: spoken, voice: bot.voiceId, timing: timing)
         await audioCues.playEarcon(.preSpeechBeep)
