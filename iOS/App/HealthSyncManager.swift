@@ -1,7 +1,81 @@
-#if canImport(HealthKit)
 import AutomationMobileCore
-import BackgroundTasks
 import Foundation
+
+// The scheduler survives process restarts. Only one lookup can own a submission,
+// and a delivered refresh invalidates any still outstanding lookup.
+struct HealthRefreshGate {
+    private var lookup: UUID?
+
+    mutating func beginLookup() -> UUID? {
+        guard lookup == nil else { return nil }
+        let id = UUID()
+        lookup = id
+        return id
+    }
+
+    mutating func shouldSubmit(_ id: UUID, alreadyPending: Bool) -> Bool {
+        guard lookup == id else { return false }
+        lookup = nil
+        return !alreadyPending
+    }
+
+    mutating func delivered() { lookup = nil }
+}
+
+struct HealthSyncTiming: Codable {
+    enum Trigger: String, Codable {
+        case launch, hk_observer, bg_refresh, foreground, manual_settings, onboarding_complete
+        case protected_data_unlocked, follow_up, other
+    }
+    enum Outcome: String, Codable {
+        case started, joined, uploadedToday, completed, failed, locked, expired, unavailable
+        case deliveryFailed, scheduleFailed
+    }
+    let timestamp: Date
+    let trigger: Trigger
+    let outcome: Outcome
+
+    static let key = "mobile.health.syncTiming.v1"
+
+    // On this phone only. No metric names, samples, identifiers or error strings.
+    static func record(_ trigger: Trigger, _ outcome: Outcome, in defaults: UserDefaults) {
+        var events = defaults.data(forKey: key).flatMap { try? JSONDecoder().decode([Self].self, from: $0) } ?? []
+        events.append(Self(timestamp: Date(), trigger: trigger, outcome: outcome))
+        if let data = try? JSONEncoder().encode(events.suffix(64)) {
+            defaults.set(data, forKey: key)
+        }
+    }
+}
+
+extension HealthSyncState {
+    mutating func enqueueObserverWakeup(now: Date, timeZone: TimeZone) {
+        let today = HealthCalendarDay(date: now, timeZone: timeZone)
+        pendingDays.insert(today)
+        pendingDays.insert(today.addingDays(-1, in: timeZone))
+        needsFollowUpPass = true
+    }
+}
+
+struct HealthUnlockRetry {
+    private var unlockedDuringPass = false
+
+    mutating func beginPass() { unlockedDuringPass = false }
+    mutating func noteUnlock() { unlockedDuringPass = true }
+
+    func shouldRetry(locked: Bool, passesRemaining: Int) -> Bool {
+        locked && unlockedDuringPass && passesRemaining > 0
+    }
+}
+
+extension HealthSyncPlan {
+    // Change execution order only. Keep the planner's exact coverage and backlog rotation.
+    func executionOrder(today: HealthCalendarDay) -> [HealthCalendarDay] {
+        days.filter { $0 == today } + days.filter { $0 != today }
+    }
+}
+
+#if canImport(HealthKit) && canImport(UIKit)
+import BackgroundTasks
 import HealthKit
 import Observation
 import UIKit
@@ -114,6 +188,8 @@ final class HealthSyncManager {
     private var registeredObserverTypes: Set<String> = []
     private var enabledBackgroundDeliveryTypes: Set<String> = []
     private var bgTaskRegistered = false
+    private var refreshGate = HealthRefreshGate()
+    private var unlockRetry = HealthUnlockRetry()
     private var protectedDataObserver: NSObjectProtocol?
     private var activeSyncTask: Task<Bool, Never>?
     private var activeSyncTaskID: UUID?
@@ -247,6 +323,8 @@ final class HealthSyncManager {
     func startMonitoringAtLaunch() {
         registerBackgroundTaskIfNeeded()
         if HKHealthStore.isHealthDataAvailable() {
+            registerObservers()
+            scheduleBackgroundRefresh()
             Task { @MainActor [weak self] in
                 await self?.startBackgroundDeliveryIfNeeded()
             }
@@ -281,19 +359,22 @@ final class HealthSyncManager {
                 return
             }
             let guardBox = BackgroundTaskGuard(refreshTask)
+            let owner = UUID()
             let work = Task { @MainActor [weak manager] in
                 guard let manager else {
                     guardBox.complete(success: false)
                     return
                 }
-                manager.scheduleBackgroundRefresh()
-                let succeeded = await manager.syncNow(reason: "bg_refresh")
+                manager.refreshGate.delivered()
+                manager.submitRefresh()
+                let succeeded = await manager.syncNow(reason: "bg_refresh", taskID: owner)
                 guardBox.complete(success: succeeded)
             }
             refreshTask.expirationHandler = {
                 work.cancel()
                 Task { @MainActor [weak manager] in
-                    manager?.cancelActiveSync()
+                    manager?.record(.bg_refresh, .expired)
+                    manager?.cancelActiveSync(owner: owner)
                 }
                 guardBox.complete(success: false)
             }
@@ -301,37 +382,60 @@ final class HealthSyncManager {
     }
 
     func scheduleBackgroundRefresh() {
-        guard !hasPermanentError else { return }
+        guard isConfigured, !hasPermanentError, let id = refreshGate.beginLookup() else { return }
+        Self.checkPendingRefresh { [weak self] pending in
+            Task { @MainActor in
+                guard let self, self.refreshGate.shouldSubmit(id, alreadyPending: pending) else { return }
+                self.submitRefresh()
+            }
+        }
+    }
+
+    private nonisolated static func checkPendingRefresh(_ receive: @escaping @Sendable (Bool) -> Void) {
+        BGTaskScheduler.shared.getPendingTaskRequests { requests in
+            receive(requests.contains { $0.identifier == backgroundRefreshTaskIdentifier })
+        }
+    }
+
+    private func submitRefresh() {
+        guard isConfigured, !hasPermanentError else { return }
         let request = BGAppRefreshTaskRequest(identifier: Self.backgroundRefreshTaskIdentifier)
         request.earliestBeginDate = Date(timeIntervalSinceNow: 60 * 60)
-        try? BGTaskScheduler.shared.submit(request)
+        do { try BGTaskScheduler.shared.submit(request) }
+        catch { record(.bg_refresh, .scheduleFailed) }
+    }
+
+    private func record(_ trigger: HealthSyncTiming.Trigger, _ outcome: HealthSyncTiming.Outcome) {
+        HealthSyncTiming.record(trigger, outcome, in: defaults)
     }
 
     /// Cancels the currently owned sync pass directly (used on `BGAppRefreshTask` expiration).
-    func cancelActiveSync() {
+    private func cancelActiveSync(owner: UUID) {
+        guard activeSyncTaskID == owner else { return }
         activeSyncTask?.cancel()
     }
 
-    /// Registers `HKObserverQuery` + `enableBackgroundDelivery` for key HealthKit sample types.
-    /// Guarantees `completionHandler()` is called promptly on EVERY exit path, persists pending
-    /// work before completing on errors, and queues follow-up passes for mid-sync wakeups.
+    // Install every query in the launch call stack, before any delivery enable can suspend.
+    private func registerObservers() {
+        for (sampleType, _) in Self.backgroundObservedTypes {
+            guard registeredObserverTypes.insert(sampleType.identifier).inserted else { continue }
+            let query = Self.makeObserverQuery(sampleType: sampleType, manager: self)
+            observerQueries.append(query)
+            healthStore.execute(query)
+        }
+    }
+
     func startBackgroundDeliveryIfNeeded() async {
         guard HKHealthStore.isHealthDataAvailable() else { return }
-
+        registerObservers()
         for (sampleType, frequency) in Self.backgroundObservedTypes {
             let identifier = sampleType.identifier
-            if !registeredObserverTypes.contains(identifier) {
-                let query = Self.makeObserverQuery(sampleType: sampleType, manager: self)
-                healthStore.execute(query)
-                observerQueries.append(query)
-                registeredObserverTypes.insert(identifier)
-            }
-
             if !enabledBackgroundDeliveryTypes.contains(identifier) {
                 do {
                     try await healthStore.enableBackgroundDelivery(for: sampleType, frequency: frequency)
                     enabledBackgroundDeliveryTypes.insert(identifier)
                 } catch {
+                    record(.launch, .deliveryFailed)
                     // Leave out of enabledBackgroundDeliveryTypes so subsequent launches or
                     // post-authorization calls cleanly retry background delivery registration.
                 }
@@ -345,8 +449,7 @@ final class HealthSyncManager {
     ) -> HKObserverQuery {
         HKObserverQuery(sampleType: sampleType, predicate: nil) { [weak manager] _, completionHandler, error in
             let completionGuard = ObserverCompletionGuard(completionHandler)
-            let sampleIdentifier = sampleType.identifier
-            let hadError = (error != nil)
+            let failure: HealthSyncTiming.Outcome? = error.map { Self.isDatabaseInaccessible($0) ? .locked : .failed }
 
             Task { @MainActor [weak manager] in
                 guard let manager else {
@@ -358,7 +461,8 @@ final class HealthSyncManager {
                 // termination never drop an observer wakeup.
                 manager.enqueueObserverWakeupWork()
 
-                if hadError {
+                if let failure {
+                    manager.record(.hk_observer, failure)
                     manager.scheduleBackgroundRefresh()
                     completionGuard.complete()
                     return
@@ -366,10 +470,12 @@ final class HealthSyncManager {
 
                 // Guarantee completionHandler() fires within budgetSeconds even if an
                 // underlying HealthKit query ignores Task cancellation.
+                let owner = UUID()
                 let timeoutTask = Task { @MainActor [weak manager] in
                     try? await Task.sleep(for: .seconds(HealthSyncManager.observerSyncBudgetSeconds))
                     guard !Task.isCancelled else { return }
-                    manager?.cancelActiveSync()
+                    manager?.record(.hk_observer, .expired)
+                    manager?.cancelActiveSync(owner: owner)
                     completionGuard.complete()
                 }
                 defer {
@@ -377,19 +483,13 @@ final class HealthSyncManager {
                     completionGuard.complete()
                 }
 
-                _ = await manager.syncNow(reason: "hk_observer:\(sampleIdentifier)")
+                _ = await manager.syncNow(reason: "hk_observer", taskID: owner)
             }
         }
     }
 
     private func enqueueObserverWakeupWork() {
-        let now = Date()
-        let timeZone = TimeZone.current
-        let today = HealthCalendarDay(date: now, timeZone: timeZone)
-        let yesterday = today.addingDays(-1, in: timeZone)
-        HealthSyncPlanner.recordPending(in: &syncState, day: today)
-        HealthSyncPlanner.recordPending(in: &syncState, day: yesterday)
-        syncState.needsFollowUpPass = true
+        syncState.enqueueObserverWakeup(now: Date(), timeZone: .current)
         pendingDayCount = syncState.pendingDays.count
         saveState()
     }
@@ -400,15 +500,19 @@ final class HealthSyncManager {
     /// If called while a pass is already running, persists `needsFollowUpPass = true` so the
     /// active loop runs one more pass immediately after finishing (preventing missed late updates).
     @discardableResult
-    func syncNow(reason: String, allowRetryAfterPermanentError: Bool = false) async -> Bool {
+    func syncNow(reason: String, allowRetryAfterPermanentError: Bool = false, taskID: UUID = UUID()) async -> Bool {
+        let trigger = HealthSyncTiming.Trigger(rawValue: reason) ?? .other
         if allowRetryAfterPermanentError {
             hasPermanentError = false
         }
-        if hasPermanentError {
+        guard !hasPermanentError, isConfigured else {
+            record(trigger, .unavailable)
             return false
         }
         while let existingTask = activeSyncTask {
-            if activeSyncConfigGeneration == configGeneration {
+            guard !Task.isCancelled else { return false }
+            if activeSyncConfigGeneration == configGeneration, !existingTask.isCancelled {
+                record(trigger, .joined)
                 syncState.needsFollowUpPass = true
                 saveState()
                 return await existingTask.value
@@ -421,14 +525,13 @@ final class HealthSyncManager {
             }
         }
 
-        guard let client = skirosClient,
+        guard !Task.isCancelled, let client = skirosClient,
               let namespace = currentServerNamespace else {
             return false
         }
         let expectedGeneration = configGeneration
         let baseURL = client.baseURL
         let bearerToken = client.bearerToken
-        let taskID = UUID()
 
         let task = Task<Bool, Never> { [weak self] in
             guard let self else { return false }
@@ -440,7 +543,7 @@ final class HealthSyncManager {
                 }
             }
             return await self.runSyncLoop(
-                initialReason: reason,
+                initialReason: trigger,
                 expectedGeneration: expectedGeneration,
                 client: client,
                 baseURL: baseURL,
@@ -455,7 +558,7 @@ final class HealthSyncManager {
     }
 
     private func runSyncLoop(
-        initialReason: String,
+        initialReason: HealthSyncTiming.Trigger,
         expectedGeneration: UInt64,
         client: SkirosAPIClient,
         baseURL: URL,
@@ -475,6 +578,8 @@ final class HealthSyncManager {
             syncState.needsFollowUpPass = false
             saveState(forNamespace: namespace)
 
+            unlockRetry.beginPass()
+            record(currentReason, .started)
             let passResult = await performSingleSyncPass(
                 reason: currentReason,
                 expectedGeneration: expectedGeneration,
@@ -483,15 +588,21 @@ final class HealthSyncManager {
                 bearerToken: bearerToken,
                 namespace: namespace
             )
-            if !passResult.succeeded {
-                overallSuccess = false
+            record(currentReason, passResult.hitLockedDatabase ? .locked : (passResult.succeeded ? .completed : .failed))
+            if unlockRetry.shouldRetry(locked: passResult.hitLockedDatabase, passesRemaining: maxPassesPerInvocation - passCount - 1) {
+                // Unlock joined the in-flight pass before its locked query returned.
+                // Consume that wakeup now instead of waiting for the next unlock.
+                passCount += 1
+                currentReason = .protected_data_unlocked
+                continue
             }
+            if !passResult.succeeded { overallSuccess = false }
             if passResult.hitLockedDatabase || passResult.hitPermanentError || Task.isCancelled || configGeneration != expectedGeneration {
                 break
             }
             if syncState.needsFollowUpPass {
                 passCount += 1
-                currentReason = "follow_up"
+                currentReason = .follow_up
                 continue
             }
             break
@@ -506,7 +617,7 @@ final class HealthSyncManager {
     }
 
     private func performSingleSyncPass(
-        reason: String,
+        reason: HealthSyncTiming.Trigger,
         expectedGeneration: UInt64,
         client: SkirosAPIClient,
         baseURL: URL,
@@ -557,7 +668,7 @@ final class HealthSyncManager {
         var hitPermanentError = false
         var encounteredError: String?
 
-        dayLoop: for day in plan.days {
+        dayLoop: for day in plan.executionOrder(today: today) {
             if Task.isCancelled || configGeneration != expectedGeneration {
                 if configGeneration == expectedGeneration {
                     HealthSyncPlanner.recordPending(in: &syncState, day: day)
@@ -627,6 +738,7 @@ final class HealthSyncManager {
                             now: now,
                             timeZone: timeZone
                         )
+                        if day == today { record(reason, .uploadedToday) }
                         saveCachedDocument(mergedDocument, for: day, namespace: namespace)
                         pruneCachedDocuments(keeping: Set(syncState.uploadedDays.keys), namespace: namespace)
                         lastExportDate = syncState.lastExportDate
@@ -729,10 +841,8 @@ final class HealthSyncManager {
                     allSucceeded = false
                     break
                 }
-                // Device is locked: keep remaining days pending and wait for unlock notification.
-                for remainingDay in plan.days where remainingDay >= day {
-                    HealthSyncPlanner.recordPending(in: &syncState, day: remainingDay)
-                }
+                // Every unattempted day was checkpointed before the first query.
+                // Date comparisons cannot identify the remaining rotated backlog.
                 pendingDayCount = syncState.pendingDays.count
                 saveState(forNamespace: namespace)
                 hitLockedDatabase = true
@@ -795,6 +905,7 @@ final class HealthSyncManager {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, !self.syncState.pendingDays.isEmpty, !self.hasPermanentError else { return }
+                self.unlockRetry.noteUnlock()
                 _ = await self.syncNow(reason: "protected_data_unlocked")
             }
         }
@@ -828,6 +939,7 @@ final class HealthSyncManager {
             (.walkingRunningDistance, .distanceWalkingRunning, .mile()),
         ]
         for (metric, identifier, unit) in cumulativeSpecs {
+            try Task.checkCancellation()
             let rows = try await queryCumulativeMinuteSums(
                 identifier: identifier,
                 unit: unit,
@@ -862,6 +974,7 @@ final class HealthSyncManager {
             (.walkingStepLength, .walkingStepLength, .inch()),
         ]
         for (metric, identifier, unit) in discreteSpecs {
+            try Task.checkCancellation()
             let rows = try await queryQuantitySamples(
                 identifier: identifier,
                 unit: unit,

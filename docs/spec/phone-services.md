@@ -76,6 +76,10 @@ The phone and server paths were implemented. Physical navigation and the full ra
 - Keep each phone's snapshots separate and private. Repeating an upload should be safe. Reject stale replacements and protect completed days from partial regressions. A later valid correction can update a complete day.
 - Stage only complete days from the explicitly selected phone on the Mac. Preserve unrelated files. The current bridge checks at login and hourly. Phone uploads and completed days reaching the Mac were observed.
 
+**Background reliability · Mobile request, 25 Dec 2026 at 15:45. Implemented in source. Device delivery unverified.** Short background runs can end before today uploads. Try today first, then keep the same correction days and rotate through older gaps. Install all Health observers during launch before waiting for iOS to enable delivery. Keep the existing refresh request so frequent changes cannot keep pushing it back. Retry a locked read if the phone unlocked while the read was still running. iOS decides when background time is available.
+
+The phone keeps the last 64 timing events locally to distinguish missed wakeups from failed uploads. Each event contains only the trigger, timestamp and outcome. No Health values, metric names or error text. This change adds no permission or widget.
+
 **Still open.** LifeBase still used its previous writer at the last verified handoff. Check coverage, competing writers and corrections to already logged days before changing the input.
 
 ## PHN-8 · Diagnose voice failures privately
