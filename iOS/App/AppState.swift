@@ -377,6 +377,11 @@ final class AppState {
         }
     }
 
+    func sendPhoto(jpeg: Data, botID: String) async throws {
+        guard let voiceEngine, selectedBot?.id == botID else { throw PhotoSendError.unavailable }
+        try await voiceEngine.sendPhoto(jpeg: jpeg, botID: botID)
+    }
+
     func clearVisibleDraft(botID: String) async {
         await voiceEngine?.clearVisibleDraft(botID: botID)
     }

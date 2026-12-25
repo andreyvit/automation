@@ -1,4 +1,24 @@
 import Foundation
+import ImageIO
+
+protocol PhotoMessageTransport: Sendable {
+    func dispatchPhoto(threadId: String, text: String, commandId: String, messageId: String,
+                       jpeg: Data) async throws -> T3DispatchResult
+}
+
+public enum PhotoSendError: LocalizedError {
+    case unavailable, sending, invalidImage, failed
+
+    public var errorDescription: String? {
+        switch self {
+        case .unavailable: return "Return to the original chat to send this photo."
+        case .sending: return "A photo is already sending."
+        case .invalidImage: return "Choose a smaller JPEG photo."
+        case .failed: return "Couldn’t confirm delivery. Try sending the photo again."
+        }
+    }
+}
+
 
 protocol BotLiveHistorySource: BotHistorySource {
     func observeHistory(botId: String, _ receive: @escaping @Sendable (BotHistorySnapshot) async -> Void) async
@@ -17,8 +37,11 @@ struct BotHistorySnapshot: Sendable {
 }
 
 /// The voice engine calls its local routing key threadId. Only bot IDs cross the wire.
-public actor MobileBotTransport: T3VoiceTransport, BotLiveHistorySource {
-    private struct Message: Encodable { let commandId, messageId, text: String }
+public actor MobileBotTransport: T3VoiceTransport, BotLiveHistorySource, PhotoMessageTransport {
+    private struct Message: Encodable {
+        let commandId, messageId, text: String
+        let imageJPEGBase64: String?
+    }
     private struct Receipt: Decodable { let runId: String; let queued: Bool; let userMessageId: String? }
     struct Update: Decodable {
         let messageId: String?
@@ -124,11 +147,31 @@ public actor MobileBotTransport: T3VoiceTransport, BotLiveHistorySource {
     public func waitUntilSynchronized(threadId: String) {}
 
     public func dispatchUserMessage(threadId: String, text: String, commandId: String, messageId: String) async throws -> T3DispatchResult {
+        try await dispatch(threadId: threadId, text: text, commandId: commandId, messageId: messageId, jpeg: nil)
+    }
+
+    func dispatchPhoto(threadId: String, text: String, commandId: String, messageId: String,
+                       jpeg: Data) async throws -> T3DispatchResult {
+        guard jpeg.count <= 4 * 1024 * 1024,
+              let source = CGImageSourceCreateWithData(jpeg as CFData, nil),
+              CGImageSourceGetType(source) as String? == "public.jpeg",
+              let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = info[kCGImagePropertyPixelWidth] as? Int,
+              let height = info[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0, width <= 16_000_000 / height else { throw PhotoSendError.invalidImage }
+        return try await dispatch(threadId: threadId, text: text, commandId: commandId, messageId: messageId, jpeg: jpeg)
+    }
+
+    private func dispatch(threadId: String, text: String, commandId: String, messageId: String,
+                          jpeg: Data?) async throws -> T3DispatchResult {
         let epoch = generation
         var post = try request("v1", "mobile", "bots", threadId, "messages")
         post.httpMethod = "POST"
         post.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        post.httpBody = try JSONEncoder().encode(Message(commandId: commandId, messageId: messageId, text: text))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        post.httpBody = try encoder.encode(Message(commandId: commandId, messageId: messageId, text: text,
+                                                  imageJPEGBase64: jpeg?.base64EncodedString()))
         let start = ContinuousClock.now
         let (data, response) = try await session.data(for: post)
         guard epoch == generation else { throw CancellationError() }

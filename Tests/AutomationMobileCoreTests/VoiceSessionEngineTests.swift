@@ -4711,3 +4711,96 @@ private struct StubReachabilityHTTP: HTTPTransport {
         try await handler(request.url)
     }
 }
+
+extension FakeT3Transport: PhotoMessageTransport {
+    func dispatchPhoto(threadId: String, text: String, commandId: String, messageId: String,
+                       jpeg: Data) async throws -> T3DispatchResult {
+        guard jpeg == Data([1, 2, 3]) else { throw PhotoSendError.invalidImage }
+        return try await dispatchUserMessage(threadId: threadId, text: text, commandId: commandId, messageId: messageId)
+    }
+}
+
+extension VoiceSessionEngineTests {
+    func testPhotoRetryPreservesDraftCaptureAndTracksReply() async throws {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.tapOrb()
+        let scribe = try XCTUnwrap(h.scribeFactory.latestSession)
+        await scribe.emit(.partial("Keep dictating"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Keep dictating" }
+        let jpeg = Data([1, 2, 3])
+        let bot = EngineHarness.chiefBot
+        await h.transport.setShouldFailDispatch(true)
+        do {
+            try await h.engine.sendPhoto(jpeg: jpeg, botID: bot.id)
+            XCTFail("Expected failure")
+        } catch PhotoSendError.failed {}
+        let failed = await h.engine.currentState()
+        XCTAssertEqual(failed.liveDraftText, "Keep dictating")
+        XCTAssertTrue(failed.currentSessionTurns.isEmpty)
+        XCTAssertNil(failed.sendingMessageID)
+        await h.transport.setShouldFailDispatch(false)
+        await h.transport.setReceiptRun("photo-run")
+        try await h.engine.sendPhoto(jpeg: jpeg, botID: bot.id)
+        let attempts = await h.transport.attemptedDispatches
+        XCTAssertEqual(attempts.count, 2)
+        XCTAssertEqual(attempts.first, attempts.last)
+        let msg = try XCTUnwrap(attempts.last)
+        XCTAssertEqual(msg.threadId, bot.threadId)
+        XCTAssertTrue(msg.text.hasPrefix("$mobile-voice-message "))
+        XCTAssertEqual(msg.text.components(separatedBy: "\n\n").last, "Photo attached.")
+        XCTAssertFalse(msg.text.contains("Keep dictating"))
+        let accepted = await h.engine.currentState()
+        XCTAssertTrue(accepted.isBusy)
+        XCTAssertEqual(accepted.lastAcceptedMessageID, msg.messageId)
+        XCTAssertEqual(accepted.currentSessionTurns.map(\.fullText), ["Photo attached."])
+        XCTAssertTrue(accepted.isCapturing)
+        XCTAssertTrue(h.scribeFactory.latestSession === scribe)
+        let commits = await scribe.commitCount
+        XCTAssertEqual(commits, 0)
+        await h.transport.emit(.completed(threadId: bot.threadId, runId: "photo-run",
+                                           userMessageId: msg.messageId, answerText: "Understood"))
+        await h.clock.waitUntil { await h.engine.currentState().currentSessionTurns.count == 2 }
+        let done = await h.engine.currentState()
+        XCTAssertEqual(done.currentSessionTurns.last?.fullText, "Understood")
+        XCTAssertEqual(done.liveDraftText, "Keep dictating")
+        XCTAssertFalse(done.isBusy)
+    }
+
+    func testPhotoStaysWithSelectedBotAcrossSwitchAndEarlyCompletion() async throws {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        let bot = EngineHarness.chiefBot
+        let other = EngineHarness.patientBot
+        let jpeg = Data([1, 2, 3])
+        do {
+            try await h.engine.sendPhoto(jpeg: jpeg, botID: other.id)
+            XCTFail("Wrong bot")
+        } catch PhotoSendError.unavailable {}
+        await h.transport.setSuspendDispatch(true)
+        let send = Task { try await h.engine.sendPhoto(jpeg: jpeg, botID: bot.id) }
+        await h.clock.waitUntil { await h.transport.isDispatchSuspended }
+        let sending = await h.engine.currentState()
+        let id = try XCTUnwrap(sending.sendingMessageID)
+        XCTAssertEqual(sending.currentSessionTurns.first?.id, id)
+        do {
+            try await h.engine.sendPhoto(jpeg: jpeg, botID: bot.id)
+            XCTFail("Duplicate send")
+        } catch PhotoSendError.sending {}
+        await h.engine.selectBot(id: other.id)
+        await h.transport.emit(.completed(threadId: bot.threadId, runId: "early", userMessageId: id, answerText: "Done"))
+        await h.clock.waitUntil { await h.engine.currentState().bots.first?.hasUnreadReply == true }
+        await h.transport.releaseSuspendedDispatch()
+        try await send.value
+        let current = await h.engine.currentState()
+        XCTAssertEqual(current.activeBot?.id, other.id)
+        XCTAssertTrue(current.currentSessionTurns.isEmpty)
+        XCTAssertFalse(current.isCapturing)
+        await h.engine.selectBot(id: bot.id)
+        let original = await h.engine.currentState()
+        XCTAssertFalse(original.isBusy)
+        XCTAssertEqual(original.currentSessionTurns.map(\.fullText), ["Photo attached.", "Done"])
+        let attempts = await h.transport.attemptedDispatches
+        XCTAssertEqual(attempts.count, 1)
+    }
+}

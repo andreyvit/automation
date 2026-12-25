@@ -1,3 +1,4 @@
+import ImageIO
 import XCTest
 @testable import AutomationMobileCore
 
@@ -13,6 +14,15 @@ private final class BotProtocol: URLProtocol, @unchecked Sendable {
         "$mobile-voice-message 2026-12-25T10:00+04:00\n\nLiteral example",
         "Explain <screen_only>quoted</screen_only>",
     ]
+    static let testJPEG: Data = {
+        let canvas = CGContext(data: nil, width: 2, height: 2, bitsPerComponent: 8, bytesPerRow: 0,
+                               space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        let data = NSMutableData()
+        let destination = CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil)!
+        CGImageDestinationAddImage(destination, canvas.makeImage()!, nil)
+        precondition(CGImageDestinationFinalize(destination))
+        return data as Data
+    }()
     static var connections = 0
     static var pending: [BotProtocol] = []
     override func stopLoading() {}
@@ -59,6 +69,30 @@ private final class BotProtocol: URLProtocol, @unchecked Sendable {
                 ["id": String(index), "role": "user", "text": text, "createdAt": "2026-12-20T00:00:00Z"]
             }
             body = String(decoding: try! JSONEncoder().encode(["messages": rows]), as: UTF8.self)
+        case ("POST", "/v1/mobile/bots/photo/messages"):
+            let data: Data
+            if let stream = request.httpBodyStream {
+                stream.open()
+                defer { stream.close() }
+                var buffer = [UInt8](repeating: 0, count: 4096)
+                var bytes = Data()
+                while true {
+                    let count = stream.read(&buffer, maxLength: buffer.count)
+                    guard count > 0 else { break }
+                    bytes.append(contentsOf: buffer.prefix(count))
+                }
+                data = bytes
+            } else {
+                data = request.httpBody ?? Data()
+            }
+            let fields = try? JSONDecoder().decode([String: String].self, from: data)
+            XCTAssertEqual(fields?["text"], "Photo attached.")
+            XCTAssertEqual(fields?["messageId"], "photo-message")
+            XCTAssertEqual(fields?["commandId"], "photo-command")
+            XCTAssertTrue(fields?["imageJPEGBase64"] == Self.testJPEG.base64EncodedString())
+            body = #"{"runId":"picture","queued":false,"userMessageId":"photo-canonical"}"#
+        case ("GET", "/v1/mobile/bots/photo/runs/picture"):
+            body = #"{"type":"completed","text":"Photo received"}"#
         case ("POST", "/v1/mobile/bots/steer/messages"):
             body = #"{"runId":"shared","queued":false}"#
         case ("GET", "/v1/mobile/bots/steer/runs/shared"):
@@ -86,6 +120,28 @@ private final class BotProtocol: URLProtocol, @unchecked Sendable {
 }
 
 final class MobileBotTransportTests: XCTestCase {
+    func testPhotoDispatchWireAndLimits() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [BotProtocol.self]
+        let client = MobileBotTransport(origin: URL(string: "https://example.test")!, token: "fixture", configuration: config)
+        var events = await client.makeEventStream().makeAsyncIterator()
+        for invalid in [Data([1]), Data(count: 4 * 1024 * 1024 + 1)] {
+            do {
+                _ = try await client.dispatchPhoto(threadId: "invalid", text: "", commandId: "", messageId: "", jpeg: invalid)
+                XCTFail("Invalid image")
+            } catch PhotoSendError.invalidImage {}
+        }
+        let result = try await client.dispatchPhoto(threadId: "photo", text: "Photo attached.", commandId: "photo-command",
+                                                    messageId: "photo-message", jpeg: BotProtocol.testJPEG)
+        XCTAssertEqual(result.userMessageId, "photo-canonical")
+        let working = await events.next()
+        let completed = await events.next()
+        XCTAssertEqual(working, .working(threadId: "photo", runId: "picture", userMessageId: "photo-message"))
+        XCTAssertEqual(completed, .completed(threadId: "photo", runId: "picture", userMessageId: "photo-message",
+                                             answerText: "Photo received"))
+        await client.disconnect()
+    }
+
     func testLiveHistoryReconnectAndCancellation() async {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [BotProtocol.self]

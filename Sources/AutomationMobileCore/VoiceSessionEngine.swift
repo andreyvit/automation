@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // MARK: - Clock & Injectable Protocols
@@ -520,7 +521,25 @@ public actor VoiceSessionEngine {
         var inFlight: Bool
     }
 
+    // A photo is a separate message. Retrying needs the original header and IDs,
+    // but the composer owns the image bytes and the engine never persists them.
+    private struct PhotoDispatch {
+        static let label = "Photo attached."
+        let fingerprint: SHA256.Digest
+        let commandID = "cmd-" + UUID().uuidString.lowercased()
+        let messageID = "msg-" + UUID().uuidString.lowercased()
+        let wrappedText = VoicePromptBuilder.wrapUserMessage(label)
+        let createdAt: Date
+        var inFlight = true
+
+        func turn(botID: String) -> VoiceTurn {
+            VoiceTurn(id: messageID, role: .user, botId: botID, fullText: Self.label,
+                      spokenText: Self.label, createdAt: createdAt, userMessageId: messageID)
+        }
+    }
+
     private struct PerBotState {
+        var photo: PhotoDispatch?
         var draft = DraftBuffer()
         var caption = DraftCaptionPreview()
         var mixedSpeech = false
@@ -537,11 +556,16 @@ public actor VoiceSessionEngine {
         // Project the reserved prefix only while visibleDraft excludes it. Keep
         // unconfirmed messages out of saved history and reuse the ACK's row ID.
         func visibleTurns(botId: String) -> [VoiceTurn] {
-            guard let pending = pendingDispatch, pending.inFlight,
-                  !turns.contains(where: { $0.id == pending.messageId }) else { return turns }
-            return turns + [VoiceTurn(id: pending.messageId, role: .user, botId: botId,
-                                      fullText: pending.text, spokenText: pending.text,
-                                      createdAt: pending.displayDate, userMessageId: pending.messageId)]
+            var visible = turns
+            if let pending = pendingDispatch, pending.inFlight, !turns.contains(where: { $0.id == pending.messageId }) {
+                visible.append(VoiceTurn(id: pending.messageId, role: .user, botId: botId,
+                                         fullText: pending.text, spokenText: pending.text,
+                                         createdAt: pending.displayDate, userMessageId: pending.messageId))
+            }
+            if let photo, photo.inFlight, !turns.contains(where: { $0.id == photo.messageID }) {
+                visible.append(photo.turn(botID: botId))
+            }
+            return visible
         }
         var turns: [VoiceTurn] = []
         mutating func attachReceipt(_ canonical: String, to localID: String) {
@@ -569,7 +593,7 @@ public actor VoiceSessionEngine {
         // reuse the run ID, so the boundary is a message, not the whole run.
         mutating func drainHistory() -> [VoiceTurn] {
             var ready: [VoiceTurn] = []
-            guard pendingDispatch?.inFlight != true,
+            guard pendingDispatch?.inFlight != true, photo?.inFlight != true,
                   !activeRuns.values.contains(where: { $0.runId == $0.userMessageId }) else { return [] }
             for (index, turn) in turns.enumerated() {
                 guard let id = turn.canonicalMessageId, bufferedIDs.contains(id) else { continue }
@@ -688,6 +712,12 @@ public actor VoiceSessionEngine {
         ) {
             guard let userMessageId, !userMessageId.isEmpty else { return }
             acceptedUserMessageIds.insert(userMessageId)
+            if let photo, photo.messageID == userMessageId {
+                if !turns.contains(where: { $0.id == userMessageId }) {
+                    turns.append(photo.turn(botID: botId))
+                }
+                return
+            }
             guard let pending = pendingDispatch, pending.messageId == userMessageId else { return }
             // A transport event naming the message proves acceptance even if its ACK was lost.
             // Only now may older replies lose automatic playback eligibility.
@@ -1074,7 +1104,8 @@ public actor VoiceSessionEngine {
             phase: phase,
             orbLabel: computeOrbLabel(for: phase, canUndo: canUndo),
             currentSessionTurns: activeBot.map { activeState.visibleTurns(botId: $0.id) } ?? [],
-            sendingMessageID: activeState.pendingDispatch.flatMap { $0.inFlight ? $0.messageId : nil },
+            sendingMessageID: activeState.pendingDispatch.flatMap { $0.inFlight ? $0.messageId : nil }
+                ?? activeState.photo.flatMap { $0.inFlight ? $0.messageID : nil },
             lastAcceptedMessageID: activeState.turns.last(where: { $0.role == .user })?.userMessageId.flatMap {
                 activeState.acceptedUserMessageIds.contains($0) ? $0 : nil
             },
@@ -3447,6 +3478,54 @@ public actor VoiceSessionEngine {
             return
         }
         await dispatchActiveDraft()
+    }
+
+    public func sendPhoto(jpeg: Data, botID: String) async throws {
+        guard let sender = transport as? any PhotoMessageTransport else { throw PhotoSendError.unavailable }
+        await startObservingTransport()
+        try Task.checkCancellation()
+        guard let bot = activeBotProfile(), bot.id == botID, var state = botStates[botID] else {
+            throw PhotoSendError.unavailable
+        }
+        guard state.photo?.inFlight != true else { throw PhotoSendError.sending }
+        let fingerprint = SHA256.hash(data: jpeg)
+        var photo = state.photo.flatMap { $0.fingerprint == fingerprint ? $0 : nil }
+            ?? PhotoDispatch(fingerprint: fingerprint, createdAt: clock.now)
+        photo.inFlight = true
+        let id = photo.messageID
+        state.photo = photo
+        state.phoneMessages.insert(id)
+        botStates[botID] = state
+        publishState()
+        defer {
+            if botStates[botID]?.photo?.messageID == id {
+                if botStates[botID]?.acceptedUserMessageIds.contains(id) == true {
+                    botStates[botID]?.photo = nil
+                } else {
+                    botStates[botID]?.photo?.inFlight = false
+                }
+                publishState()
+                releaseBufferedHistory(for: bot)
+            }
+        }
+        let receipt: T3DispatchResult
+        do {
+            receipt = try await sender.dispatchPhoto(threadId: bot.threadId, text: photo.wrappedText,
+                commandId: photo.commandID, messageId: id, jpeg: jpeg)
+        } catch {
+            if botStates[botID]?.acceptedUserMessageIds.contains(id) == true { return }
+            throw (error as? PhotoSendError) ?? PhotoSendError.failed
+        }
+        // A switch parks the original chat. Re-pairing or rerouting drops its reservation.
+        guard var current = botStates[botID], current.photo?.messageID == id else { return }
+        current.reconcileAcceptedUserMessage(id, botId: botID, at: clock.now, queue: &pendingUpdates)
+        if let canonical = receipt.userMessageId { current.attachReceipt(canonical, to: id) }
+        let run = receipt.runId ?? id
+        if !current.settledUserMessageIds.contains(id), !current.settledRunIDs.contains(run),
+           current.existingRun(runId: run, userMessageId: id) == nil {
+            current.upsertRun(.working(runId: run, userMessageId: id, startedAt: photo.createdAt))
+        }
+        botStates[botID] = current
     }
 
     private func dispatchActiveDraft(enterPlay: Bool = false, alreadyCommitted: Bool = false) async {

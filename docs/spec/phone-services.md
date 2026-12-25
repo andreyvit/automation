@@ -57,13 +57,17 @@ For example, if a person types while a voice request is running, its eventual re
 
 The phone and server paths were implemented. Physical navigation and the full range of URL probes still need real-device confirmation.
 
-## PHN-6 · Inspect recent photos directly
+## PHN-6 · Inspect recent photos and send a photo from chat
 
 **Relayed request and direct correction · Mobile §2421, 2764–88. Server §657, 703, 740, 859.** Any agent on a configured host, including a desktop conversation, can ask the paired phone directly. The user rejected Chief-only access, special trigger phrases and passing a per-turn key to the model. Keep phone pairing and system Photos permission. Do not wait for Mac sync.
 
 **Example.** To find a recent screenshot, list still images newest first with time, screenshot indication, compact thumbnails and temporary IDs. Pick the right image and fetch a larger rendering by ID. Do not transfer the entire library.
 
 **Current limits · Mobile §2427–30, 2473, 2795–2819, 2872–90, 3478.** The phone handles requests while open or in active voice use. Ask permission on first use. Explain limited access, missing local originals, a partial result or a timeout. The app skips cloud-only originals. Up to ten thumbnails at 320 pixels, selected detail up to 1,600 pixels and ten-minute IDs bound to the serving phone are adjustable limits. The server holds images in memory and excludes them from diagnostics. The agent conversation or provider may retain requested images. Real retrieval succeeded and later requests also timed out. Availability is not guaranteed.
+
+**Send from chat · Andrey, 25 Dec 2026, 16:33 · Pending release.** Take a photo or pick one with the system picker. Preview it, optionally crop it and confirm the recipient. Confirmation immediately sends a separate “Photo attached.” message to that agent. Keep the draft and microphone state intact so the user can keep dictating. Show the reply in the original chat. Without a task in context, the agent should wait for instructions.
+
+Keep enough detail to read labels and inspect a room. Strip metadata and send one JPEG up to 4 MiB and 16 million pixels. Keep image data out of diagnostics. If delivery is uncertain, retry the same image with the same message and command IDs and original voice header. The conversation and provider may retain the image.
 
 ## PHN-7 · Deliver Health days without losing corrections
 
