@@ -1021,30 +1021,11 @@ struct VoiceScreenView: View {
     }
 
     private func botReplyRow(_ turn: VoiceTurn) -> some View {
-        let speaking = isSpeakingTurn(turn.id)
-        return VStack(alignment: .leading, spacing: 6) {
-            AssistantReplyText(source: turn.fullText) { copyConfirmation = UUID() }
-                .font(.system(size: replyFontSize))
-                .lineSpacing(5)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            // Keep every reply the same height while playback moves through history.
-            Button {
-                replayTranscript(turn.id)
-            } label: {
-                Label("Tap to replay", systemImage: "play.circle")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(Color.white.opacity(0.46))
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(TactileButtonStyle(shape: Capsule()))
-            .opacity(speaking ? 0 : 1)
-            .disabled(speaking)
-            .accessibilityHidden(speaking)
-        }
+        AssistantReplyLine(source: turn.fullText, fontSize: replyFontSize,
+                           speaking: isSpeakingTurn(turn.id),
+                           didCopy: { copyConfirmation = UUID() },
+                           replay: { replayTranscript(turn.id) })
     }
-
 
     // MARK: - Bottom Giant Single Tap Zone (Orb)
 

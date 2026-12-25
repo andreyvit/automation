@@ -109,13 +109,7 @@ struct DictationText: View {
                 .lineSpacing(4)
                 .frame(maxWidth: .infinity, alignment: .leading)
             // Reserve the same space in the draft so sending never reflows the text.
-            Image(systemName: "checkmark")
-                .font(.system(size: fontSize * 0.57, weight: .semibold))
-                .foregroundStyle(.white)
-                .fixedSize()
-                .alignmentGuide(.lastTextBaseline) { dimensions in
-                    dimensions.height / 2 + fontSize * 0.30
-                }
+            TranscriptMark(fontSize: fontSize)
                 .opacity(opacity)
                 .animation(reduceMotion || delivery != .accepted ? nil : .easeOut(duration: 0.25), value: delivery)
         }
@@ -125,5 +119,54 @@ struct DictationText: View {
         .padding(.top, 4)
         .transition(.identity)
         .transaction { $0.animation = nil }
+    }
+}
+
+// Use the delivery check's metrics for both rows. The play button can extend
+// into the transcript margin without reserving 44 points beside every line.
+private struct TranscriptMark: View {
+    let fontSize: CGFloat
+
+    var body: some View {
+        Image(systemName: "checkmark")
+            .font(.system(size: fontSize * 0.57, weight: .semibold))
+            .foregroundStyle(.white)
+            .fixedSize()
+            .alignmentGuide(.lastTextBaseline) { dimensions in
+                dimensions.height / 2 + fontSize * 0.30
+            }
+    }
+}
+
+struct AssistantReplyLine: View {
+    let source: String
+    let fontSize: CGFloat
+    let speaking: Bool
+    let didCopy: () -> Void
+    let replay: () -> Void
+
+    var body: some View {
+        HStack(alignment: .lastTextBaseline, spacing: 10) {
+            AssistantReplyText(source: source, didCopy: didCopy)
+                .font(.system(size: fontSize))
+                .lineSpacing(5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .zIndex(1)
+            TranscriptMark(fontSize: fontSize)
+                .hidden()
+                .overlay {
+                    if !speaking {
+                        Button(action: replay) {
+                            Image(systemName: "play.fill")
+                                .font(.system(size: fontSize * 0.54))
+                                .foregroundStyle(.white.opacity(0.65))
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Replay reply")
+                    }
+                }
+        }
     }
 }
