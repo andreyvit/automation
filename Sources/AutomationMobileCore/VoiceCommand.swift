@@ -80,9 +80,9 @@ public enum VoiceCommand: Equatable, Sendable {
         ("Listening · Прослушивание", [
             Entry(.discardDictation, "Clear unsent words and keep listening · Стереть черновик и слушать дальше",
                   ["discard dictation", "clear dictation", "discard draft", "discard the draft", "clear draft", "clear the draft", "cancel dictation", "отмени диктовку", "очисти черновик", "удали черновик", "сбрось диктовку"]),
-            Entry(.sendAndStop, "Send the draft, mute the mic and play the reply once · Отправить черновик, выключить микрофон и один раз озвучить ответ",
+            Entry(.sendAndStop, "Send the draft, mute the mic and read new messages aloud until Stop · Отправить черновик, выключить микрофон и читать новые сообщения вслух до нажатия Stop",
                   ["send and stop listening", "отправь и перестань слушать"]),
-            Entry(.stopAfterReply, "While waiting, mute the mic and play the reply once without sending anything · Пока ждёте ответ, выключить микрофон и озвучить ответ один раз без отправки",
+            Entry(.stopAfterReply, "Mute the mic without sending and read new messages aloud until Stop · Выключить микрофон без отправки и читать новые сообщения вслух до нажатия Stop",
                   ["stop after reply", "остановись после ответа"]),
             Entry(.pause, "Pause and keep the draft · Приостановить и сохранить черновик",
                   ["pause listening", "приостанови прослушивание"]),

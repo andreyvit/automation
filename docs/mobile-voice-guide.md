@@ -1,20 +1,29 @@
 # Automation Mobile voice guide
 
-**To keep talking, tap Send. For one answer, tap Send once. For silence, swipe Stop left.** If you need time to think, hold the big button while your draft is visible. That saves the draft and pauses the mic.
+## Three voice modes
+
+- **Stopped** — The mic is off. New messages appear silently. Tap **▶ Play** to hear them or tap the big bottom button to talk.
+- **Play** — The mic stays off. The phone reads new updates and replies aloud, even after the first answer. Tap the big button to start listening. If the phone is speaking, this also interrupts playback.
+- **Listening** — The mic is on. Tap the big button with a draft to send it and keep talking. Hold to pause with or without a draft. The app keeps any unsent words.
+
+While the app is in front, only the selected chat updates live. You can start a conversation on another device and hear new replies here. When you switch chats or return to the app, missed messages appear silently. **Replay** reads the latest assistant message. **Previous** reads the one before it.
 
 ## What the big button does
+
+To stop, swipe left on **Stop**. The big button never stops the session. While the phone speaks, tap it to interrupt and talk. Holding it has no separate action during playback.
 
 The agent can be working while the phone listens. Look at the small key in the top right of the big button. Its label says what tapping it will **do**. If it says **Mic off**, the mic is currently on.
 
 | What you see | What the phone does | Tap the big button | Hold for 0.6 seconds |
 | --- | --- | --- | --- |
 | Tap to talk | Stopped. No listening or automatic speech. | Start with the selected agent | — |
-| Listening, empty | Listens. The waveform measures sound level, including road noise. | Stop | — |
+| Play · Mic off | Reads new messages aloud. | Turn on the mic | — |
+| Listening, empty | Listens. The waveform measures sound level, including road noise. | Keep listening | Pause |
 | Listening, with text | Keeps your draft and checks when you finish. | Send now and keep listening | Pause and keep the draft |
 | Holding | Therapy is giving you more time. The mic stays on. | Send now | Pause and keep the draft |
 | Sending… | Brief countdown before automatic send. New words cancel it. | Send now | — |
 | Working or Queued | Normally listens for a follow-up. You can just speak. | Focus on dictation or turn the mic back on | — |
-| Speaking | Plays an update or answer. With voice interruption enabled, it checks for an intentional interruption. | Cut playback short and listen | — |
+| Speaking | Plays an update or answer. In Listening mode with voice interruption enabled, it checks for an intentional interruption. | Cut playback short and listen | — |
 | Paused | Mic off. The draft stays with this agent. | Resume | Discard the saved draft if present |
 | Undo available | You have five seconds to undo a paused discard. | Restore the draft, still paused. Tap again to resume. | — |
 | Needs you in T3 | The agent needs input or approval. | Open the thread in T3 | — |
@@ -26,11 +35,11 @@ You hear a soft tick five seconds after the beep and every five seconds after th
 
 A dash means no separate hold action. When listening, inactivity pauses the mic after 45 seconds without a draft or five minutes with one. If the app says **Tap to review**, the first tap reveals uncertain speech for review.
 
-## Three ways to finish
+## How to turn off the mic
 
-- **Send once** sends the draft, switches off the mic and plays only the final answer once. The session then stops.
-- **Mic off** does the same after you’ve already sent. It sends nothing extra. While Working or Queued, **Mic on** reverses that choice and resumes normal listening. If playback has already started, tap the big button to interrupt.
-- **Stop** ends listening and playback immediately. Drag left from Stop until it fires. Release short to cancel. It keeps your draft and leaves submitted work running. Late answers appear silently. Tap **Replay** for the latest assistant message or **Previous** for the one before it.
+- **Send once** sends the draft once and enters Play. You keep hearing new messages until you swipe **Stop** left.
+- **Mic off** enters Play without sending anything. While Working or Queued, **Mic on** resumes listening.
+- **Stop** ends listening and playback immediately. Drag left from Stop until it fires. Release short to cancel. The app keeps your draft. Submitted work continues and late answers appear silently.
 
 **Clear** is different. Swipe right from Clear to discard only the current unsent dictation. During listening this is immediate, with no undo. While paused you have five seconds to undo. Neither action deletes chat history.
 
@@ -54,6 +63,8 @@ A sound spike can postpone the check once per unchanged draft so the recognizer 
 ## Switching and shortcuts
 
 Slide two fingers up or down, then release on the agent you want. Double-tap with two fingers to return to the previous agent. Each agent keeps a separate draft. Switching does not send it.
+
+A glowing dot means the agent has an unread reply. A hollow ring means you’re caught up. The checkmark shows the selected agent. Sliding over a name leaves its reply unread until you select it.
 
 The **Talk to Bot** Action Button shortcut starts the configured default agent when stopped. During a session it stays with the current agent. It sends a visible listening draft, stops empty listening, interrupts speech, resumes from pause or returns to listening while work is pending. Use the on-screen Undo to restore a discarded draft.
 

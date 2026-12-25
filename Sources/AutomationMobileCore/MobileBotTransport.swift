@@ -1,9 +1,25 @@
 import Foundation
 
+protocol BotLiveHistorySource: BotHistorySource {
+    func observeHistory(botId: String, _ receive: @escaping @Sendable (BotHistorySnapshot) async -> Void) async
+}
+
+struct BotHistorySnapshot: Sendable {
+    let turns: [VoiceTurn]
+    let newAssistantIds: Set<String>
+    let isBaseline: Bool
+
+    init(turns: [VoiceTurn], newAssistantIds: Set<String>, isBaseline: Bool = false) {
+        self.turns = turns
+        self.newAssistantIds = newAssistantIds
+        self.isBaseline = isBaseline
+    }
+}
+
 /// The voice engine calls its local routing key threadId. Only bot IDs cross the wire.
-public actor MobileBotTransport: T3VoiceTransport, BotHistorySource {
+public actor MobileBotTransport: T3VoiceTransport, BotLiveHistorySource {
     private struct Message: Encodable { let commandId, messageId, text: String }
-    private struct Receipt: Decodable { let runId: String; let queued: Bool }
+    private struct Receipt: Decodable { let runId: String; let queued: Bool; let userMessageId: String? }
     struct Update: Decodable {
         let messageId: String?
         let type: String
@@ -28,6 +44,7 @@ public actor MobileBotTransport: T3VoiceTransport, BotHistorySource {
     private let session: URLSession
     private var observers: [UUID: AsyncStream<T3RunEvent>.Continuation] = [:]
     private var streams: [String: Task<Void, Never>] = [:]
+    private var historyStreams: [UUID: Task<Void, Never>] = [:]
     private var owners: [String: String] = [:]
     private var generation = 0
     public private(set) var isConnected = false
@@ -98,6 +115,8 @@ public actor MobileBotTransport: T3VoiceTransport, BotHistorySource {
         for task in streams.values { task.cancel() }
         streams.removeAll()
         owners.removeAll()
+        for task in historyStreams.values { task.cancel() }
+        historyStreams.removeAll()
     }
 
     public func reconnectAndResubscribe() async throws { try await connect() }
@@ -124,7 +143,8 @@ public actor MobileBotTransport: T3VoiceTransport, BotHistorySource {
         if streams[run] == nil {
             streams[run] = Task { await self.follow(get, bot: threadId, run: run, epoch: epoch) }
         }
-        return T3DispatchResult(commandId: commandId, messageId: messageId, sequence: 0)
+        return T3DispatchResult(commandId: commandId, messageId: messageId, sequence: 0,
+                                userMessageId: receipt.userMessageId, runId: run)
     }
 
     private let probeHandler: (@MainActor @Sendable (URL) -> String)?
@@ -223,7 +243,7 @@ public actor MobileBotTransport: T3VoiceTransport, BotHistorySource {
                     case "completed":
                         guard let answer = event.text else { throw URLError(.cannotParseResponse) }
                         VoiceDiagnostics.record("run.completed", "\(message) \(started.duration(to: .now))")
-                        emit(.completed(threadId: bot, runId: run, userMessageId: message, answerText: answer, openURL: event.openURL, navigation: event.navigation))
+                        emit(.completed(threadId: bot, runId: run, userMessageId: message, answerText: answer, openURL: event.openURL, navigation: event.navigation, messageId: event.messageId))
                         return
                     case "failed":
                         emit(.failed(threadId: bot, runId: run, userMessageId: message, reason: event.text ?? "Bot failed"))
@@ -255,7 +275,10 @@ extension MobileBotTransport {
     private struct History: Decodable {
         struct Message: Decodable {
             let id, role, text, createdAt: String
+            let runId: String?
         }
+        let type: String?
+        let newAssistantIds: [String]?
         let messages: [Message]
     }
 
@@ -278,6 +301,10 @@ extension MobileBotTransport {
         guard epoch == generation, !Task.isCancelled else { throw CancellationError() }
         try validate(response)
         let history = try JSONDecoder().decode(History.self, from: data)
+        return Self.turns(history, botId: botId)
+    }
+
+    private static func turns(_ history: History, botId: String) -> [VoiceTurn] {
         var seen = Set<String>()
         return history.messages.compactMap { message in
             guard let role = VoiceTurn.Role(rawValue: message.role),
@@ -289,7 +316,63 @@ extension MobileBotTransport {
             let split = VoiceTextSplitter.split(text)
             return VoiceTurn(id: "history-\(botId.utf8.count)-\(botId)-\(message.id)", role: role, botId: botId,
                              fullText: role == .user ? text : split.full,
-                             spokenText: role == .user ? text : split.spoken, createdAt: date)
+                             spokenText: role == .user ? text : split.spoken, createdAt: date,
+                             runId: message.runId, canonicalMessageId: message.id)
+        }
+    }
+
+    func observeHistory(botId: String, _ receive: @escaping @Sendable (BotHistorySnapshot) async -> Void) async {
+        guard !Task.isCancelled,
+              let get = try? request("v1", "mobile", "bots", botId, "messages", "live") else { return }
+        let id = UUID()
+        let task = Task { await followHistory(get, botId: botId, receive: receive) }
+        historyStreams[id] = task
+        defer { historyStreams[id] = nil }
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func followHistory(_ get: URLRequest, botId: String,
+                               receive: @Sendable (BotHistorySnapshot) async -> Void) async {
+        var delay = 1
+        while !Task.isCancelled {
+            do {
+                let (bytes, response) = try await session.bytes(for: get)
+                defer { bytes.task.cancel() }
+                try Task.checkCancellation()
+                if let status = (response as? HTTPURLResponse)?.statusCode,
+                   (400..<500).contains(status), ![401, 408, 429].contains(status) { return }
+                try validate(response)
+                // Each connection starts with a silent baseline, even after a gap.
+                var isBaseline = true
+                var suppressed = Set<String>()
+                for try await line in bytes.lines {
+                    try Task.checkCancellation()
+                    guard line != "{}" else { continue }
+                    let snapshot = try JSONDecoder().decode(History.self, from: Data(line.utf8))
+                    guard snapshot.type == "snapshot" else { continue }
+                    let turns = Self.turns(snapshot, botId: botId)
+                    let ids = Set(turns.compactMap { $0.role == .assistant ? $0.canonicalMessageId : nil })
+                    var fresh = Set<String>()
+                    if isBaseline {
+                        suppressed = ids
+                    } else {
+                        delay = 1
+                        // A reply can appear before its newAssistantIds notification.
+                        fresh = ids.intersection(snapshot.newAssistantIds ?? []).subtracting(suppressed)
+                        suppressed.formUnion(fresh)
+                    }
+                    await receive(BotHistorySnapshot(turns: turns, newAssistantIds: fresh, isBaseline: isBaseline))
+                    isBaseline = false
+                }
+            } catch {
+                if Task.isCancelled || (error as? URLError)?.code == .userAuthenticationRequired { return }
+            }
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            delay = min(30, delay * 2)
         }
     }
 

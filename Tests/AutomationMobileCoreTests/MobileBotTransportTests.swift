@@ -5,6 +5,7 @@ private final class BotProtocol: URLProtocol, @unchecked Sendable {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     static let lock = NSLock()
+    static var connections = 0
     static var pending: [BotProtocol] = []
     override func stopLoading() {}
     func finishSharedReply() {
@@ -17,6 +18,30 @@ private final class BotProtocol: URLProtocol, @unchecked Sendable {
         XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture")
         let body: String
         switch (request.httpMethod, url.path) {
+        case ("GET", "/v1/mobile/bots/legacy/messages/live"):
+            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        case ("GET", "/v1/mobile/bots/demo/messages/live"):
+            let attempt = Self.lock.withLock { Self.connections += 1; return Self.connections }
+            let old = #"{"id":"old","role":"assistant","text":"First","createdAt":"2026-12-20T00:00:00Z","runId":"shared"}"#
+            let new = #"{"id":"new","role":"assistant","text":"Second","createdAt":"2026-12-20T00:00:01Z","runId":"shared","openURL":"https://example.org/"}"#
+            let baseline = """
+            {}
+            {"type":"snapshot","messages":[\(old)],"newAssistantIds":["old"]}
+
+            """
+            body = attempt == 1 ? baseline : baseline + """
+            {}
+            {"type":"snapshot","messages":[\(old),\(new),\(new)],"newAssistantIds":[]}
+            {"type":"snapshot","messages":[\(old),\(new),\(new)],"newAssistantIds":["old","new","missing"]}
+            {"type":"snapshot","messages":[\(old),\(new),\(new)],"newAssistantIds":["old","new","missing"]}
+
+            """
+            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(body.utf8))
+            if attempt == 1 { client?.urlProtocolDidFinishLoading(self) }
+            return
         case ("GET", "/v1/mobile/bots/demo/messages"), ("GET", "/v1/mobile/bots/other/messages"):
             let row = #"{"id":"same","role":"assistant","text":"Hello<screen_only> details</screen_only>","createdAt":"2026-12-20T00:00:00Z"}"#
             body = "{\"messages\":[\(row),\(row)]}"
@@ -41,13 +66,13 @@ private final class BotProtocol: URLProtocol, @unchecked Sendable {
             Self.lock.withLock { Self.pending.append(self) }
             return
         case ("POST", "/v1/mobile/bots/demo/messages"):
-            body = #"{"runId":"opaque","queued":true}"#
+            body = #"{"runId":"opaque","queued":true,"userMessageId":"canonical"}"#
         case ("GET", "/v1/mobile/bots/demo/runs/opaque"):
             body = """
             {"type":"progress","text":""}
             {"type":"progress","text":"Internal status"}
             {"type":"progress","messageId":"update","text":"Checking flights."}
-            {"type":"completed","text":"Hello","openURL":"https://example.org/"}
+            {"type":"completed","messageId":"final","text":"Hello","openURL":"https://example.org/"}
 
             """
         default:
@@ -62,6 +87,48 @@ private final class BotProtocol: URLProtocol, @unchecked Sendable {
 }
 
 final class MobileBotTransportTests: XCTestCase {
+    func testLiveHistoryReconnectAndCancellation() async {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [BotProtocol.self]
+        let client = MobileBotTransport(origin: URL(string: "https://example.test")!, token: "fixture", configuration: config)
+        BotProtocol.lock.withLock { BotProtocol.connections = 0 }
+        let received = expectation(description: "Two baselines, a visible reply, then two late notifications")
+        received.expectedFulfillmentCount = 5
+        let stopped = expectation(description: "Cancelled while waiting for more bytes")
+        let (snapshots, sink) = AsyncStream<BotHistorySnapshot>.makeStream()
+        let reader = Task {
+            await client.observeHistory(botId: "demo") { snapshot in
+                sink.yield(snapshot)
+                received.fulfill()
+            }
+            sink.finish()
+            stopped.fulfill()
+        }
+        await fulfillment(of: [received], timeout: 4)
+        reader.cancel()
+        await fulfillment(of: [stopped], timeout: 2)
+        sink.finish()
+        var frames: [BotHistorySnapshot] = []
+        for await snapshot in snapshots { frames.append(snapshot) }
+        XCTAssertEqual(frames.map(\.isBaseline), [true, true, false, false, false])
+        XCTAssertEqual(frames.map(\.newAssistantIds), [[], [], [], ["new"], []])
+        XCTAssertEqual(frames.last?.turns.compactMap(\.canonicalMessageId), ["old", "new"])
+        XCTAssertEqual(frames.last?.turns.compactMap(\.runId), ["shared", "shared"])
+    }
+
+    func testLiveHistoryStopsOn404() async {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [BotProtocol.self]
+        let client = MobileBotTransport(origin: URL(string: "https://example.test")!, token: "fixture", configuration: config)
+        let stopped = expectation(description: "Unsupported route")
+        let reader = Task {
+            await client.observeHistory(botId: "legacy") { _ in XCTFail("Unexpected snapshot") }
+            stopped.fulfill()
+        }
+        defer { reader.cancel() }
+        await fulfillment(of: [stopped], timeout: 2)
+    }
+
     func testSteerReusesStreamAndTransfersReply() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [BotProtocol.self]
@@ -70,7 +137,7 @@ final class MobileBotTransportTests: XCTestCase {
         let done = expectation(description: "Latest message receives combined answer")
         let reader = Task {
             for await event in events {
-                if case .completed(_, _, let id, _, _, _) = event {
+                if case .completed(_, _, let id, _, _, _, _) = event {
                     XCTAssertEqual(id, "second")
                     done.fulfill()
                     return
@@ -124,13 +191,16 @@ final class MobileBotTransportTests: XCTestCase {
         config.protocolClasses = [BotProtocol.self]
         let client = MobileBotTransport(origin: URL(string: bundle.skirosBaseURL)!, token: bundle.skirosToken, configuration: config)
         var events = await client.makeEventStream().makeAsyncIterator()
-        _ = try await client.dispatchUserMessage(threadId: bundle.mobileBots[0].threadId, text: "Hi", commandId: "cmd", messageId: "msg")
+        let result = try await client.dispatchUserMessage(threadId: bundle.mobileBots[0].threadId, text: "Hi", commandId: "cmd", messageId: "msg")
+        XCTAssertEqual(result.messageId, "msg")
+        XCTAssertEqual(result.userMessageId, "canonical")
+        XCTAssertEqual(result.runId, "opaque")
         let first = await events.next()
         let update = await events.next()
         XCTAssertEqual(update, .commentary(threadId: "demo", runId: "opaque", userMessageId: "msg", messageId: "update", text: "Checking flights."))
         let final = await events.next()
         XCTAssertEqual(first, .working(threadId: "demo", runId: "opaque", userMessageId: "msg"))
-        XCTAssertEqual(final, .completed(threadId: "demo", runId: "opaque", userMessageId: "msg", answerText: "Hello", openURL: "https://example.org/"))
+        XCTAssertEqual(final, .completed(threadId: "demo", runId: "opaque", userMessageId: "msg", answerText: "Hello", openURL: "https://example.org/", messageId: "final"))
         await client.disconnect()
     }
 }

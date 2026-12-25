@@ -92,11 +92,14 @@ struct AutomationMobileApp: App {
             #endif
             // Cold-launch auto-connect when already onboarded.
             guard !appState.needsOnboarding else { return }
+            async let connection: Void = appState.connectToServer()
             await appState.pushRegistrationManager.registerForRemoteNotificationsIfAuthorized()
-            await appState.connectToServer()
+            await connection
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
             updateAlertOpen(phase)
+            // Control Center and permission prompts can briefly make the scene inactive.
+            if phase != .inactive { appState.setVoiceForeground(phase == .active) }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             updateAlertOpen(scenePhase)

@@ -125,9 +125,16 @@ struct VoiceScreenView: View {
         appState.selectBot(pill.bot)
     }
 
+    private var displayedPicker: AgentPreview? {
+        #if DEBUG
+        if let id = appState.debugAgentHoverID { return AgentPreview(id: id, direct: true, first: 0) }
+        #endif
+        return picker
+    }
+
     @ViewBuilder private var agentHUD: some View {
         let ordered = agents
-        if let picker {
+        if let picker = displayedPicker {
             GeometryReader { geometry in
                 let layout = AgentListLayout(size: geometry.size, count: ordered.count, direct: picker.direct)
                 let start = layout.start(for: picker)
@@ -136,16 +143,23 @@ struct VoiceScreenView: View {
                         let highlighted = pill.id == picker.id
                         let accent = Color(hex: pill.bot.accentHex)
                         HStack(spacing: 12) {
-                            Circle().fill(accent).frame(width: 14, height: 14)
+                            Circle()
+                                .fill(pill.hasUnreadReply ? accent : .clear)
+                                .strokeBorder(accent, lineWidth: 2)
+                                .frame(width: 14, height: 14)
+                                .shadow(color: pill.hasUnreadReply ? accent.opacity(0.95) : .clear, radius: 5)
                             Text(agentName(pill.bot))
                                 .font(.system(size: 32, weight: .bold)).lineLimit(1).minimumScaleFactor(0.55)
+                                .opacity(highlighted ? 1 : 0.62)
                             Spacer(minLength: 0)
-                            if pill.isSelected { Image(systemName: "checkmark").font(.title3.bold()) }
+                            if pill.isSelected {
+                                Image(systemName: "checkmark").font(.title3.bold())
+                                    .opacity(highlighted ? 1 : 0.62)
+                            }
                         }
                         .padding(.horizontal, 16).frame(height: layout.row - 4).padding(.vertical, 2)
                         .background(accent.opacity(highlighted ? 0.36 : 0), in: RoundedRectangle(cornerRadius: 16))
                         .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(highlighted ? accent : .clear, lineWidth: 2) }
-                        .opacity(highlighted ? 1 : 0.62)
                     }
                 }
                 .padding(10).frame(width: layout.box.width)
@@ -385,6 +399,12 @@ struct VoiceScreenView: View {
         }
     }
 
+    private var agentAccessibilityValue: String {
+        let current = voiceState.activeBot.map(agentName) ?? "No agent"
+        let unread = agents.filter(\.hasUnreadReply).map { agentName($0.bot) }
+        return unread.isEmpty ? current : current + ". Unread replies from " + unread.formatted()
+    }
+
     private var topBotStrip: some View {
         let ordered = agents
         let current = voiceState.activeBot
@@ -404,7 +424,7 @@ struct VoiceScreenView: View {
         .frame(maxWidth: .infinity).frame(height: AgentListLayout.headerHeight)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Agent")
-        .accessibilityValue(current.map(agentName) ?? "No agent")
+        .accessibilityValue(agentAccessibilityValue)
         .accessibilityAdjustableAction { direction in
             guard let index else { return }
             let target = index + (direction == .increment ? 1 : -1)
@@ -445,14 +465,14 @@ struct VoiceScreenView: View {
             .contextMenu {
                 if voiceState.isCapturing {
                     if !voiceState.liveDraftText.isEmpty {
-                        Button("Send and stop listening", systemImage: "paperplane") {
+                        Button("Send and turn mic off", systemImage: "paperplane") {
                             Task { await appState.sendAndStop() }
                         }
                         Button("Discard dictation", systemImage: "trash", role: .destructive) {
                             Task { await appState.discardCurrentDictation() }
                         }
                     } else if voiceState.bots.contains(where: { $0.isSelected && $0.isBusy }) {
-                        Button("Stop after reply", systemImage: "stop.circle") {
+                        Button("Mic off", systemImage: "mic.slash.fill") {
                             Task { await appState.sendAndStop(awaitingOnly: true) }
                         }
                     }
@@ -497,31 +517,45 @@ struct VoiceScreenView: View {
             .accessibilityLabel("Previous reply")
             .disabled(voiceState.previousID == nil)
             .opacity(stopDrag == nil ? 1 : 0)
-            let enabled = voiceState.phase.isSessionActive || voiceState.isCapturing
-            let available = enabled && !isTimerPaused
-            Label(stopHint ?? "Stop", systemImage: "stop.fill")
-                .font(Keys.primary)
-                .lineLimit(1).minimumScaleFactor(0.75)
-                .foregroundStyle(.white)
-                .frame(width: 2 * Keys.utility + Keys.gap, height: 56)
-                .background(Color(red: 0.76, green: 0.10, blue: 0.16), in: Keys.shape)
-                .contentShape(Keys.shape)
-                .gesture(stopSwipe, isEnabled: available)
-                .opacity(enabled ? 1 : 0.4)
-                .disabled(!available)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Stop voice session")
-                .accessibilityHint("Activate to confirm.")
-                .accessibilityAddTraits(.isButton)
-                .accessibilityAction { confirmStop = true }
-                .confirmationDialog("Stop voice session?", isPresented: $confirmStop, titleVisibility: .visible) {
-                    Button("Stop", role: .destructive, action: fireStop)
-                    Button("Cancel", role: .cancel) {}
+            if appState.isVoiceSessionActive {
+                let available = !isTimerPaused
+                Label(stopHint ?? "Stop", systemImage: "stop.fill")
+                    .font(Keys.primary)
+                    .lineLimit(1).minimumScaleFactor(0.75)
+                    .foregroundStyle(.white)
+                    .frame(width: 2 * Keys.utility + Keys.gap, height: 56)
+                    .background(Color(red: 0.76, green: 0.10, blue: 0.16), in: Keys.shape)
+                    .contentShape(Keys.shape)
+                    .gesture(stopSwipe, isEnabled: available)
+                    .disabled(!available)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Stop voice session")
+                    .accessibilityHint("Activate to confirm.")
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction { confirmStop = true }
+                    .confirmationDialog("Stop voice session?", isPresented: $confirmStop, titleVisibility: .visible) {
+                        Button("Stop", role: .destructive, action: fireStop)
+                        Button("Cancel", role: .cancel) {}
+                    }
+                    .onChange(of: available) { _, active in
+                        if !active { clearStopFeedback() }
+                    }
+                    .onDisappear { clearStopFeedback() }
+            } else {
+                Button {
+                    guard !agentTouches.blocked else { return }
+                    Task { await appState.startPlayMode() }
+                } label: {
+                    Label("Play", systemImage: "play.fill")
+                        .font(Keys.primary)
+                        .frame(width: 2 * Keys.utility + Keys.gap, height: 56)
+                        .background(activeAccent.opacity(0.27), in: Keys.shape)
+                        .contentShape(Keys.shape)
                 }
-                .onChange(of: available) { _, active in
-                    if !active { clearStopFeedback() }
-                }
-                .onDisappear { clearStopFeedback() }
+                .buttonStyle(TactileButtonStyle(shape: Keys.shape))
+                .accessibilityHint("Read new messages aloud with the microphone off.")
+                .disabled(isTimerPaused || voiceState.activeBot == nil)
+            }
         }
         .overlay {
             if let distance = stopDrag {
@@ -597,7 +631,7 @@ struct VoiceScreenView: View {
     }
 
     private func fireStop() {
-        guard !isTimerPaused, voiceState.phase.isSessionActive || voiceState.isCapturing else { return }
+        guard !isTimerPaused, appState.isVoiceSessionActive else { return }
         UINotificationFeedbackGenerator().notificationOccurred(.success)
         Task { await appState.stopVoiceSession(signalStop: true) }
     }
@@ -962,6 +996,8 @@ struct VoiceScreenView: View {
 
     private var emptyTranscriptSubtitle: String {
         switch voiceState.phase {
+        case .idle where voiceState.isPlayMode:
+            return "New messages will be read aloud"
         case .listening:
             return "Listening — speak naturally"
         case .working:
@@ -1024,28 +1060,28 @@ struct VoiceScreenView: View {
 
     private var orbHoldDuration: Double? {
         switch voiceState.phase {
-        case .holding, .listening(true), .paused(true, nil): return 0.6
+        case .holding, .listening, .paused(true, nil): return 0.6
         default: return nil
         }
     }
 
     @State private var clearDraftBot: String?
-    @State private var oneShotPending = false
+    @State private var micActionPending = false
 
-    private var showsOneShot: Bool {
-        voiceState.canTurnMicOn || (voiceState.isCapturing && (!voiceState.liveDraftText.isEmpty || voiceState.isBusy))
+    private var showsMicAction: Bool {
+        (voiceState.canTurnMicOn && voiceState.phase != .idle) || (voiceState.isCapturing && (!voiceState.liveDraftText.isEmpty || voiceState.isBusy))
     }
 
-    private func oneShotKey(compact: Bool) -> some View {
+    private func micActionKey(compact: Bool) -> some View {
         let micOn = voiceState.canTurnMicOn
         let awaiting = voiceState.liveDraftText.isEmpty
         let shape = Keys.right
         return Button {
-            guard !agentTouches.blocked, !oneShotPending, !isTimerPaused else { return }
-            oneShotPending = true
+            guard !agentTouches.blocked, !micActionPending, !isTimerPaused else { return }
+            micActionPending = true
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             Task {
-                defer { oneShotPending = false }
+                defer { micActionPending = false }
                 if micOn { await appState.turnMicOn() }
                 else { await appState.sendAndStop(awaitingOnly: awaiting) }
                 try? await Task.sleep(for: .milliseconds(300))
@@ -1058,8 +1094,8 @@ struct VoiceScreenView: View {
                 .contentShape(shape)
         }
         .buttonStyle(TactileButtonStyle(shape: shape))
-        .accessibilityLabel(micOn ? "Resume listening while waiting" : awaiting ? "Mute microphone and play one reply" : "Send, mute microphone and play one reply")
-        .disabled(isTimerPaused || oneShotPending)
+        .accessibilityLabel(micOn ? "Turn on microphone" : awaiting ? "Mute microphone and read new messages aloud" : "Send, mute microphone and read new messages aloud")
+        .disabled(isTimerPaused || micActionPending)
     }
 
     private func orbZone(height: CGFloat, compact: Bool) -> some View {
@@ -1075,7 +1111,7 @@ struct VoiceScreenView: View {
                 .padding(.horizontal, 24).allowsHitTesting(false)
         }
         .frame(maxWidth: .infinity)
-        .padding(.top, (showsOneShot || !voiceState.liveDraftText.isEmpty) ? (compact ? 48 : 56) : 0)
+        .padding(.top, (showsMicAction || !voiceState.liveDraftText.isEmpty) ? (compact ? 48 : 56) : 0)
         .frame(height: height)
         .background {
             TimelineView(.animation(minimumInterval: 1/24, paused: isOrbPaused)) { context in
@@ -1097,9 +1133,16 @@ struct VoiceScreenView: View {
         .accessibilityElement(children: .ignore)
         .accessibilityAction { appState.replyWithOrb() }
         .accessibilityActions {
-            if orbHoldDuration != nil { Button("Hold") { appState.longPressOrb() } }
+            if orbHoldDuration != nil {
+                if case .paused = voiceState.phase {
+                    Button("Discard draft") { appState.longPressOrb() }
+                } else {
+                    Button("Pause listening") { appState.longPressOrb() }
+                }
+            }
         }
         .accessibilityLabel(formattedOrbLabel)
+        .accessibilityHint(orbAccessibilityHint)
         .accessibilityAddTraits(.isButton)
         .overlay(alignment: .topLeading) {
             if let bot = voiceState.activeBot, !voiceState.liveDraftText.isEmpty {
@@ -1132,8 +1175,8 @@ struct VoiceScreenView: View {
             }
         }
         .overlay(alignment: .topTrailing) {
-            if showsOneShot && clearDrag == nil {
-                oneShotKey(compact: compact)
+            if showsMicAction && clearDrag == nil {
+                micActionKey(compact: compact)
                     .padding(.trailing, 12)
             }
         }
@@ -1175,6 +1218,8 @@ struct VoiceScreenView: View {
 
     private var formattedOrbLabel: String {
         switch voiceState.phase {
+        case .idle where voiceState.isPlayMode:
+            return "Play · Mic off"
         case .holding:
             return "Holding · say “go ahead” or tap"
         case .paused where voiceState.canUndoDiscard:
@@ -1208,22 +1253,31 @@ struct VoiceScreenView: View {
         }
     }
 
+    private var orbAccessibilityHint: String {
+        switch voiceState.phase {
+        case .listening(false): return "Keeps listening. Use the Pause listening action to pause."
+        case .listening(true), .holding: return "Sends the draft. Use the Pause listening action to keep it."
+        case .speaking: return "Interrupts playback and turns on the microphone."
+        default: return orbSubhint ?? ""
+        }
+    }
+
     private var orbSubhint: String? {
         switch voiceState.phase {
         case .idle:
-            return nil
+            return voiceState.isPlayMode ? "Tap to talk" : nil
         case .listening(let hasDraft):
-            return hasDraft ? "Tap to send · Hold to pause" : "Tap to stop"
+            return hasDraft ? "Tap to send · Hold to pause" : "Hold to pause"
         case .holding:
             return "Tap to send · Hold to pause"
         case .grace:
             return "Sending…"
         case .working, .queued:
-            return "Tap to add follow-up"
+            return voiceState.isPlayMode ? "Mic off · Tap to talk" : "Tap to add follow-up"
         case .waitingForApproval:
             return "Approval needed on desktop"
         case .speaking:
-            return "Tap to interrupt"
+            return "Tap to interrupt and talk"
         case .paused(let hasDraft, _):
             if voiceState.canUndoDiscard {
                 return "Tap to restore draft"
@@ -1239,7 +1293,7 @@ struct VoiceScreenView: View {
         case .idle:
             return "mic.fill"
         case .listening(let hasDraft):
-            return hasDraft ? "arrow.up" : "waveform"
+            return hasDraft ? "arrow.up" : "mic.fill"
         case .holding, .grace:
             return "arrow.up"
         case .working:
@@ -1249,7 +1303,7 @@ struct VoiceScreenView: View {
         case .waitingForApproval:
             return "arrow.up.forward.app"
         case .speaking:
-            return "speaker.wave.2.fill"
+            return "mic.fill"
         case .paused:
             return voiceState.canUndoDiscard ? "arrow.uturn.backward" : "pause.fill"
         case .offline:

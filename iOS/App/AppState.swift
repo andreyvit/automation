@@ -105,6 +105,7 @@ final class AppState {
     var voiceBargeInEnabled: Bool
     #if DEBUG
     var debugFrozenNow: Date?
+    var debugAgentHoverID: String?
     var debugPresentOverflowSheet: Bool = false
     var isDebugFixtureMode: Bool = false
     #endif
@@ -132,6 +133,7 @@ final class AppState {
     }
 
     private var voiceEngine: VoiceSessionEngine?
+    private var voiceForeground = UIApplication.shared.applicationState == .active
     private var walk: Activity<WalkAttributes>?
     private var startingWalk = false
     private var lastWalkState: WalkAttributes.ContentState?
@@ -302,7 +304,7 @@ final class AppState {
     }
 
     var isVoiceSessionActive: Bool {
-        voiceState.phase.isSessionActive
+        voiceState.phase.isSessionActive || voiceState.isPlayMode || voiceState.isCapturing
     }
 
     // MARK: - Voice Actions
@@ -403,6 +405,17 @@ final class AppState {
         await voiceEngine?.discardCurrentDictation()
     }
 
+    func setVoiceForeground(_ active: Bool) {
+        guard voiceForeground != active else { return }
+        voiceForeground = active
+        Task { [voiceEngine] in await voiceEngine?.setForeground(active) }
+    }
+
+    func startPlayMode() async {
+        guard !needsOnboarding else { return }
+        await voiceEngine?.startPlayMode()
+    }
+
     func turnMicOn() async { await voiceEngine?.turnMicOn() }
 
     func sendAndStop(awaitingOnly: Bool = false) async {
@@ -417,20 +430,12 @@ final class AppState {
         VoiceDiagnostics.record("route", preference.rawValue)
         audioRoutePreference = preference
         liveAudioSession.selectRouteOverride(preference)
-        let snapshot = liveAudioSession.currentRouteSnapshot()
-        availableAudioRoutes = snapshot.availableRoutes
-        activeRouteDescription = snapshot.activeDescription
     }
 
     func setDefaultAudioRoute(_ preference: AudioRoutePreference) {
         defaultAudioRoutePreference = preference
         UserDefaults.standard.set(preference.rawValue, forKey: DefaultsKey.audioRoutePreference)
         liveAudioSession.setDefaultRoutePreference(preference)
-        let snapshot = liveAudioSession.currentRouteSnapshot()
-        microphoneRoute = snapshot
-        audioRoutePreference = snapshot.preference
-        availableAudioRoutes = snapshot.availableRoutes
-        activeRouteDescription = snapshot.activeDescription
     }
 
     func setVoiceBargeInEnabled(_ enabled: Bool) {
@@ -741,7 +746,7 @@ final class AppState {
             } else {
                 installedVoiceEngineBundle = bundle
             }
-        } else if voiceEngine != nil && voiceState.phase.isSessionActive {
+        } else if voiceEngine != nil && isVoiceSessionActive {
             // Defer ALL engine and bot-list mutations while a key/host/thread-routing rebuild
             // is pending during an active voice turn so `installedVoiceEngineBundle` always
             // matches the live engine's exact routing table.
@@ -877,7 +882,7 @@ final class AppState {
                 guard let self else { return }
                 let preserved = await previousEngine.exportPreservedBotStates()
                 guard self.voiceEngineRebuildGeneration == targetRebuildGen else { return }
-                if self.voiceState.phase.isSessionActive {
+                if self.isVoiceSessionActive {
                     self.pendingVoiceEngineRebuild = true
                     return
                 }
@@ -992,6 +997,7 @@ final class AppState {
             if !preserved.isEmpty {
                 await engine.restorePreservedBotStates(preserved)
             }
+            await engine.setForeground(self.voiceForeground)
             await engine.startObservingTransport()
             let stream = await engine.makeStateStream()
             for await snapshot in stream {
@@ -1003,7 +1009,7 @@ final class AppState {
                     UserDefaults.standard.set(activeId, forKey: DefaultsKey.selectedBotId)
                 }
                 self.updateIdleTimer()
-                if self.pendingVoiceEngineRebuild && !snapshot.phase.isSessionActive {
+                if self.pendingVoiceEngineRebuild && !self.isVoiceSessionActive {
                     self.pendingVoiceEngineRebuild = false
                     self.rebuildVoiceEngine(preserveConversations: true)
                     break
@@ -1060,7 +1066,7 @@ final class AppState {
     }
 
     private func updateIdleTimer() {
-        if voiceState.phase.isSessionActive {
+        if isVoiceSessionActive {
             UIApplication.shared.isIdleTimerDisabled = true
             return
         }

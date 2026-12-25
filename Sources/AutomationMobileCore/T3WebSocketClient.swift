@@ -111,7 +111,7 @@ public enum T3RunEvent: Sendable, Equatable {
     case queued(threadId: String, runId: String, userMessageId: String?, position: Int?, held: Bool)
     case working(threadId: String, runId: String, userMessageId: String?)
     case waitingForApproval(threadId: String, runId: String, userMessageId: String?)
-    case completed(threadId: String, runId: String, userMessageId: String?, answerText: String, openURL: String? = nil, navigation: NavigatorDestination? = nil)
+    case completed(threadId: String, runId: String, userMessageId: String?, answerText: String, openURL: String? = nil, navigation: NavigatorDestination? = nil, messageId: String? = nil)
     case failed(threadId: String, runId: String, userMessageId: String?, reason: String)
     case disconnected(reason: String)
     case reconnected
@@ -123,7 +123,12 @@ public struct T3DispatchResult: Sendable, Equatable {
     public let messageId: String
     public let sequence: Int
 
-    public init(commandId: String, messageId: String, sequence: Int) {
+    public let userMessageId: String?
+    public let runId: String?
+
+    public init(commandId: String, messageId: String, sequence: Int, userMessageId: String? = nil, runId: String? = nil) {
+        self.userMessageId = userMessageId
+        self.runId = runId
         self.commandId = commandId
         self.messageId = messageId
         self.sequence = sequence

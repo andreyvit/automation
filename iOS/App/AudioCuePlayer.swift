@@ -3,8 +3,7 @@ import AVFAudio
 import Foundation
 import UIKit
 
-/// Synthesizes the 4 crisp <300 ms PCM earcons (`ready`, `sent`, `preSpeechBeep`, `error`),
-/// the subtle soft wait tick, and wraps on-device `AVSpeechSynthesizer` for neutral narrator lines.
+/// Plays short PCM cues and wraps on-device `AVSpeechSynthesizer` for narrator lines.
 final class AudioCuePlayer: AudioCueSink, @unchecked Sendable {
     private static let sampleRate: Double = 24_000
     private static let format = AVAudioFormat(
@@ -20,6 +19,7 @@ final class AudioCuePlayer: AudioCueSink, @unchecked Sendable {
     private let countdownBuffer = AudioCuePlayer.synthesizeSingleTone(frequency: 830, duration: 0.070, amplitude: 0.18)
     private let stoppedBuffer = AudioCuePlayer.synthesizeTwoTone(freq1: 660, duration1: 0.08, freq2: 330, duration2: 0.13, amplitude: 0.21)
     private let waitingBuffer = AudioCuePlayer.synthesizeTwoTone(freq1: 988, duration1: 0.045, freq2: 740, duration2: 0.065, amplitude: 0.14)
+    private let otherChatReplyBuffer = AudioCuePlayer.synthesizeOtherChatReply()
     private let readyBuffer: AVAudioPCMBuffer
     private let sentBuffer: AVAudioPCMBuffer
     private let preSpeechBeepBuffer: AVAudioPCMBuffer
@@ -30,7 +30,6 @@ final class AudioCuePlayer: AudioCueSink, @unchecked Sendable {
     init(audioSession: LiveAudioSession) {
         self.audioSession = audioSession
         self.narrator = OnDeviceNarrator()
-        // 4 canonical earcons (all strictly <300 ms; preSpeechBeep <120 ms) + soft wait tick.
         self.readyBuffer = Self.synthesizeTwoTone(
             freq1: 523.25, duration1: 0.075,
             freq2: 659.25, duration2: 0.095,
@@ -64,6 +63,7 @@ final class AudioCuePlayer: AudioCueSink, @unchecked Sendable {
         case .stopCountdown: buffer = countdownBuffer
         case .sessionStopped: buffer = stoppedBuffer
         case .replyWaiting: buffer = waitingBuffer
+        case .otherChatReply: buffer = otherChatReplyBuffer
         case .ready:
             buffer = readyBuffer
         case .sent:
@@ -89,6 +89,23 @@ final class AudioCuePlayer: AudioCueSink, @unchecked Sendable {
     }
 
     // MARK: - Pure PCM Earcon Synthesis
+
+    /// A soft, hollow knock. The pitch settles quickly and the upper resonance fades first.
+    private static func synthesizeOtherChatReply() -> AVAudioPCMBuffer {
+        let frames = Int(0.130 * sampleRate)
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames))!
+        buffer.frameLength = AVAudioFrameCount(frames)
+        let samples = buffer.floatChannelData![0]
+        let ramp = Int(0.004 * sampleRate)
+        for i in 0..<frames {
+            let t = Double(i) / sampleRate
+            let phase = 2 * Double.pi * (720 * t + 4 * (1 - exp(-t / 0.010)))
+            let body = 0.135 * sin(phase) * exp(-t / 0.038)
+            let tap = 0.040 * sin(2.37 * phase) * exp(-t / 0.014)
+            samples[i] = Float(body + tap) * envelope(index: i, total: frames, ramp: ramp)
+        }
+        return buffer
+    }
 
     private static func synthesizeSingleTone(
         frequency: Double,

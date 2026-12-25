@@ -1069,7 +1069,7 @@ final class BargeInControllerTests: XCTestCase {
         ))
         // Advancing virtual time alone does not drain the transport's event stream.
         await harness.clock.waitUntil {
-            await harness.engine.currentState().bots.first(where: { $0.id == "planner" })?.hasUnreadReply == true
+            await harness.engine.currentState().replayID == "reply-run-work"
         }
         await harness.clock.advance(by: 0.5)
 
@@ -1081,7 +1081,7 @@ final class BargeInControllerTests: XCTestCase {
         XCTAssertEqual(narratorAfter, narratorBefore)
         XCTAssertEqual(playCountAfter, playCountBefore)
         XCTAssertEqual(silentState.phase, .paused(hasDraft: false, undoDiscardDeadline: nil))
-        XCTAssertTrue(silentState.bots.first(where: { $0.id == "planner" })?.hasUnreadReply == true)
+        XCTAssertEqual(silentState.bots.first(where: { $0.id == "planner" })?.hasUnreadReply, false)
 
         // Explicit user tap resumes and plays the held reply!
         await harness.ttsClient.setHoldStreamsOpen(true)

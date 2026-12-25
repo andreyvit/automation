@@ -7,7 +7,7 @@ import UIKit
 /// and `ImageRenderer` WidgetKit PNG exports.
 ///
 /// Launch arguments:
-/// - `-uiState=<name>` (one of: `idle`, `listening_empty`, `listening_draft`, `holding`,
+/// - `-uiState=<name>` (one of: `idle`, `play`, `agent_hud`, `listening_empty`, `listening_draft`, `holding`,
 ///   `working`, `queued`, `waiting_approval`, `speaking`, `paused_draft`, `undo_discard`,
 ///   `offline`, `urgent_alert`, `overflow_sheet`)
 /// - `-renderWidgetsTo=<dir>` (writes 3x crisp PNGs of `PinnedBotsWidgetView` in standard dark
@@ -202,11 +202,13 @@ enum DebugUIStateHarness {
         )
 
         switch stateName.lowercased() {
-        case "idle":
+        case "idle", "play", "agent_hud":
+            let showHUD = stateName.lowercased() == "agent_hud"
+            if showHUD { appState.debugAgentHoverID = journal.id }
             appState.selectedBotId = planner.id
             appState.voiceState = VoiceUIState(
                 activeBot: planner,
-                bots: pills(selectedId: planner.id, unreadReplyIds: [support.id]),
+                bots: pills(selectedId: planner.id, unreadReplyIds: showHUD ? [journal.id, support.id] : [support.id]),
                 phase: .idle,
                 orbLabel: "Tap to talk",
                 currentSessionTurns: [],
@@ -214,7 +216,9 @@ enum DebugUIStateHarness {
                 statusBanner: nil,
                 isBusy: false,
                 canUndoDiscard: false,
-                activeError: nil
+                activeError: nil,
+                canTurnMicOn: stateName.lowercased() == "play",
+                isPlayMode: stateName.lowercased() == "play"
             )
 
         case "listening_empty":
