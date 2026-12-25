@@ -31,7 +31,7 @@ The server pairs independently with each T3 host, verifies its identity and capa
 
 ### SRV-03 · Select known conversations
 
-**Owner** (Mobile §1249, §1322–1348, §2684–2739, §3297, *relayed* §3364–3412). Use existing conversations and stable agent identities. The owner chose Chief, Therapy, Bubblehouse, Empire, Automation in that order. The team placed News sixth. Keep the order stable across use. The phone selects an agent from the supplied list. It cannot enter arbitrary thread addresses. Phone-only additions must neither change Telegram commands nor override shared routes.
+**Owner** (Mobile §1249, §1322–1348, §2684–2739, §3297, *relayed* §3364–3412). Use existing conversations and stable agent identities. The owner added Meals immediately after Chief on the phone (Chief relay, 25 December 2026 at 18:31 Tbilisi). See [VC3](voice-modes-and-chat.md#vc3--start-or-switch) for the picker order in build 20. Keep the order stable across use. The phone selects an agent from the supplied list. It cannot enter arbitrary thread addresses. Phone-only additions must neither change Telegram commands nor override shared routes.
 
 **Verified** (Server §554–574, §773–857). Chief uses the main notebook conversation for local access. Therapy runs on the always-on server. Each has its own destination even if the other is unavailable. Both channels share those routes. Later phone additions supersede the original two test profiles. Check each destination privately before exposing it. Read access alone does not prove that every agent tool works.
 

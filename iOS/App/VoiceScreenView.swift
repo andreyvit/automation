@@ -159,7 +159,7 @@ struct VoiceScreenView: View {
         .allowsHitTesting(false)
     }
 
-    private var agents: [BotPillState] { fixedAgents + gridAgents }
+    private var agents: [BotPillState] { voiceState.bots }
 
     private func switchAgent(to id: String?) {
         guard let id, id != voiceState.activeBot?.id,
@@ -210,16 +210,6 @@ struct VoiceScreenView: View {
             }
             .allowsHitTesting(false).accessibilityHidden(true)
         }
-    }
-
-    private var fixedAgents: [BotPillState] {
-        let fixed = ["chief", "therapy"].compactMap { id in voiceState.bots.first { $0.id == id } }
-        return fixed.isEmpty ? Array(voiceState.bots.prefix(2)) : fixed
-    }
-
-    private var gridAgents: [BotPillState] {
-        let ids = Set(fixedAgents.map(\.id))
-        return voiceState.bots.filter { !ids.contains($0.id) }
     }
 
     private var orbShouldAnimate: Bool {

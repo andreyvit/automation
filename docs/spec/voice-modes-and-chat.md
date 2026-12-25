@@ -43,7 +43,7 @@ When the phone leaves the foreground with the mic off, stop speaking, including 
 
 **Talk to Chief of Staff** starts Chief even if another chat was selected. Pressing again while listening to Chief leaves the draft alone. The separate **Talk to Bot** control targets the configured default when stopped and acts on the current session otherwise. It can still stop empty listening. The on-screen tap rule is separate. A Home Screen widget offers pinned agents. **Walk with Chief** is designed for locked use after setup and mic permission. Current lock controls show status, speed and Stop without transcript. Dismissing the activity ends that session. Test locked launch separately on the target phone.
 
-Show one large chat title. Use existing configured conversations in a stable order for muscle memory. The requested order starts **Chief, Therapy, Bubblehouse, Empire, Automation**. The relay placed News sixth for discussion, lookup and feedback. News needs no special playback. Refresh the list from server settings. “This App” became “Automation”. Earlier tabs, recent-first menus, a three-column grid and simple next/previous flicks are superseded.
+Show one large chat title. Use existing configured conversations in a stable order for muscle memory. Both gestures and the visible list follow the server order so new agents can take their intended places. The owner requested **Chief, Meals, Therapy, Bubblehouse, Empire, Automation, News** (Chief relay, 25 December 2026 at 18:31 Tbilisi, build 20). News needs no special playback. Refresh the list from server settings. “This App” became “Automation”. Earlier tabs, recent-first menus, a three-column grid and simple next/previous flicks are superseded.
 
 | Gesture | Result |
 | --- | --- |
