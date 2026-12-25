@@ -376,6 +376,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
     private var ttsPlayerNode: AVAudioPlayerNode?
     private var earconPlayerNode: AVAudioPlayerNode?
     private var isAudioSessionActive = false
+    private var previewID: UUID?
     private var isPlayingTTS = false
     private var tapMode: TapMode = .none
     private var activeConverterTap: PCM16kConverterTap?
@@ -1225,6 +1226,42 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
         }
     }
 
+    // Deactivating voice leaves its playAndRecord category in place. In particular,
+    // the split Bluetooth configuration can send the next sound to the receiver.
+    static var previewOutput: AudioPortDescriptor? {
+        AVAudioSession.sharedInstance().currentRoute.outputs.first.map(makePortDescriptor)
+    }
+
+    func beginPreview(_ id: UUID, ready: @escaping @MainActor @Sendable (SoundPreviewRoute?) -> Void) {
+        queue.async { [self] in
+            guard !routing.active, !isAudioSessionActive, previewID == nil else {
+                DispatchQueue.main.async { ready(nil) }
+                return
+            }
+            let session = AVAudioSession.sharedInstance()
+            let before = Self.previewOutput
+            do {
+                try session.setCategory(.playback, mode: .default, options: .mixWithOthers)
+                try? session.setPrefersInterruptionOnRouteDisconnect(true)
+                try session.setActive(true)
+                previewID = id
+                let route = SoundPreviewRoute(before: before, active: Self.previewOutput)
+                DispatchQueue.main.async { ready(route) }
+            } catch {
+                DispatchQueue.main.async { ready(nil) }
+            }
+        }
+    }
+
+    func endPreview(_ id: UUID) {
+        queue.async { [self] in
+            // A delayed completion must never deactivate a new preview or voice session.
+            guard previewID == id else { return }
+            previewID = nil
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
+
     func deactivateSession() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             queue.async { [self] in
@@ -1252,7 +1289,9 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                 outputLossPending = false
                 pendingChoice = nil
                 remoteMedia.deactivateAll()
-                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                if previewID == nil {
+                    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                }
                 continuation.resume()
             }
         }
@@ -1451,6 +1490,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
         try? session.setPrefersInterruptionOnRouteDisconnect(true)
         try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
         try session.setActive(true)
+        previewID = nil
         isAudioSessionActive = true
         if !checkOutputLocked() {
             isAudioSessionActive = false

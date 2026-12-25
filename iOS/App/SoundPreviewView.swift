@@ -6,9 +6,14 @@ import UIKit
 struct SoundPreviewView: View {
     let appState: AppState
     @Environment(\.scenePhase) private var scenePhase
-    @State private var preview = PreviewPlayer()
+    @State private var preview: PreviewPlayer
     @State private var showCard = false
     @State private var confirmWake = false
+
+    init(appState: AppState) {
+        self.appState = appState
+        _preview = State(initialValue: PreviewPlayer(session: appState.liveAudioSession))
+    }
 
     private let sample = UrgentAlert(
         id: "preview", botId: "preview", title: "Sample alert",
@@ -78,13 +83,15 @@ struct SoundPreviewView: View {
         .onDisappear { preview.stop() }
         .onChange(of: busy) { if busy { preview.stop() } }
         .onChange(of: scenePhase) { if scenePhase != .active { preview.stop() } }
-        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { note in
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
+            .receive(on: DispatchQueue.main)) { note in
+            preview.checkRoute()
             if let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
                reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue {
                 preview.stop()
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification).receive(on: DispatchQueue.main)) { _ in
             preview.stop()
         }
     }
@@ -122,7 +129,7 @@ private extension AudioEarcon {
     }
 }
 
-/// Output only. Never reconfigure the shared audio session or touch the live engine.
+/// Use a separate output engine. LiveAudioSession serializes access to the shared session.
 @MainActor @Observable
 private final class PreviewPlayer {
     enum Sound: Equatable {
@@ -134,14 +141,31 @@ private final class PreviewPlayer {
     private var engine: AVAudioEngine?
     private var speech: Task<Void, Never>?
     private var generation = UUID()
+    private let session: LiveAudioSession
+    private var route: SoundPreviewRoute?
+
+    init(session: LiveAudioSession) {
+        self.session = session
+    }
+
+    func checkRoute() {
+        guard let route else { return }
+        if AVAudioSession.sharedInstance().category != .playback || !route.allows(LiveAudioSession.previewOutput) {
+            stop()
+        }
+    }
 
     func stop() {
+        guard current != nil else { return }
+        let id = generation
         generation = UUID()
         current = nil
+        route = nil
         speech?.cancel()
         speech = nil
         engine?.stop()
         engine = nil
+        session.endPreview(id)
     }
 
     func toggle(_ sound: Sound, text: String = "") {
@@ -150,6 +174,23 @@ private final class PreviewPlayer {
         guard !playing else { return }
         current = sound
         let id = generation
+        session.beginPreview(id) { [weak self, session] route in
+            guard let self, self.generation == id else {
+                session.endPreview(id)
+                return
+            }
+            guard AVAudioSession.sharedInstance().category == .playback,
+                  let route, route.allows(LiveAudioSession.previewOutput) else {
+                self.stop()
+                self.failed = true
+                return
+            }
+            self.route = route
+            self.play(sound, text: text, id: id)
+        }
+    }
+
+    private func play(_ sound: Sound, text: String, id: UUID) {
         do {
             let buffer: AVAudioPCMBuffer
             switch sound {
@@ -170,6 +211,8 @@ private final class PreviewPlayer {
                 buffer = audio
             case .speech:
                 speech = Task { [weak self] in
+                    self?.checkRoute()
+                    guard self?.generation == id else { return }
                     await OnDeviceNarrator().speak(text)
                     if self?.generation == id { self?.stop() }
                 }
@@ -187,6 +230,8 @@ private final class PreviewPlayer {
                     if self?.generation == id { self?.stop() }
                 }
             }
+            checkRoute()
+            guard generation == id else { return }
             node.play()
         } catch {
             stop()

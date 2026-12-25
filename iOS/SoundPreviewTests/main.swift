@@ -22,3 +22,22 @@ precondition(route.frameLength == 4440)
 let wake = try AVAudioFile(forReading: URL(fileURLWithPath: "iOS/App/Wake.wav"))
 precondition(Double(wake.length) / wake.processingFormat.sampleRate == 24)
 print("Verified \(waveforms.count) distinct cues and the 24-second wake sound")
+
+func port(_ kind: AudioPortKind, name: String = "Headset") -> AudioPortDescriptor {
+    .init(uid: kind.rawValue, name: name, kind: kind)
+}
+let receiver = port(.builtInReceiver)
+let speaker = port(.builtInSpeaker)
+precondition(SoundPreviewRoute(before: receiver, active: speaker)?.allows(speaker) == true)
+precondition(SoundPreviewRoute(before: nil, active: receiver) == nil)
+precondition(SoundPreviewRoute(before: speaker, active: nil) == nil)
+for kind: AudioPortKind in [.headphones, .bluetoothA2DP, .bluetoothHFP, .bluetoothLE, .usbAudio, .carAudio, .other] {
+    let device = port(kind)
+    precondition(SoundPreviewRoute(before: device, active: speaker) == nil)
+    let preview = SoundPreviewRoute(before: device, active: device)!
+    precondition(preview.allows(device) && !preview.allows(speaker) && !preview.allows(nil))
+}
+let airPods = SoundPreviewRoute(before: port(.bluetoothHFP), active: port(.bluetoothA2DP))
+precondition(airPods?.allows(port(.bluetoothA2DP)) == true)
+precondition(SoundPreviewRoute(before: port(.bluetoothHFP), active: port(.bluetoothA2DP, name: "Other")) == nil)
+print("Verified preview speaker selection, accessory retention and disconnect safety")
