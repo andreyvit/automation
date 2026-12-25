@@ -2808,7 +2808,7 @@ final class VoiceSessionEngineTests: XCTestCase {
         await next.emit(.partial(""))
         await h.clock.waitUntil { await h.engine.currentState().liveDraftText.isEmpty }
         await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 5) }
-        XCTAssertFalse(h.clock.hasSleeper(dueIn: 45))
+        XCTAssertFalse(h.clock.hasSleeper(dueIn: 1200))
         await h.clock.advance(by: 5)
         await h.clock.waitUntil { h.recorder.snapshot().contains { $0.kind == "softTick" } }
         await h.transport.releaseSuspendedDispatch()
@@ -3121,26 +3121,57 @@ final class VoiceSessionEngineTests: XCTestCase {
         XCTAssertEqual(offlineResult, .offline)
     }
 
-    /// Scenario 7: Idle cutoff — 45 s empty -> paused; 5 min with draft -> paused with draft preserved;
-    /// long-press discard offers 5 s undo!
-    func testScenario7_IdleCutoffEmpty45sDraft5MinAndDiscardUndoWindow() async throws {
-        // Part A: 45 s empty draft cutoff
+    func testPlayHasNoIdleDeadlineAfterMicOffOrDuringLongRun() async throws {
+        for waiting in [false, true] {
+            let h = await EngineHarness.make()
+            defer { Task { await h.engine.shutdown() } }
+            var owner: String?
+            if waiting {
+                owner = try await sendQuestion(h, play: true)
+            } else {
+                await h.engine.tapOrb()
+                await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 1200) }
+                await h.engine.sendAndStop()
+            }
+            XCTAssertFalse(h.clock.hasSleeper(dueIn: 1200))
+            await h.clock.advance(by: 7200)
+            let state = await h.engine.currentState()
+            XCTAssertTrue(state.isPlayMode)
+            XCTAssertFalse(state.isCapturing)
+            XCTAssertEqual(state.isBusy, waiting)
+            if let owner {
+                await h.transport.emit(.completed(threadId: EngineHarness.chiefBot.threadId, runId: "run",
+                                                  userMessageId: owner, answerText: "Ready"))
+            } else {
+                await h.transport.snapshot([historyRow("new", "Ready")], fresh: ["new"])
+            }
+            await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+            await h.clock.advance(by: 0.12)
+            await h.clock.waitUntil { h.recorder.snapshot().contains { $0.kind == "ttsPlay:end" } }
+            let after = await h.engine.currentState()
+            XCTAssertTrue(after.isPlayMode)
+            XCTAssertFalse(after.isCapturing)
+            XCTAssertFalse(h.recorder.snapshot().contains { $0.kind == "narrator:Mic off" })
+        }
+    }
+
+    func testTwentyMinuteMicCutoffPreservesDraftAndDiscardUndoWindow() async throws {
         let empty = await EngineHarness.make()
         defer { Task { await empty.engine.shutdown() } }
 
         await empty.engine.tapOrb()
-        await empty.clock.advance(by: 44.0)
-        let before45 = await empty.engine.currentState()
-        XCTAssertEqual(before45.phase, .listening(hasDraft: false))
+        await empty.clock.waitUntil { empty.clock.hasSleeper(dueIn: 1200) }
+        await empty.clock.advance(by: 1199)
+        let beforeCutoff = await empty.engine.currentState()
+        XCTAssertEqual(beforeCutoff.phase, .listening(hasDraft: false))
 
         await empty.clock.advance(by: 1.0)
         await empty.clock.waitUntil { empty.audioIO.deactivatedCount > 0 }
-        let at45 = await empty.engine.currentState()
-        XCTAssertEqual(at45.phase, .paused(hasDraft: false, undoDiscardDeadline: nil))
+        let emptyPaused = await empty.engine.currentState()
+        XCTAssertEqual(emptyPaused.phase, .paused(hasDraft: false, undoDiscardDeadline: nil))
         XCTAssertTrue(empty.recorder.snapshot().contains(where: { $0.kind == "narrator:Mic off" }))
         XCTAssertGreaterThan(empty.audioIO.deactivatedCount, 0)
 
-        // Part B: 5 min (300 s) with draft -> paused keeping draft + long-press discard + 5 s undo!
         let drafted = await EngineHarness.make()
         defer { Task { await drafted.engine.shutdown() } }
 
@@ -3152,18 +3183,17 @@ final class VoiceSessionEngineTests: XCTestCase {
             await drafted.engine.currentState().liveDraftText == "Important thought to keep"
         }
 
-        // Must NOT cut off at 45 s when draft is in progress!
-        await drafted.clock.waitUntil { drafted.clock.hasSleeper(dueIn: 300) }
-        await drafted.clock.advance(by: 299.0)
-        let at299 = await drafted.engine.currentState()
-        XCTAssertEqual(at299.phase, .listening(hasDraft: true))
+        await drafted.clock.waitUntil { drafted.clock.hasSleeper(dueIn: 1200) }
+        await drafted.clock.advance(by: 1199)
+        let beforeDraftCutoff = await drafted.engine.currentState()
+        XCTAssertEqual(beforeDraftCutoff.phase, .listening(hasDraft: true))
 
         await drafted.clock.advance(by: 1.0)
         await drafted.clock.waitUntil { await drafted.engine.currentState().phase == .paused(hasDraft: true, undoDiscardDeadline: nil) }
-        let at300 = await drafted.engine.currentState()
-        XCTAssertEqual(at300.phase, .paused(hasDraft: true, undoDiscardDeadline: nil))
-        XCTAssertEqual(at300.orbLabel, "Paused · draft kept")
-        XCTAssertEqual(at300.liveDraftText, "Important thought to keep")
+        let draftPaused = await drafted.engine.currentState()
+        XCTAssertEqual(draftPaused.phase, .paused(hasDraft: true, undoDiscardDeadline: nil))
+        XCTAssertEqual(draftPaused.orbLabel, "Paused · draft kept")
+        XCTAssertEqual(draftPaused.liveDraftText, "Important thought to keep")
 
         // Long-press in paused(draft) discards with 5 s undo window
         await drafted.engine.longPressOrb()
@@ -3465,8 +3495,8 @@ final class VoiceSessionEngineTests: XCTestCase {
         let idleHarness = await EngineHarness.make()
         defer { Task { await idleHarness.engine.shutdown() } }
         await idleHarness.engine.tapOrb()
-        await idleHarness.clock.waitUntil { idleHarness.clock.pendingSleeperCount > 0 }
-        await idleHarness.clock.advance(by: 45.0)
+        await idleHarness.clock.waitUntil { idleHarness.clock.hasSleeper(dueIn: 1200) }
+        await idleHarness.clock.advance(by: 1200)
         await idleHarness.clock.waitUntil { idleHarness.audioIO.deactivatedCount > 0 }
         let paused = await idleHarness.engine.currentState()
         XCTAssertEqual(paused.phase, .paused(hasDraft: false, undoDiscardDeadline: nil))
@@ -4288,9 +4318,10 @@ final class VoiceSessionEngineTests: XCTestCase {
             await h.engine.currentState().currentSessionTurns.contains(where: { $0.id == "reply-run-queued-reply" })
         }
 
-        // An automatic timeout announces the mic cutoff after a draft has been idle for 5 minutes.
+        // An automatic timeout announces the mic cutoff after a draft has been idle for 20 minutes.
         h.audioCues.suspendNextNarrator(matching: "Mic off")
-        let pauseTask = Task { await h.clock.advance(by: 300) }
+        await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 1200) }
+        let pauseTask = Task { await h.clock.advance(by: 1200) }
         await h.clock.waitUntil { h.audioCues.isNarratorSuspended }
 
         // User stops session while `"Mic off"` is playing!

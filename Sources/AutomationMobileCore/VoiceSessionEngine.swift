@@ -497,8 +497,8 @@ public struct VoiceTimingConfig: Sendable, Equatable {
         preSpeechBeepLeadTime: TimeInterval = 0.12,
         slowWaitFirstTick: TimeInterval = 5.0,
         slowWaitRepeatInterval: TimeInterval = 5.0,
-        emptyDraftIdleCutoff: TimeInterval = 45.0,
-        inProgressDraftIdleCutoff: TimeInterval = 300.0,
+        emptyDraftIdleCutoff: TimeInterval = 20 * 60,
+        inProgressDraftIdleCutoff: TimeInterval = 20 * 60,
         patientHoldingDelay: TimeInterval = 8.0,
         sendGraceDuration: TimeInterval = 0.6,
         undoDiscardWindow: TimeInterval = 5.0,
@@ -1042,7 +1042,13 @@ public actor VoiceSessionEngine {
     }
     private var replayBatch: ReplayBatch?
     private var micOffReplay = false
-    private var isPlayMode = false
+    private var isPlayMode = false {
+        didSet {
+            guard oldValue != isPlayMode else { return }
+            if isPlayMode { cancelIdleCutoffTimer() }
+            VoiceDiagnostics.record("play.mode", isPlayMode ? "on" : "off")
+        }
+    }
     // The selected chat plays messages in arrival order. Listening also parks
     // finals per bot so switching away never loses an unheard answer.
     private var pendingUpdates: [VoiceTurn] = []
@@ -1524,6 +1530,7 @@ public actor VoiceSessionEngine {
     public func setForeground(_ active: Bool) async {
         guard foreground != active else { return }
         foreground = active
+        VoiceDiagnostics.record("foreground", active ? "on" : "off")
         if active { resumePhotos(reconnected: true) }
         refreshHistory()
         guard let bot = activeBotProfile() else { return }
@@ -3182,7 +3189,7 @@ public actor VoiceSessionEngine {
         clearAfterBargeIn()
         cancelGatekeeper()
         await stopListeningPipeline(preserveProvisional: true)
-        guard sessionGeneration == expectedSessionGen,
+        guard sessionGeneration == expectedSessionGen, !idleCutoff || !isPlayMode,
               activeBotId == bot.id else {
             return
         }
@@ -5153,6 +5160,7 @@ public actor VoiceSessionEngine {
 
     private func scheduleIdleCutoff(for bot: BotProfile) {
         cancelIdleCutoffTimer()
+        guard !isPlayMode else { return }
         let hasDraft = !(botStates[bot.id]?.visibleDraft.isEmpty ?? true)
         let delay = hasDraft ? config.inProgressDraftIdleCutoff : config.emptyDraftIdleCutoff
         let botId = bot.id
@@ -5172,11 +5180,12 @@ public actor VoiceSessionEngine {
         // Clear the reference before pausing to avoid cancelling our own teardown.
         guard !Task.isCancelled else { return }
         idleCutoffTask = nil
-        guard activeBotId == botId,
+        guard !isPlayMode, activeBotId == botId,
               phase.isListeningLike,
               let bot = activeBotProfile() else {
             return
         }
+        VoiceDiagnostics.record("mic.idleCutoff", botStates[botId]?.visibleDraft.isEmpty == false ? "draft" : "empty")
         await pauseKeepingDraft(for: bot, idleCutoff: true)
     }
 

@@ -37,7 +37,7 @@ The **send beep** means the app has started sending. You can start your next mes
 
 You hear a soft tick five seconds after the beep and every five seconds after that, even if confirmation takes longer. Ticks stop when you start your next message or the agent needs approval. A tick does not confirm network connectivity.
 
-A dash means no separate hold action. When listening, inactivity pauses the mic after 45 seconds without a draft or five minutes with one. If the app says **Tap to review**, the first tap reveals uncertain speech for review.
+A dash means no separate hold action. The mic pauses after 20 minutes of inactivity and keeps your draft. Play has no idle timeout. Keep the app open to hear new replies. If the app says **Tap to review**, the first tap reveals uncertain speech for review.
 
 ## How to turn off the mic
 
