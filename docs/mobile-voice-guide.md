@@ -8,6 +8,10 @@
 
 While the app is in front, only the selected chat updates live. You can start a conversation on another device and hear new replies here. When you switch chats or return to the app, missed messages appear silently. **Replay** reads the latest assistant message. **Previous** reads the one before it.
 
+## Links and copyable values
+
+**Pending rollout.** The phone will read a link’s name when it’s part of a sentence and skip the address. Links and codes grouped at the end of a reply will stay silent, even in a list or on Replay. Tap a link to open it or a value like `AB123` to copy it.
+
 ## What the big button does
 
 To stop, swipe left on **Stop**. The big button never stops the session. While the phone speaks, tap it to interrupt and talk. Holding it has no separate action during playback.
