@@ -248,6 +248,9 @@ func (w *wire) chunk(items ...object) {
 
 func TestRenewalAndPinning(t *testing.T) {
 	f := setup(t, nil)
+	if f.client.PairedEnvironment() != "fixture" {
+		t.Fatal("missing local environment pin")
+	}
 	c := f.client
 	info, err := os.Stat(c.file)
 	if err != nil || info.Mode().Perm() != 0600 {

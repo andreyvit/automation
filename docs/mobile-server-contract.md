@@ -535,8 +535,16 @@ For live voice sessions, a `progress` event with a stable `messageId` and nonemp
 
 Automation Server maps each bot ID to a T3 thread. The phone needs only the enrollment token and bot IDs. Both endpoints use device Bearer auth.
 
-- `POST /v1/mobile/bots/{botID}/messages` accepts JSON `{commandId,messageId,text}` with optional `imageJPEGBase64`. Reuse both IDs (1–256 bytes), the exact text and identical image bytes on ambiguous failure. HTTP 200 returns `{userMessageId,runId,queued}`. The opaque run ID belongs to this installation and bot. A follow-up steers active work. For a shared run ID, keep one stream and associate its answer with the latest accepted message.
+- `POST /v1/mobile/bots/{botID}/messages` accepts JSON `{commandId,messageId,text}` with optional `imageJPEGBase64` and `routeId`. Reuse both IDs (1–256 bytes), the exact text and identical image bytes on ambiguous failure. HTTP 200 returns `{userMessageId,runId,queued}`. The opaque run ID belongs to this installation and bot. A follow-up steers active work. For a shared run ID, keep one stream and associate its answer with the latest accepted message.
 - `GET /v1/mobile/bots/{botID}/runs/{runId}` streams newline-delimited JSON objects with `type` and `text`. Ignore empty progress heartbeats. A terminal `completed` carries the full reply and `failed` carries the reason. On interrupted streams reopen the same GET. The server replays finished answers.
+
+### Pin a delayed send to the confirmed destination
+
+`GET /v1/mobile/config` includes an opaque, case-sensitive `routeId` on each paired bot. It binds the bot to its configured destination and paired T3 environment. It survives restarts and display changes. A missing pairing can leave the field absent. The value does not authorize requests.
+
+Freeze the server origin, installation, bot ID and `routeId` when the user confirms a photo. Include that exact `routeId` at the top level of every message POST for that photo. If unavailable, refresh config before confirmation or keep a draft. Never replace the pin during retry or fall back to omitting it.
+
+The server checks a supplied pin before reserving a command or uploading an image, including on the first POST. A mismatch returns 409 `route_changed`, an unknown bot returns 404 `unknown_bot`, and a malformed, empty or null pin returns 422 `invalid_request`. Stop automatic delivery. Explain any uncertain prior delivery and require confirmation of the new destination before creating a new send with fresh IDs. Older clients can omit the field and retain the previous behavior.
 
 ### Send a confirmed photo
 

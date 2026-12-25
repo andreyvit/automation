@@ -111,3 +111,11 @@ func (d destinations) WatchHistory(ctx context.Context, target string, out chan<
 	}
 	return reader.WatchHistory(ctx, dest.thread, out)
 }
+
+func (d destinations) RouteEnvironment(target string) string {
+	client, ok := d[target].client.(*t3.Client)
+	if !ok || client == nil {
+		return ""
+	}
+	return client.PairedEnvironment()
+}

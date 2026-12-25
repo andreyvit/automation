@@ -95,6 +95,8 @@ func TestSwiftEnrollment(t *testing.T) {
 	delete(want, "t3BaseURL")
 	for _, v := range want["bots"].([]any) {
 		bot := v.(map[string]any)
+		id := bot["id"].(string)
+		bot["routeId"] = a.routeID(id, a.routes[id])
 		delete(bot, "threadId")
 		delete(bot, "environmentId")
 	}

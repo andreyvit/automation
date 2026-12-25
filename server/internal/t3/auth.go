@@ -316,3 +316,17 @@ func (c *Client) request(ctx context.Context, method, path string, body io.Reade
 	}
 	return nil
 }
+
+// PairedEnvironment reads the local pin without contacting a sleeping host.
+func (c *Client) PairedEnvironment() string {
+	info, err := os.Lstat(c.file)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+		return ""
+	}
+	data, err := os.ReadFile(c.file)
+	var pin struct{ Origin, Environment string }
+	if err != nil || json.Unmarshal(data, &pin) != nil || pin.Origin != c.base {
+		return ""
+	}
+	return pin.Environment
+}
