@@ -188,9 +188,8 @@ final class PushRegistrationManager {
             intentIdentifiers: [],
             options: []
         )
-        let wake = UNNotificationCategory(identifier: "WAKE_UP", actions: [
-            UNNotificationAction(identifier: "AWAKE", title: "I’m awake", options: [])
-        ], intentIdentifiers: [])
+        let wake = UNNotificationCategory(identifier: "WAKE_UP", actions: [readAloudAction, replyByVoiceAction],
+                                          intentIdentifiers: [])
         UNUserNotificationCenter.current().setNotificationCategories([urgentCategory, wake])
     }
 
@@ -347,7 +346,9 @@ final class PushRegistrationManager {
         let deviceName = rawDeviceName.isEmpty ? "iPhone" : rawDeviceName
         let rawVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let appVersion = (rawVersion?.isEmpty == false ? rawVersion! : "0.1.0")
+        let version = rawVersion.flatMap { $0.isEmpty ? nil : $0 } ?? "0.1.0"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        let appVersion = build.map { "\(version) (\($0))" } ?? version
         return PushDeviceMetadata(bundleId: bundleId, deviceName: deviceName, appVersion: appVersion)
     }
 

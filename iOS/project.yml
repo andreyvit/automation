@@ -15,6 +15,8 @@ settings:
   base:
     SWIFT_VERSION: "6.0"
     CODE_SIGN_STYLE: Automatic
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "8"
 
 targets:
   AutomationMobile:
@@ -22,6 +24,7 @@ targets:
     platform: iOS
     deploymentTarget: "26.0"
     sources:
+      - path: PagerShared
       - path: App
         excludes:
           - Info.plist
@@ -30,6 +33,8 @@ targets:
     dependencies:
       - package: Automation
         product: AutomationMobileCore
+      - target: AutomationNotificationService
+        embed: true
       - target: AutomationMobileWidgets
         embed: true
     settings:
@@ -38,8 +43,6 @@ targets:
         INFOPLIST_FILE: App/Info.plist
         CODE_SIGN_ENTITLEMENTS: App/AutomationMobile.entitlements
         TARGETED_DEVICE_FAMILY: "1"
-        MARKETING_VERSION: "0.1.0"
-        CURRENT_PROJECT_VERSION: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS: YES
 
@@ -62,8 +65,27 @@ targets:
         INFOPLIST_FILE: Widgets/Info.plist
         CODE_SIGN_ENTITLEMENTS: Widgets/AutomationMobileWidgets.entitlements
         TARGETED_DEVICE_FAMILY: "1"
-        MARKETING_VERSION: "0.1.0"
-        CURRENT_PROJECT_VERSION: "1"
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+
+  AutomationNotificationService:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: PagerShared
+      - path: NotificationService
+        excludes:
+          - Info.plist
+          - NotificationService.entitlements
+    dependencies:
+      - package: Automation
+        product: AutomationMobileCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tarantsov.automation.mobile.notificationservice
+        INFOPLIST_FILE: NotificationService/Info.plist
+        CODE_SIGN_ENTITLEMENTS: NotificationService/NotificationService.entitlements
+        TARGETED_DEVICE_FAMILY: "1"
         SKIP_INSTALL: YES
         APPLICATION_EXTENSION_API_ONLY: YES
 
@@ -73,6 +95,7 @@ schemes:
       targets:
         AutomationMobile: all
         AutomationMobileWidgets: all
+        AutomationNotificationService: all
     run:
       config: Debug
     test:

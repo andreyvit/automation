@@ -197,6 +197,7 @@ public actor PushRegistrationCoordinator {
     private var apnsRegistrationError: String?
     private var skirosUploadError: String?
     private var permanentlyRejectedFingerprint: PushRegistrationFingerprint?
+    private var lastUploadedAppVersion: String?
     private var lastUploadedBearerToken: String?
 
     private var configGeneration: UInt64 = 0
@@ -372,6 +373,7 @@ public actor PushRegistrationCoordinator {
             || lastUploadedToken != fingerprint.deviceToken
             || lastUploadedEnvironment != fingerprint.apnsEnvironment
             || lastUploadedBaseURL != fingerprint.baseURL
+            || lastUploadedAppVersion != metadata.appVersion
             || lastUploadedBearerToken != fingerprint.bearerToken
             || skirosUploadError != nil
 
@@ -513,6 +515,7 @@ public actor PushRegistrationCoordinator {
         lastUploadedToken = snapshot.fingerprint.deviceToken
         lastUploadedEnvironment = response.apnsEnvironment
         lastUploadedBaseURL = snapshot.fingerprint.baseURL
+        lastUploadedAppVersion = snapshot.metadata.appVersion
         lastUploadedBearerToken = snapshot.fingerprint.bearerToken
         lastRegisteredAt = response.registeredAt
         skirosUploadError = nil

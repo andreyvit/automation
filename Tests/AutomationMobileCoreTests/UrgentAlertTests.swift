@@ -273,6 +273,138 @@ private actor SignalGate {
 // MARK: - UrgentAlertTests
 
 final class UrgentAlertTests: XCTestCase {
+    func testPageSurvivesLegacyRoutingDuplicatePushAndIDOnlyLink() throws {
+        let page = "abcdef0123456789abcdef0123456789"
+        var info: [String: Any] = [
+            "aps": ["alert": ["title": "E2", "body": "Review the test."],
+                    "category": "URGENT_BOT_ALERT", "interruption-level": "time-sensitive", "sound": "default"],
+            "botId": "chief", "alertId": "fixture-e2", "pageId": page, "level": "E2",
+            "deepLink": "automationmobile://bot/chief?alert=fixture-e2",
+            "threadId": "old-t3-thread", "environmentId": "old-environment"
+        ]
+        let chief = BotProfile(id: "chief", name: "Chief", threadId: "chief", environmentId: "",
+                               voiceId: "voice", accentHex: "#000000", turnPolicy: .brisk, pinned: true)
+        var store = UrgentAlertStore()
+        let alert = try XCTUnwrap(UrgentAlertParser.parseAPNsUserInfo(info))
+        XCTAssertEqual(alert.pageId, page)
+        XCTAssertEqual(UrgentAlertStore.resolveBot(for: alert, in: [chief]), .matched(chief))
+        for _ in 0..<2 {
+            store.receivePassiveForeground(alert, isVoiceSessionActive: false, isSpeaking: false,
+                                           activeBotId: chief.id, bots: [chief])
+        }
+        XCTAssertTrue(store.queuedAlerts.isEmpty)
+        let link = try XCTUnwrap(store.activeAlert?.deepLink)
+        let action = try XCTUnwrap(UrgentAlertParser.parseDeepLink(link))
+        store.receiveUserAction(action, action: .openCard, isVoiceSessionActive: false, isSpeaking: false,
+                                isCapturingAudio: false, activeBotId: chief.id, outputRoute: .unknown, bots: [chief])
+        XCTAssertEqual(store.activeAlert?.pageId, page)
+        info["pageId"] = page.uppercased()
+        XCTAssertNil(UrgentAlertParser.parseAPNsUserInfo(info))
+    }
+
+    func testUpgradeReplacesActiveOrDismissedPageAndKeepsQueuedPageQueued() {
+        let e2 = UrgentAlert(id: "same", botId: "planner", pageId: String(repeating: "2", count: 32),
+                             level: "E2", title: "Old", body: "Old body", receivedAt: fixedDate)
+        let e1 = UrgentAlert(id: "same", botId: "planner", pageId: String(repeating: "1", count: 32),
+                             level: "E1", title: "New", body: "New body", receivedAt: fixedDate.addingTimeInterval(-1))
+        var store = UrgentAlertStore()
+        store.receivePassiveForeground(e2, isVoiceSessionActive: false, isSpeaking: false,
+                                       activeBotId: "planner", bots: syntheticBots)
+        var dismissed = store
+        dismissed.dismissActiveAlert(bots: syntheticBots)
+        XCTAssertEqual(dismissed.pendingPageOnOpen(delivered: [e2, e1], openedAt: fixedDate,
+                                                   bots: syntheticBots, isStopped: { $0 == e2.pageId }), e1)
+
+        var passive = store
+        for alert in [e1, e2] {
+            passive.receivePassiveForeground(alert, isVoiceSessionActive: false, isSpeaking: false,
+                                             activeBotId: "planner", bots: syntheticBots)
+            XCTAssertEqual(passive.activeAlert, e1)
+            XCTAssertTrue(passive.queuedAlerts.isEmpty)
+        }
+
+        var open = UrgentAlertOpen()
+        open.activate(at: fixedDate)
+        open.present(store.pendingPageOnOpen(delivered: [e1, e2], openedAt: fixedDate,
+                                             bots: syntheticBots, isStopped: { _ in false }))
+        XCTAssertEqual(store.activeAlert, e1)
+        XCTAssertEqual(store.cachedAlert(id: e1.id), e1)
+        XCTAssertEqual(open.consume(visiblePage: store.activeAlert?.pageId), e1.pageId)
+        XCTAssertNil(store.pendingPageOnOpen(delivered: [e2], openedAt: fixedDate,
+                                             bots: syntheticBots, isStopped: { $0 == e1.pageId }))
+
+        var queued = UrgentAlertStore()
+        queued.receivePassiveForeground(e2, isVoiceSessionActive: true, isSpeaking: true,
+                                        activeBotId: "journal", bots: syntheticBots)
+        XCTAssertNil(queued.pendingPageOnOpen(delivered: [e1], openedAt: fixedDate,
+                                              bots: syntheticBots, isStopped: { _ in false }))
+        XCTAssertEqual(queued.queuedAlerts.map(\.alert), [e1])
+        XCTAssertNil(queued.activeAlert)
+    }
+
+    func testPassiveLoudUpgradeSurvivesCacheEvictionWithoutAcknowledging() throws {
+        let page = String(repeating: "1", count: 32)
+        let loud: [String: Any] = [
+            "aps": ["category": "WAKE_UP", "interruption-level": "time-sensitive",
+                    "alert": ["title": "E1", "body": "New"], "mutable-content": 1, "content-available": 1],
+            "alertId": "same", "botId": "planner", "level": "E1", "pageId": page,
+            "wakeId": page, "wakeUntil": Date().addingTimeInterval(90).timeIntervalSince1970
+        ]
+        let upgrade = try XCTUnwrap(UrgentAlertParser.parseAPNsUserInfo(loud))
+        let old = UrgentAlert(id: "same", botId: "planner", pageId: String(repeating: "2", count: 32),
+                              level: "E2", title: "E2", body: "Old", receivedAt: fixedDate)
+        var store = UrgentAlertStore(maxCachedAlerts: 1)
+        var open = UrgentAlertOpen()
+        open.activate(at: fixedDate)
+        store.receivePassiveForeground(old, isVoiceSessionActive: false, isSpeaking: false,
+                                       activeBotId: "planner", bots: syntheticBots)
+        open.present(store.activeAlert)
+        let effect = store.receivePassiveForeground(upgrade, isVoiceSessionActive: true, isSpeaking: true,
+                                                     activeBotId: "planner", bots: syntheticBots)
+        XCTAssertEqual(effect, .presentCard(alert: upgrade, bot: syntheticBots[0]))
+        XCTAssertEqual(store.activeAlert?.pageId, page)
+        XCTAssertNil(open.consume(visiblePage: store.activeAlert?.pageId))
+
+        store.receivePassiveForeground(UrgentAlert(id: "another", botId: "journal", title: "", body: "Other"),
+                                       isVoiceSessionActive: false, isSpeaking: false,
+                                       activeBotId: "planner", bots: syntheticBots)
+        XCTAssertNil(store.cachedAlert(id: old.id))
+        store.receivePassiveForeground(old, isVoiceSessionActive: false, isSpeaking: false,
+                                       activeBotId: "planner", bots: syntheticBots)
+        XCTAssertEqual(store.activeAlert, upgrade)
+        XCTAssertEqual(store.queuedAlerts.map(\.id), ["another"])
+        XCTAssertNil(store.pendingPageOnOpen(delivered: [upgrade], openedAt: Date(), bots: syntheticBots,
+                                             isStopped: { _ in true }))
+    }
+
+    func testFreshOpenOnlyAcknowledgesMatchingVisibleCardOnce() {
+        let alert = UrgentAlert(id: "a", botId: "chief", pageId: "page", title: "", body: "body", receivedAt: fixedDate)
+        var open = UrgentAlertOpen()
+        open.activate(at: fixedDate)
+        open.present(alert)
+        XCTAssertEqual(open.consume(visiblePage: alert.pageId), alert.pageId)
+        XCTAssertNil(open.consume(visiblePage: alert.pageId))
+        open.leave(background: false)
+        open.activate(at: fixedDate)
+        open.present(alert)
+        XCTAssertNil(open.consume(visiblePage: alert.pageId))
+        open.leave(background: true)
+        open.activate(at: fixedDate.addingTimeInterval(-1))
+        open.present(alert)
+        XCTAssertNil(open.consume(visiblePage: alert.pageId))
+        open.leave(background: true)
+        open.invalidate()
+        open.activate(at: fixedDate)
+        XCTAssertNil(open.openedAt)
+        for visible in [nil, "other", "page"] {
+            open.leave(background: true)
+            open.activate(at: fixedDate)
+            open.present(alert)
+            if visible == "page" { open.leave(background: false) }
+            XCTAssertNil(open.consume(visiblePage: visible))
+        }
+    }
+
     func testWakeCategoryRequiresIncidentAndDeadline() {
         var info: [String: Any] = [
             "aps": ["category": "WAKE_UP", "interruption-level": "time-sensitive",
@@ -284,6 +416,7 @@ final class UrgentAlertTests: XCTestCase {
         info["wakeId"] = String(repeating: "a", count: 32)
         info["wakeUntil"] = NSNumber(value: 2_000_000_000)
         XCTAssertEqual(UrgentAlertParser.parseAPNsUserInfo(info)?.title, "Wake now")
+        XCTAssertEqual(UrgentAlertParser.parseAPNsUserInfo(info)?.pageId, info["wakeId"] as? String)
         info["wakeId"] = "bogus"
         XCTAssertNil(UrgentAlertParser.parseAPNsUserInfo(info))
     }
@@ -963,6 +1096,12 @@ final class UrgentAlertTests: XCTestCase {
         await coordinator.retryIfNeededOnForeground()
         let calls = await client.calls
         XCTAssertEqual(calls.map { $0.request.deviceToken }, [token])
+
+        await coordinator.updateDeviceMetadata(PushDeviceMetadata(appVersion: "0.1.0 (8)"))
+        await coordinator.didRegisterDeviceToken(token, environment: .sandbox)
+        await coordinator.didRegisterDeviceToken(token, environment: .sandbox)
+        let updated = await client.calls
+        XCTAssertEqual(updated.map { $0.request.appVersion }, ["0.1.0", "0.1.0 (8)"])
     }
 
     func testFinding1_InFlightServerAReconfigToServerBDiscardsStale401AndRegistersServerB() async {
@@ -1158,7 +1297,7 @@ final class UrgentAlertTests: XCTestCase {
 
     // MARK: - Bot Validation & VoiceSessionEngine Coordination (Findings 4 & 5)
 
-    func testFinding4_RejectsUnknownBotAndMismatchedThreadOrEnvironment() {
+    func testUnknownBotRejectedButLegacyT3MetadataDoesNotControlRouting() {
         var store = UrgentAlertStore()
 
         let unknownAlert = UrgentAlert(id: "a1", botId: "unknown-bot", title: "Ghost", body: "Hello")
@@ -1196,12 +1335,7 @@ final class UrgentAlertTests: XCTestCase {
             outputRoute: .airPods,
             bots: syntheticBots
         )
-        if case .presentValidationError(let alert, let msg) = effect2 {
-            XCTAssertEqual(alert.id, "a2")
-            XCTAssertTrue(msg.contains("thread"))
-        } else {
-            XCTFail("Expected .presentValidationError for mismatched thread, got \(effect2)")
-        }
+        XCTAssertEqual(effect2, .switchAndReplyByVoice(alert: wrongThreadAlert, bot: syntheticBots[0]))
 
         let wrongEnvAlert = UrgentAlert(
             id: "a3",
@@ -1221,12 +1355,7 @@ final class UrgentAlertTests: XCTestCase {
             outputRoute: .airPods,
             bots: syntheticBots
         )
-        if case .presentValidationError(let alert, let msg) = effect3 {
-            XCTAssertEqual(alert.id, "a3")
-            XCTAssertTrue(msg.contains("environment"))
-        } else {
-            XCTFail("Expected .presentValidationError for mismatched environment, got \(effect3)")
-        }
+        XCTAssertEqual(effect3, .switchAndReplyByVoice(alert: wrongEnvAlert, bot: syntheticBots[0]))
     }
 
     func testFinding4_StartListeningForBotIsIdempotentAndDoesNotSendDraftOrUndoDiscard() async {

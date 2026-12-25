@@ -6,6 +6,7 @@ import Observation
 import os
 import SwiftUI
 import UIKit
+import UserNotifications
 import WidgetKit
 
 enum T3ConnectionStatus: Equatable {
@@ -94,6 +95,7 @@ final class AppState {
     var activeUrgentAlert: UrgentAlert?
     var activeUrgentAlertValidationError: String?
     var unreadUrgentAlertBotIds: Set<String> = []
+    var alertOpen = UrgentAlertOpen()
     private var urgentAlertStore = UrgentAlertStore()
     var defaultAudioRoutePreference: AudioRoutePreference
     var audioRoutePreference: AudioRoutePreference
@@ -1120,22 +1122,82 @@ final class AppState {
         }
     }
 
+    func presentPendingPage(openedAt: Date) async {
+        guard alertOpen.openedAt == openedAt, !needsOnboarding else { return }
+        defer {
+            if alertOpen.openedAt == openedAt, alertOpen.candidate == nil {
+                alertOpen.leave(background: false)
+            }
+        }
+        let original = activeUrgentAlert
+        // Opening the app icon doesn't send a notification response. Recover the
+        // newest pending page without treating it as a tap on a private audio route.
+        let delivered = await UNUserNotificationCenter.current().deliveredNotifications()
+        guard !Task.isCancelled, alertOpen.openedAt == openedAt, activeUrgentAlert == original,
+              UIApplication.shared.applicationState == .active, !needsOnboarding else { return }
+        let alerts = delivered.compactMap {
+            UrgentAlertParser.parseAPNsUserInfo($0.request.content.userInfo, receivedAt: $0.date)
+        }
+        let bots = setupBundle?.bots ?? []
+        let pending = urgentAlertStore.pendingPageOnOpen(
+            delivered: alerts, openedAt: openedAt, bots: bots, isStopped: PagerStopStore.isStopped
+        )
+        syncUrgentAlertPublishedState()
+        guard let alert = pending else { return }
+        if alert == activeUrgentAlert {
+            alertOpen.present(alert)
+            return
+        }
+        let effect = urgentAlertStore.receiveUserAction(
+            alert, action: .openCard, isVoiceSessionActive: isVoiceSessionActive,
+            isSpeaking: isSpeaking, isCapturingAudio: voiceState.isCapturing,
+            activeBotId: selectedBotId, outputRoute: .unknown, bots: bots
+        )
+        syncUrgentAlertPublishedState()
+        if case .presentCard(let resolved, let bot) = effect, let bot {
+            if selectedBotId != bot.id { selectBotPreservingUrgentAlertState(bot) }
+            alertOpen.present(resolved)
+        }
+    }
+
+    func acknowledgeVisiblePage(_ page: String?) {
+        guard UIApplication.shared.applicationState == .active,
+              let id = page, activeUrgentAlert?.pageId == id, !PagerStopStore.isStopped(id),
+              alertOpen.consume(visiblePage: id) == id else { return }
+        WakeRequest.acknowledge(id)
+    }
+
+    func replyWithOrb() {
+        if let alert = activeUrgentAlert, alert.botId == voiceState.activeBot?.id, let id = alert.pageId {
+            switch voiceState.phase {
+            case .waitingForApproval, .listening(hasDraft: false), .offline: break
+            case .paused where voiceState.canUndoDiscard: break
+            default: WakeRequest.acknowledge(id)
+            }
+        }
+        tapOrb()
+    }
+
     func handleForegroundUrgentAlertNotification(_ alert: UrgentAlert) {
         guard !needsOnboarding else { return }
         let bots = setupBundle?.bots ?? []
-        _ = urgentAlertStore.receivePassiveForeground(
+        let effect = urgentAlertStore.receivePassiveForeground(
             alert,
             isVoiceSessionActive: isVoiceSessionActive,
             isSpeaking: isSpeaking,
             activeBotId: selectedBotId,
             bots: bots
         )
+        if effect != .queued, UIApplication.shared.applicationState == .active {
+            alertOpen.invalidate()
+        }
         syncUrgentAlertPublishedState()
     }
 
     func handleUrgentAlert(_ alert: UrgentAlert, action: UrgentAlertAction) {
         guard !needsOnboarding else { return }
         let bots = setupBundle?.bots ?? []
+        if alert.pageId != nil { alertOpen.invalidate() }
         let outputRoute = pushRegistrationManager.currentAudioOutputRouteKind()
         let effect = urgentAlertStore.receiveUserAction(
             alert,
@@ -1181,11 +1243,13 @@ final class AppState {
     func readActiveUrgentAlertAloud() {
         guard !needsOnboarding else { return }
         guard let alert = activeUrgentAlert else { return }
+        if let id = alert.pageId { WakeRequest.acknowledge(id) }
         let matchedBot = setupBundle?.bots.first(where: { $0.id == alert.botId })
         speakUrgentAlertThroughEngine(alert, bot: matchedBot, isAutomatic: false)
     }
 
     func dismissActiveUrgentAlert() {
+        alertOpen.leave(background: false)
         let dismissedId = activeUrgentAlert?.id
         let bots = setupBundle?.bots ?? []
         _ = urgentAlertStore.dismissActiveAlert(bots: bots)
@@ -1201,6 +1265,7 @@ final class AppState {
         guard let next = urgentAlertStore.revealNextQueuedAlert(forBotId: botId, bots: bots) else {
             return
         }
+        alertOpen.leave(background: false)
         syncUrgentAlertPublishedState()
 
         let matchedBot = bots.first(where: { $0.id == next.alert.botId })
