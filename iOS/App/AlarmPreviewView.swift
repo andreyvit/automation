@@ -1,6 +1,72 @@
 import AlarmKit
 import SwiftUI
 
+@MainActor
+enum WakeAlarmPermission {
+    private static let offeredKey = "mobile.wakeAlarmPermissionOffered"
+
+    static func markOffered() {
+        UserDefaults.standard.set(true, forKey: offeredKey)
+    }
+
+    // Existing installations have already passed the onboarding permissions screen.
+    static func offerAtLaunch() async {
+        guard !UserDefaults.standard.bool(forKey: offeredKey),
+              AlarmManager.shared.authorizationState == .notDetermined else { return }
+        markOffered()
+        // Settings and the local test still offer a manual retry if the request fails.
+        _ = try? await AlarmManager.shared.requestAuthorization()
+    }
+}
+
+struct WakeAlarmPermissionRow: View {
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var state = AlarmManager.shared.authorizationState
+    @State private var requesting = false
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Label("Wake-up Alarms", systemImage: "alarm.fill")
+                Spacer()
+                switch state {
+                case .authorized:
+                    Text("Allowed").foregroundStyle(.green)
+                case .denied:
+                    Link("Open Settings", destination: URL(string: UIApplication.openSettingsURLString)!)
+                case .notDetermined:
+                    Button("Enable") {
+                        requesting = true
+                        error = nil
+                        Task {
+                            defer { requesting = false }
+                            do { state = try await AlarmManager.shared.requestAuthorization() }
+                            catch { self.error = error.localizedDescription }
+                        }
+                    }
+                    .disabled(requesting)
+                @unknown default:
+                    Text("Unavailable")
+                }
+            }
+            Text(state == .denied
+                 ? "Allow Alarms for Automation in iPhone Settings. Voice and chat work without alarms."
+                 : "Optional. Emergency alarms can ring through Silent Mode and Focus.")
+                .font(.caption).foregroundStyle(.secondary)
+            if let error { Text(error).font(.caption).foregroundStyle(.red) }
+        }
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            state = AlarmManager.shared.authorizationState
+            for await update in AlarmManager.shared.authorizationUpdates {
+                guard !Task.isCancelled else { return }
+                state = update
+            }
+        }
+    }
+}
+
 struct AlarmPreviewView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.scenePhase) private var scenePhase
@@ -103,8 +169,8 @@ private final class WakeAlarmTest {
                     .init(text: "I’m awake", textColor: .white, systemImageName: "checkmark"))
             }
             let attributes = AlarmAttributes(presentation: .init(alert: alert), metadata: TestWakeMetadata(), tintColor: .orange)
-            alarm = try await AlarmManager.shared.schedule(id: id, configuration: .alarm(
-                schedule: .fixed(Date().addingTimeInterval(15)), attributes: attributes))
+            alarm = try await AlarmManager.shared.schedule(id: id, configuration: .wakeAlarm(
+                after: 15, attributes: attributes))
             refresh()
         } catch {
             refresh()

@@ -6,7 +6,9 @@ An agent can call attention to something that needs action even when the app is 
 
 **User and relayed requests · Mobile §0, 188, 2966, 3194–3213, 3480.** Give agents an explicit tool across configured conversations. Use it for real priorities, such as a request with a near deadline. Never send a push for every message. Use Time Sensitive notifications. The user declined applying for Critical Alerts. A single buzz may not wake someone even with a Focus exception. Reserve repeated ringing for emergencies or an explicit wake request. A call-like experience was suggested. A phone service is unnecessary.
 
-**Available as of 25 Dec 2026 · Mobile §3192–3211, 3520, 4167. Server §1175–1267.** A visible test push was confirmed. The deployed tools were `mobile_urgent_alert` and `mobile_wake_up`. The original wake design tries a 24-second chime every 45 seconds for up to 15 minutes. These were agent choices. Enable wake alarms separately in Settings. Delivery depends on notification permission, device registration, connectivity and whether the phone can run the alarm action.
+**Available as of 25 Dec 2026 · Mobile §3192–3211, 3520, 4167. Server §1175–1267.** A visible test push was confirmed. The deployed tools were `mobile_urgent_alert` and `mobile_wake_up`. The original wake design tries a 24-second chime every 45 seconds for up to 15 minutes. These were agent choices. These builds required enabling wake alarms separately in Settings. Delivery depends on notification permission, device registration, connectivity and whether the phone can run the alarm action.
+
+**Andrey · 25 Dec 2026, 15:45 · Implemented in source, not installed.** Offer Wake-up Alarms alongside the other permissions during setup so the first emergency does not depend on a visit to Settings. For people who already finished setup, ask once on an active launch if iOS has no decision yet. Skip the prompt during voice sessions and urgent alerts. Skipping or denying alarms leaves voice and chat available. After denial, Open Settings leads to the app’s iPhone settings. The permission display refreshes on return.
 
 **Phase 1 is approved and still held.** Build 9 was installed and registered, satisfying the minimum build 8 check. Neither registration nor the later build 10 installation released the new server, tools or callers. Keep the old wake path until the coordinated switch. No live escalation test was established. See the [rollout contract](../../server/urgent.md).
 
@@ -55,6 +57,8 @@ Chief receives acknowledgment, cancellation and expiry events, plus a 15-minute 
 ## URG-6 · Test the Lock Screen
 
 **User request · Mobile §4169. Build 10 choice · §4198, 4260–4297.** Settings → Previews → Wake-up Alarm offers one local ring. Warn that it can be loud even in Silent Mode or Focus. End the voice session to start. Give the user time to lock the phone. The app chose 15 seconds after permission, within the user's suggested range. Show the scheduled time, explain denied access, and allow cancellation or stopping even if a voice session starts later.
+
+**Andrey · 25 Dec 2026, 15:45 · Implemented in source, playback unverified.** Both the Lock Screen test and real wake-up alarms must use the bundled 24-second `Wake.wav` heard in Sounds & Haptics. Both previously requested the system tone by default, so the test did not demonstrate the intended sound. This change leaves the pager rollout on hold.
 
 The build 10 installation check did not verify ringing on a real phone. This test sends no page and acknowledges none. It does not prove remote delivery. The [sound preview](audio-routing-and-cues.md#aud-5--try-sounds-without-sending-anything) plays a sample only.
 

@@ -462,6 +462,13 @@ struct OnboardingView: View {
                     }
                 }
 
+                WakeAlarmPermissionRow()
+                    .font(.subheadline.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .padding(14)
+                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+                    .onAppear { WakeAlarmPermission.markOffered() }
+
                 permissionRow(
                     icon: "heart.fill",
                     title: "Apple Health",

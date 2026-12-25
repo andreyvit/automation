@@ -190,6 +190,14 @@ private struct UncheckedSendableClosure<Handler>: @unchecked Sendable {
 
 private struct WakeMetadata: AlarmMetadata {}
 
+extension AlarmManager.AlarmConfiguration {
+    static func wakeAlarm(after seconds: TimeInterval, attributes: AlarmAttributes<Metadata>,
+                          stopIntent: (any LiveActivityIntent)? = nil) -> Self {
+        .alarm(schedule: .fixed(Date().addingTimeInterval(seconds)), attributes: attributes,
+               stopIntent: stopIntent, sound: .named("Wake.wav"))
+    }
+}
+
 struct AcknowledgeWake: LiveActivityIntent {
     static let title: LocalizedStringResource = "Stop wake-up"
     static let isDiscoverable = false
@@ -250,8 +258,8 @@ enum WakeRequest {
             let presentation = AlarmPresentation(alert: .init(title: "\(title)", stopButton:
                 .init(text: "I’m awake", textColor: .white, systemImageName: "checkmark")))
             let attributes = AlarmAttributes(presentation: presentation, metadata: WakeMetadata(), tintColor: .orange)
-            _ = try await AlarmManager.shared.schedule(id: alarmID, configuration: .alarm(
-                schedule: .fixed(Date().addingTimeInterval(3)), attributes: attributes, stopIntent: AcknowledgeWake(wake.id)))
+            _ = try await AlarmManager.shared.schedule(id: alarmID, configuration: .wakeAlarm(
+                after: 3, attributes: attributes, stopIntent: AcknowledgeWake(wake.id)))
         } cancel: {
             cancelAlarm(wake.id)
         }

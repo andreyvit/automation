@@ -101,6 +101,14 @@ struct AutomationMobileApp: App {
             // Control Center and permission prompts can briefly make the scene inactive.
             if phase != .inactive { appState.setVoiceForeground(phase == .active) }
         }
+        .task(id: scenePhase) {
+            #if DEBUG
+            guard !appState.isDebugFixtureMode else { return }
+            #endif
+            guard scenePhase == .active, !appState.needsOnboarding,
+                  !appState.isVoiceSessionActive, appState.activeUrgentAlert == nil else { return }
+            await WakeAlarmPermission.offerAtLaunch()
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             updateAlertOpen(scenePhase)
         }

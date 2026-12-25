@@ -1,4 +1,3 @@
-import AlarmKit
 import AutomationMobileCore
 import SwiftUI
 import UIKit
@@ -189,15 +188,8 @@ struct SettingsView: View {
                 }
 
                 Section("Emergency wake-ups") {
-                    Button("Enable Wake-up Alarms") {
-                        Task {
-                            do {
-                                let state = try await AlarmManager.shared.requestAuthorization()
-                                statusMessage = state == .authorized ? "Wake-up alarms allowed." : "Allow Alarms for Automation in iPhone Settings."
-                            } catch { errorMessage = error.localizedDescription }
-                        }
-                    }
-                    Text("Only emergency wake-ups repeat. Alarms can ring through Silent Mode and Focus if iOS runs the app in time. Tap I’m awake or stop the alarm to end retries.")
+                    WakeAlarmPermissionRow()
+                    Text("Only emergency wake-ups repeat. iOS must run the app in time to schedule an alarm. Stop the alarm to end retries.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
 
