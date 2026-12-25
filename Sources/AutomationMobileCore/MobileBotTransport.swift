@@ -282,27 +282,6 @@ extension MobileBotTransport {
         let messages: [Message]
     }
 
-    // The server may already have removed the header, leaving only playback context.
-    // Consume complete leading blocks only. XML in the transcript belongs to the user.
-    private static func historyUserText(_ text: String) -> String {
-        var body = text[...]
-        let header = #/\$mobile-voice-message [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}[+-][0-9]{2}:[0-9]{2}(\r\n|\n){2}/#
-        let tagsToStrip: [[String]]
-        if let match = body.prefixMatch(of: header) {
-            body = body[match.range.upperBound...]
-            tagsToStrip = [["voice_context"]]
-        } else {
-            tagsToStrip = [["mobile_voice", "voice_mode"], ["voice_context"]]
-        }
-        for tags in tagsToStrip {
-            let start = body.drop(while: { $0.isWhitespace })
-            guard let tag = tags.first(where: { start.hasPrefix("<\($0)>") }),
-                  let end = start.range(of: "</\(tag)>") else { continue }
-            body = start[end.upperBound...].drop(while: { $0.isWhitespace })
-        }
-        return String(body)
-    }
-
     public func history(botId: String) async throws -> [VoiceTurn] {
         let epoch = generation
         let (data, response) = try await session.data(for: request("v1", "mobile", "bots", botId, "messages"))
@@ -319,12 +298,13 @@ extension MobileBotTransport {
                   !message.id.isEmpty, !message.text.isEmpty, seen.insert(message.id).inserted else { return nil }
             let date = (try? Date(message.createdAt, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
                 ?? (try? Date(message.createdAt, strategy: .iso8601)) ?? .distantPast
-            let text = role == .user ? Self.historyUserText(message.text) : message.text
-            guard !text.isEmpty else { return nil }
-            let split = VoiceTextSplitter.split(text)
+            // Both history endpoints already removed voice metadata. Remaining markup is user text.
+            let split = role == .user
+                ? SplitVoiceText(spoken: message.text, full: message.text)
+                : VoiceTextSplitter.split(message.text)
             return VoiceTurn(id: "history-\(botId.utf8.count)-\(botId)-\(message.id)", role: role, botId: botId,
-                             fullText: role == .user ? text : split.full,
-                             spokenText: role == .user ? text : split.spoken, createdAt: date,
+                             fullText: split.full,
+                             spokenText: split.spoken, createdAt: date,
                              runId: message.runId, canonicalMessageId: message.id)
         }
     }
