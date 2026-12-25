@@ -64,7 +64,9 @@ After deciding to send, allow about 0.6 seconds to continue. If new words arrive
 
 ## TT5 · Commands are deliberate
 
-Offer a searchable English/Russian guide in Settings with phrases and effects. “What can I say?” and “Что я могу сказать?” open it. Keep the help and actual commands consistent. The goal is voice access to every action. Current coverage includes playback, agents, drafts, speed, reply length, interruption, audio, settings, sync and alerts. Setup and destructive actions keep their normal safeguards. Full parity is unverified.
+Offer a searchable English/Russian guide in Settings with phrases and effects. “What can I say?” and “Что я могу сказать?” open it. Keep the help and actual commands consistent. The goal is voice access to every action. Current coverage includes playback, agents, drafts, speaking speed, interruption, audio, settings, sync and alerts. Setup and destructive actions keep their normal safeguards. Full parity is unverified.
+
+**Source change · 25 Dec 2026, `cd7b808`.** The phone removed the reply-length command in both languages. “Set speed to 1.2” still changes how fast the agent speaks. Rollout is pending.
 
 | Example | Effect |
 | --- | --- |
