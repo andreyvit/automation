@@ -645,7 +645,9 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
             let now = ProcessInfo.processInfo.systemUptime
             self?.queue.async { [weak self] in
                 guard let self, self.usbGeneration == generation, self.canWarnAboutUSB else { return }
-                self.usbSignal.observe(changing: changing, now: now)
+                if let elapsed = self.usbSignal.observe(changing: changing, now: now) {
+                    VoiceDiagnostics.record("audio.usbRecovered", "afterMs=\(Int(elapsed * 1000))")
+                }
                 self.scheduleUSBTimeoutLocked()
             }
             sink(chunk)
@@ -665,8 +667,8 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
             guard self.canWarnAboutUSB, let route = self.actualChoice(),
                   route.mic?.uid == self.monitoredUSB,
                   self.observedRoute?.output.matchesOutput(route.output) == true else { return }
-            if self.usbSignal.check(now: ProcessInfo.processInfo.systemUptime) {
-                self.playRouteCueLocked()
+            if let loss = self.usbSignal.checkLoss(now: ProcessInfo.processInfo.systemUptime) {
+                self.playRouteCueLocked(loss == .flatSamples ? .usbFlatSamples : .usbNoCallbacks)
             } else {
                 self.scheduleUSBTimeoutLocked()
             }
@@ -1438,7 +1440,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                 guard checkOutputLocked() else { return }
                 routing.select(actual)
                 if splitBluetooth != actual.useA2DP { applyLocked(actual) }
-                if changed && actual.output.kind != .builtInSpeaker { playRouteCueLocked() }
+                if changed && actual.output.kind != .builtInSpeaker { playRouteCueLocked(.observed) }
             }
             observedRoute = actualChoice()
             if lastRoute != Self.activeRouteIDs() || reason == .routeConfigurationChange {
@@ -1625,12 +1627,12 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                 resetUSBMonitorLocked()
                 // A detach may already have stopped the engine. Restore the tap
                 // before sounding the cue, and only on the surviving output.
-                requestLocked(next, cue: false)
+                requestLocked(next, cue: nil)
                 if warn, let previousOutput, actualChoice()?.output.matchesOutput(previousOutput) == true {
-                    playRouteCueLocked()
+                    playRouteCueLocked(.usbRemoved)
                 }
             } else {
-                requestLocked(next, cue: !disconnected && old?.matches(next) == false)
+                requestLocked(next, cue: !disconnected && old?.matches(next) == false ? .automatic : nil)
             }
         }
         callbacks.onRouteChanged?(makeRouteSnapshotLocked())
@@ -1659,11 +1661,15 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
 
     private func selectLocked(_ next: AudioRouteChoice) {
         routing.selectManually(next, privacy: &privacy)
-        if isAudioSessionActive { requestLocked(next, cue: actualChoice()?.matches(next) == false) }
+        if isAudioSessionActive { requestLocked(next, cue: actualChoice()?.matches(next) == false ? .manual : nil) }
+    }
+
+    private enum RouteCueCause: String {
+        case manual, automatic, observed, usbRemoved, usbFlatSamples, usbNoCallbacks
     }
 
     @discardableResult
-    private func playRouteCueLocked() -> TimeInterval {
+    private func playRouteCueLocked(_ cause: RouteCueCause) -> TimeInterval {
         guard routing.active, isAudioSessionActive, !outputLossPending, engine?.isRunning == true,
               let output = actualChoice()?.output, privacy.allows(output),
               let node = earconPlayerNode, Date().timeIntervalSince(lastCue) > 0.35 else { return 0 }
@@ -1671,10 +1677,11 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
         let buffer = AudioCuePlayer.buffer(for: .routeChanged)
         node.scheduleBuffer(buffer)
         node.play()
+        VoiceDiagnostics.record("audio.routeCue", cause.rawValue)
         return Double(buffer.frameLength) / buffer.format.sampleRate
     }
 
-    private func requestLocked(_ next: AudioRouteChoice, cue: Bool) {
+    private func requestLocked(_ next: AudioRouteChoice, cue: RouteCueCause?) {
         guard pendingChoice != next else { return }
         pendingChoice = next
         // iOS may have switched before it notified us. In that case only
@@ -1683,7 +1690,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
             observedRoute?.output.matchesOutput($0.output) == true ||
                 ($0.output.matchesOutput(next.output) && !AudioRouteClassifier.needsEchoProtection(outputs: [$0.output]))
         } ?? false
-        let delay = cue && safe ? playRouteCueLocked() : 0
+        let delay = safe ? cue.map(playRouteCueLocked) ?? 0 : 0
         let finish: @Sendable () -> Void = { [weak self] in
             guard let self, self.pendingChoice == next, self.isAudioSessionActive else { return }
             self.pendingChoice = nil

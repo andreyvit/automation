@@ -59,4 +59,19 @@ final class USBMicSignalTests: XCTestCase {
         XCTAssertTrue(signal.disconnect())
         XCTAssertFalse(signal.disconnect())
     }
+
+    func testLossCauseAndTimeUntilRearmed() {
+        healthy()
+        signal.observe(changing: false, now: 2.8)
+        XCTAssertEqual(signal.checkLoss(now: 3), .flatSamples)
+        XCTAssertNil(signal.checkLoss(now: 4))
+        signal.rebuild()
+        for i in 0..<9 {
+            XCTAssertNil(signal.observe(changing: true, now: 5 + Double(i) / 10))
+        }
+        XCTAssertEqual(signal.observe(changing: true, now: 5.9) ?? -1, 2.9, accuracy: 0.001)
+        XCTAssertNil(signal.observe(changing: true, now: 6))
+        XCTAssertEqual(signal.checkLoss(now: 8), .noCallbacks)
+        XCTAssertFalse(signal.disconnect())
+    }
 }

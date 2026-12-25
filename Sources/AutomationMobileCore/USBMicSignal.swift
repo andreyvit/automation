@@ -6,6 +6,8 @@ public struct USBMicSignal: Sendable {
     public private(set) var deadline: TimeInterval?
     public private(set) var warned = false
     private var changingChunks = 0
+    public enum Loss: Sendable { case flatSamples, noCallbacks }
+    private var lossTime: TimeInterval?
     private var lastChunk: TimeInterval?
 
     public init() {}
@@ -21,22 +23,34 @@ public struct USBMicSignal: Sendable {
         }
     }
 
-    public mutating func observe(changing: Bool, now: TimeInterval) {
+    /// Returns time from timeout to sustained recovery once per loss.
+    @discardableResult
+    public mutating func observe(changing: Bool, now: TimeInterval) -> TimeInterval? {
         if let lastChunk, now - lastChunk > 0.3 { changingChunks = 0 }
         lastChunk = now
         guard changing else {
             changingChunks = 0
-            return
+            return nil
         }
         changingChunks = min(10, changingChunks + 1)
         if changingChunks == 10 { warned = false }
         if !warned && (deadline != nil || changingChunks == 10) { deadline = now + 2 }
+        guard !warned, let lossTime else { return nil }
+        self.lossTime = nil
+        return max(0, now - lossTime)
     }
 
     /// The same deadline covers a stream of constant samples and no callbacks.
     public mutating func check(now: TimeInterval) -> Bool {
-        guard let deadline, now >= deadline else { return false }
-        return disconnect()
+        checkLoss(now: now) != nil
+    }
+
+    public mutating func checkLoss(now: TimeInterval) -> Loss? {
+        guard let deadline, now >= deadline, disconnect() else { return nil }
+        lossTime = now
+        // Use the same callback gap as the consecutive-chunk test.
+        if let lastChunk, now - lastChunk <= 0.3 { return .flatSamples }
+        return .noCallbacks
     }
 
     public mutating func disconnect() -> Bool {
