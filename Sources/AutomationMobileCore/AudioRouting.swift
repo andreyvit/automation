@@ -82,6 +82,12 @@ public struct AudioRouting: Sendable {
         manualSpeaker = value.output.kind == .builtInSpeaker
     }
 
+    public mutating func selectManually(_ value: AudioRouteChoice, privacy: inout AudioOutputPrivacy) {
+        select(value)
+        // Silent Play checks privacy before it can apply the next route.
+        if manualSpeaker { privacy.select(value.output) }
+    }
+
     public var bestMic: AudioPortDescriptor? { inputs.max { $0.micRank < $1.micRank } }
 
     /// Call only for discovery, wake, or hardware changes. Picker changes are selections.

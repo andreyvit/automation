@@ -69,6 +69,18 @@ final class AudioRoutingTests: XCTestCase {
         XCTAssertFalse(current.useA2DP)
     }
 
+    func testManualSpeakerDuringSilentPlayAllowsFirstActivation() {
+        var routing = AudioRouting()
+        var privacy = AudioOutputPrivacy()
+        routing.setActive(true)
+        privacy.select(stereo)
+        XCTAssertFalse(privacy.allows(speaker))
+
+        routing.selectManually(.init(mic: nil, output: speaker), privacy: &privacy)
+        XCTAssertTrue(routing.manualSpeaker)
+        XCTAssertTrue(privacy.allows(speaker))
+    }
+
     func testPrivateLossBeforeFirstPlayReplyAndBetweenReplies() {
         var privacy = AudioOutputPrivacy()
         privacy.select(stereo)

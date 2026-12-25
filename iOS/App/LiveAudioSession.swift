@@ -1522,7 +1522,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
     }
 
     private func selectLocked(_ next: AudioRouteChoice) {
-        routing.select(next)
+        routing.selectManually(next, privacy: &privacy)
         if isAudioSessionActive { requestLocked(next, cue: actualChoice()?.matches(next) == false) }
     }
 
