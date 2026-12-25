@@ -1,5 +1,6 @@
 import AppIntents
 import AutomationMobileCore
+import Combine
 import SwiftUI
 
 @main
@@ -94,6 +95,18 @@ struct AutomationMobileApp: App {
             await appState.pushRegistrationManager.registerForRemoteNotificationsIfAuthorized()
             await appState.connectToServer()
         }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            updateAlertOpen(phase)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            updateAlertOpen(scenePhase)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            updateAlertOpen(.inactive)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            updateAlertOpen(.background)
+        }
         .onChange(of: scenePhase) { _, newPhase in
             #if DEBUG
             guard !appState.isDebugFixtureMode else { return }
@@ -109,6 +122,19 @@ struct AutomationMobileApp: App {
             default:
                 break
             }
+        }
+    }
+
+    private func updateAlertOpen(_ phase: ScenePhase) {
+        #if DEBUG
+        guard !appState.isDebugFixtureMode else { return }
+        #endif
+        // UIKit and SwiftUI can report activation in either order.
+        if phase != .active {
+            appState.alertOpen.leave(background: phase == .background)
+        } else if UIApplication.shared.applicationState == .active {
+            appState.alertOpen.activate(at: Date())
+            if appState.needsOnboarding { appState.alertOpen.leave(background: false) }
         }
     }
 

@@ -5,8 +5,6 @@ import Foundation
 public enum UrgentAlertBotResolution: Sendable, Equatable {
     case matched(BotProfile)
     case unknownBot(botId: String)
-    case mismatchedThread(bot: BotProfile, alertThreadId: String)
-    case mismatchedEnvironment(bot: BotProfile, alertEnvironmentId: String)
 
     public var validationErrorMessage: String? {
         switch self {
@@ -14,10 +12,6 @@ public enum UrgentAlertBotResolution: Sendable, Equatable {
             return nil
         case .unknownBot(let botId):
             return "No configured bot matches '\(botId)'."
-        case .mismatchedThread(let bot, let alertThreadId):
-            return "Alert thread '\(alertThreadId)' does not match \(bot.name)'s configured thread."
-        case .mismatchedEnvironment(let bot, let alertEnvironmentId):
-            return "Alert environment '\(alertEnvironmentId)' does not match \(bot.name)'s configured environment."
         }
     }
 }
@@ -47,8 +41,7 @@ public enum UrgentAlertPresentationEffect: Sendable, Equatable {
 /// Pure-Swift urgent alert queue, bounded recent-alert cache, and bot-validation coordinator.
 ///
 /// Guarantees:
-/// - **Finding 4:** Strictly validates `botId`, plus `threadId` and `environmentId` when present,
-///   before ever switching bots or opening the microphone.
+/// - Only botId routes alerts. MobileConfig uses local placeholders for T3 metadata.
 /// - **Finding 7:** Stores queued alerts in an ordered per-ID list preserving multiple alerts per bot
 ///   and each alert's requested `UrgentAlertAction`. Explicit user notification actions (`.readAloud` /
 ///   `.replyByVoice`) are honored rather than silently dropped. Dismissing an active alert removes ONLY
@@ -88,18 +81,6 @@ public struct UrgentAlertStore: Sendable, Equatable {
         guard let bot = bots.first(where: { $0.id == alert.botId }) else {
             return .unknownBot(botId: alert.botId)
         }
-        if let alertThreadId = alert.threadId?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !alertThreadId.isEmpty,
-           bot.threadId != alertThreadId {
-            return .mismatchedThread(bot: bot, alertThreadId: alertThreadId)
-        }
-        if let alertEnvId = alert.environmentId?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !alertEnvId.isEmpty {
-            let botEnvId = bot.environmentId.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !botEnvId.isEmpty && botEnvId != alertEnvId {
-                return .mismatchedEnvironment(bot: bot, alertEnvironmentId: alertEnvId)
-            }
-        }
         return .matched(bot)
     }
 
@@ -114,6 +95,11 @@ public struct UrgentAlertStore: Sendable, Equatable {
         bots: [BotProfile]
     ) -> UrgentAlertPresentationEffect {
         let alert = resolveAndCache(rawAlert)
+        // Retries and E2 → E1 upgrades update the same card.
+        if let current = activeAlert, current.id == alert.id, current.botId == alert.botId {
+            activeAlert = alert
+            return .presentCard(alert: alert, bot: bots.first { $0.id == alert.botId })
+        }
         let behavior = UrgentAlertRoutingPolicy.deliveryBehavior(
             isVoiceSessionActive: isVoiceSessionActive,
             isSpeaking: isSpeaking,
@@ -140,6 +126,48 @@ public struct UrgentAlertStore: Sendable, Equatable {
             return .presentCard(alert: alert, bot: bot)
         }
         return .presentCard(alert: alert, bot: nil)
+    }
+
+    /// Reconcile delivered pushes before acknowledging an existing card. E1 can
+    /// replace E2 under the same alert ID, even if an old E2 retry arrived later.
+    public mutating func pendingPageOnOpen(
+        delivered: [UrgentAlert], openedAt: Date, bots: [BotProfile],
+        isStopped: (String) -> Bool
+    ) -> UrgentAlert? {
+        var newest: [String: UrgentAlert] = [:]
+        for alert in delivered where alert.pageId != nil && alert.receivedAt <= openedAt {
+            guard case .matched = Self.resolveBot(for: alert, in: bots) else { continue }
+            if let other = newest[alert.id], !Self.supersedes(alert, other) { continue }
+            newest[alert.id] = alert
+        }
+
+        var unseen: UrgentAlert?
+        for alert in newest.values {
+            guard let id = alert.pageId else { continue }
+            let queued = queuedAlerts.first { $0.id == alert.id }
+            let current = activeAlert.flatMap { $0.id == alert.id ? $0 : nil }
+            if let known = current ?? queued?.alert ?? cachedAlert(id: alert.id), known.pageId != nil {
+                guard known.botId == alert.botId, known.pageId != id, Self.supersedes(alert, known) else { continue }
+            }
+            guard !isStopped(id) else { continue }
+            if current != nil {
+                activeAlert = resolveAndCache(alert)
+                activeValidationError = nil
+            } else if let queued {
+                let updated = resolveAndCache(alert)
+                enqueue(alert: updated, action: queued.pendingAction)
+            } else if alert.receivedAt > (unseen?.receivedAt ?? .distantPast) {
+                unseen = alert
+            }
+        }
+        if let current = activeAlert, let id = current.pageId, !isStopped(id) { return current }
+        return unseen
+    }
+
+    private static func supersedes(_ incoming: UrgentAlert, _ existing: UrgentAlert) -> Bool {
+        if incoming.level == "E1" && existing.level == "E2" { return true }
+        if incoming.level == "E2" && existing.level == "E1" { return false }
+        return incoming.receivedAt > existing.receivedAt
     }
 
     // MARK: - Explicit User Tap / Action / Deep Link
@@ -252,6 +280,8 @@ public struct UrgentAlertStore: Sendable, Equatable {
     // MARK: - Private Cache & Queue Helpers
 
     private mutating func resolveAndCache(_ incoming: UrgentAlert) -> UrgentAlert {
+        if let existing = recentAlertsById[incoming.id], existing.botId == incoming.botId,
+           existing.level == "E1", incoming.level == "E2" { return existing }
         let merged: UrgentAlert
         if let existing = recentAlertsById[incoming.id],
            Self.cachedDestinationMatches(existing: existing, incoming: incoming) {
@@ -264,6 +294,8 @@ public struct UrgentAlertStore: Sendable, Equatable {
             merged = UrgentAlert(
                 id: incoming.id,
                 botId: incoming.botId,
+                pageId: incoming.pageId ?? existing.pageId,
+                level: incoming.level ?? existing.level,
                 environmentId: environmentId,
                 threadId: threadId,
                 title: title,
@@ -292,22 +324,8 @@ public struct UrgentAlertStore: Sendable, Equatable {
     }
 
     private static func cachedDestinationMatches(existing: UrgentAlert, incoming: UrgentAlert) -> Bool {
-        guard existing.botId == incoming.botId else { return false }
-        if let existingThread = existing.threadId?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !existingThread.isEmpty,
-           let incomingThread = incoming.threadId?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !incomingThread.isEmpty,
-           existingThread != incomingThread {
-            return false
-        }
-        if let existingEnv = existing.environmentId?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !existingEnv.isEmpty,
-           let incomingEnv = incoming.environmentId?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !incomingEnv.isEmpty,
-           existingEnv != incomingEnv {
-            return false
-        }
-        return true
+        existing.botId == incoming.botId &&
+            (existing.pageId == nil || incoming.pageId == nil || existing.pageId == incoming.pageId)
     }
 
     private mutating func enqueue(alert: UrgentAlert, action: UrgentAlertAction) {
@@ -396,5 +414,43 @@ public struct ColdLaunchNotificationBuffer: Sendable, Equatable {
         pendingPassiveForegroundAlerts.removeAll()
         pendingUserAlertActions.removeAll()
         return events
+    }
+}
+
+/// Only a cold launch or return from background can acknowledge a displayed page.
+/// Losing focus (e.g. Control Center) invalidates an open without rearming it.
+public struct UrgentAlertOpen: Equatable, Sendable {
+    public private(set) var openedAt: Date?
+    public private(set) var candidate: String?
+    private var armed = true
+
+    public init() {}
+
+    public mutating func activate(at date: Date) {
+        guard armed else { return }
+        armed = false
+        openedAt = date
+    }
+
+    public mutating func leave(background: Bool) {
+        openedAt = nil
+        candidate = nil
+        if background { armed = true }
+    }
+
+    /// A response or passive arrival already selected a page during activation.
+    public mutating func invalidate() {
+        armed = false
+        leave(background: false)
+    }
+
+    public mutating func present(_ alert: UrgentAlert?) {
+        guard let openedAt, let alert, alert.receivedAt <= openedAt else { return }
+        candidate = alert.pageId
+    }
+
+    public mutating func consume(visiblePage: String?) -> String? {
+        defer { leave(background: false) }
+        return visiblePage == candidate ? candidate : nil
     }
 }

@@ -89,6 +89,11 @@ struct VoiceScreenView: View {
         showAudio || showSettings || isSettingsSheetLive || activeEnrollmentConfirmation != nil
     }
 
+    private var alertObscured: Bool {
+        isCoveredBySheet || showConnection || showSpeed || confirmStop || clearDraftBot != nil ||
+            picker != nil || appState.pendingEnrollmentInput != nil
+    }
+
     private var hasActiveUrgentAlert: Bool {
         appState.activeUrgentAlert != nil
     }
@@ -212,6 +217,11 @@ struct VoiceScreenView: View {
                             onReadAloud: { appState.readActiveUrgentAlertAloud() },
                             onDismiss: { appState.dismissActiveUrgentAlert() }
                         )
+                        .task(id: appState.alertOpen.candidate) {
+                            guard !Task.isCancelled, scenePhase == .active, !alertObscured,
+                                  let id = alert.pageId, id == appState.alertOpen.candidate else { return }
+                            appState.acknowledgeVisiblePage(id)
+                        }
                         .padding(.horizontal, 16)
                         .padding(.top, 8)
                         .transition(.move(edge: .top).combined(with: .opacity))
@@ -252,6 +262,18 @@ struct VoiceScreenView: View {
                     orbZone(height: orbHeight, compact: hasActiveUrgentAlert)
                 }
             }
+        }
+        .task(id: appState.alertOpen.openedAt) {
+            guard let openedAt = appState.alertOpen.openedAt else { return }
+            guard !alertObscured else {
+                appState.alertOpen.leave(background: false)
+                return
+            }
+            await appState.presentPendingPage(openedAt: openedAt)
+        }
+        .onDisappear { appState.alertOpen.leave(background: false) }
+        .onChange(of: alertObscured) { _, covered in
+            if covered { appState.alertOpen.leave(background: false) }
         }
         .background { agentGestures }
         .overlay { agentHUD }
@@ -1067,13 +1089,13 @@ struct VoiceScreenView: View {
         .contentShape(Rectangle())
         .overlay {
             HoldSurface(gate: agentTouches, duration: orbHoldDuration, tint: activeAccent, inset: 12, release: { _ in
-                appState.tapOrb()
+                appState.replyWithOrb()
             }, fire: appState.longPressOrb)
             .disabled(isTimerPaused)
             .id(isTimerPaused)
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityAction { appState.tapOrb() }
+        .accessibilityAction { appState.replyWithOrb() }
         .accessibilityActions {
             if orbHoldDuration != nil { Button("Hold") { appState.longPressOrb() } }
         }

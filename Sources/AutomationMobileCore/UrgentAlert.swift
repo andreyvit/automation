@@ -13,6 +13,8 @@ public struct UrgentAlert: Sendable, Equatable, Codable, Identifiable {
     public static let deepLinkScheme = "automationmobile"
 
     public let id: String
+    public let pageId: String?
+    public let level: String?
     public let botId: String
     public let environmentId: String?
     public let threadId: String?
@@ -25,6 +27,8 @@ public struct UrgentAlert: Sendable, Equatable, Codable, Identifiable {
     public init(
         id: String,
         botId: String,
+        pageId: String? = nil,
+        level: String? = nil,
         environmentId: String? = nil,
         threadId: String? = nil,
         title: String,
@@ -34,6 +38,8 @@ public struct UrgentAlert: Sendable, Equatable, Codable, Identifiable {
         interruptionLevel: String = UrgentAlert.timeSensitiveInterruptionLevel
     ) {
         self.id = id
+        self.pageId = pageId
+        self.level = level
         self.botId = botId
         self.environmentId = environmentId
         self.threadId = threadId
@@ -217,11 +223,13 @@ public enum UrgentAlertParser {
               interruptionLevel == UrgentAlert.timeSensitiveInterruptionLevel else {
             return nil
         }
-        guard let category = nonEmptyTrimmed(aps["category"] as? String),
-              category == UrgentAlert.categoryIdentifier || (category == "WAKE_UP" &&
-                  (userInfo["wakeId"] as? String).map({ $0.utf8.count == 32 && $0.allSatisfy { $0.isASCII && $0.isHexDigit } }) == true &&
-                  userInfo["wakeUntil"] is NSNumber) else {
-            return nil
+        guard userInfo["canceled"] as? Bool != true,
+              let category = nonEmptyTrimmed(aps["category"] as? String),
+              category == UrgentAlert.categoryIdentifier || category == "WAKE_UP" else { return nil }
+
+        let page = PagerDelivery(userInfo)
+        if category == "WAKE_UP" || userInfo["pageId"] != nil || userInfo["wakeId"] != nil {
+            guard page != nil else { return nil }
         }
 
         let rawTitle: String?
@@ -304,6 +312,8 @@ public enum UrgentAlertParser {
         return UrgentAlert(
             id: alertId,
             botId: botId,
+            pageId: page?.id,
+            level: userInfo["level"] as? String,
             environmentId: environmentId,
             threadId: threadId,
             title: title,

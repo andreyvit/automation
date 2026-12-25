@@ -52,6 +52,8 @@ final class AutomationMobileAppDelegate: NSObject, UIApplicationDelegate, UNUser
     ) -> Bool {
         UNUserNotificationCenter.current().delegate = self
         PushRegistrationManager.registerNotificationCategories()
+        NotificationCenter.default.addObserver(self, selector: #selector(resumeAcknowledgements),
+                                               name: UIApplication.didBecomeActiveNotification, object: nil)
         return true
     }
 
@@ -77,11 +79,22 @@ final class AutomationMobileAppDelegate: NSObject, UIApplicationDelegate, UNUser
         }
     }
 
+    @objc private func resumeAcknowledgements() {
+        WakeRequest.resumePending()
+    }
+
     // MARK: - UNUserNotificationCenterDelegate
 
     func application(_ application: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any]) async -> UIBackgroundFetchResult {
-        guard let wake = WakeRequest(userInfo) else { return .noData }
-        return await wake.ring() ? .newData : .noData
+        WakeRequest.resumePending()
+        guard let wake = PagerDelivery(userInfo) else { return .noData }
+        switch WakeRequest.receive(wake) {
+        case .stopped: return .newData
+        case .unknown: return .noData
+        case .active: break
+        }
+        guard let alert = UrgentAlertParser.parseAPNsUserInfo(userInfo) else { return .noData }
+        return await WakeRequest.ring(wake, title: alert.title) ? .newData : .noData
     }
 
     nonisolated func userNotificationCenter(
@@ -89,14 +102,28 @@ final class AutomationMobileAppDelegate: NSObject, UIApplicationDelegate, UNUser
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        let wake = WakeRequest(notification.request.content.userInfo)
+        let wake = PagerDelivery(notification.request.content.userInfo)
+        let hasSound = notification.request.content.sound != nil
         let alert = UrgentAlertParser.parseAPNsUserInfo(notification.request.content.userInfo)
         let completion = UncheckedSendableClosure(completionHandler)
 
         Task { @MainActor [weak self] in
             if let wake {
-                completion.handler([.banner, .sound, .list])
-                _ = await wake.ring()
+                WakeRequest.resumePending()
+                switch WakeRequest.receive(wake) {
+                case .stopped:
+                    completion.handler([])
+                    return
+                case .unknown:
+                    completion.handler([.banner, .list])
+                    return
+                case .active:
+                    break
+                }
+            }
+            if let wake, wake.expiry != nil {
+                completion.handler(hasSound ? [.banner, .sound, .list] : [.banner, .list])
+                if let alert { _ = await WakeRequest.ring(wake, title: alert.title) }
                 return
             }
             let isSpeaking = self?.appState?.isSpeaking ?? false
@@ -108,7 +135,7 @@ final class AutomationMobileAppDelegate: NSObject, UIApplicationDelegate, UNUser
                 }
             }
             let options: UNNotificationPresentationOptions =
-                UrgentAlertRoutingPolicy.shouldSuppressForegroundSound(isSpeaking: isSpeaking)
+                !hasSound || UrgentAlertRoutingPolicy.shouldSuppressForegroundSound(isSpeaking: isSpeaking)
                 ? [.banner, .list]
                 : [.banner, .sound, .list]
             completion.handler(options)
@@ -121,15 +148,18 @@ final class AutomationMobileAppDelegate: NSObject, UIApplicationDelegate, UNUser
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
         let alert = UrgentAlertParser.parseAPNsUserInfo(response.notification.request.content.userInfo)
-        let wake = WakeRequest(response.notification.request.content.userInfo)
-        let acknowledged = ["AWAKE", UNNotificationDefaultActionIdentifier].contains(response.actionIdentifier)
+        let wake = PagerDelivery(response.notification.request.content.userInfo)
+        let acknowledged = PagerDelivery.acknowledges(response.actionIdentifier)
         let action = UrgentAlertAction.from(notificationActionIdentifier: response.actionIdentifier)
         let completion = UncheckedSendableClosure(completionHandler)
 
         Task { @MainActor [weak self] in
-            if let wake, acknowledged {
-                await WakeRequest.acknowledge(wake.id)
+            if let wake, wake.canceled {
+                WakeRequest.stop(wake.id)
+                completion.handler()
+                return
             }
+            if let wake, acknowledged { WakeRequest.acknowledge(wake.id) }
             if let alert, let action {
                 self?.deliverOrBufferUserAction(alert: alert, action: action)
             }
@@ -170,65 +200,100 @@ struct AcknowledgeWake: LiveActivityIntent {
     }
 }
 
-private struct WakeRequest: Sendable {
-    let id: String
-    let title: String
-    let expiry: Date
+@MainActor
+enum WakeRequest {
+    private static let outbox = PagerAckOutbox()
+    private static var pending = [String: Task<Void, Never>]()
 
-    init?(_ info: [AnyHashable: Any]) {
-        guard (info["aps"] as? [String: Any])?["category"] as? String == "WAKE_UP",
-              let id = info["wakeId"] as? String, id.count == 32,
-              id.allSatisfy({ $0.isHexDigit }),
-              let until = info["wakeUntil"] as? NSNumber,
-              let alert = UrgentAlertParser.parseAPNsUserInfo(info) else { return nil }
-        self.id = id
-        title = alert.title
-        expiry = Date(timeIntervalSince1970: until.doubleValue)
-    }
-
-    @MainActor private static var scheduling = Set<String>()
-    private static let lastAck = "mobile.acknowledgedWake"
-
-    @MainActor func ring() async -> Bool {
-        let manager = AlarmManager.shared
-        if UserDefaults.standard.string(forKey: Self.lastAck) == id {
-            await Self.acknowledge(id)
-            return false
+    private static func status(_ id: String) -> PagerStopStore.Status {
+        if UserDefaults.standard.bool(forKey: "mobile.failedStop." + id)
+            || UserDefaults.standard.string(forKey: "mobile.acknowledgedWake") == id {
+            return .stopped
         }
-        guard (4...901).contains(expiry.timeIntervalSinceNow), manager.authorizationState == .authorized,
-              Self.scheduling.insert(id).inserted else { return false }
-        defer { Self.scheduling.remove(id) }
-        guard let alarmID = Self.alarmID(id) else { return false }
-        if let alarms = try? manager.alarms, alarms.contains(where: { $0.id == alarmID }) { return false }
-        let presentation = AlarmPresentation(alert: .init(title: "\(title)", stopButton:
-            .init(text: "I’m awake", textColor: .white, systemImageName: "checkmark")))
-        let attributes = AlarmAttributes(presentation: presentation, metadata: WakeMetadata(), tintColor: .orange)
-        do {
-            _ = try await manager.schedule(id: alarmID, configuration: .alarm(
-                schedule: .fixed(Date().addingTimeInterval(3)), attributes: attributes, stopIntent: AcknowledgeWake(id)))
-            if UserDefaults.standard.string(forKey: Self.lastAck) == id { try? manager.cancel(id: alarmID) }
-            return true
-        } catch { return false }
+        return PagerStopStore.status(id)
     }
 
-    private static func alarmID(_ id: String) -> UUID? {
-        guard id.count == 32, id.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
-        var text = id
-        for offset in [20,16,12,8] { text.insert("-", at: text.index(text.startIndex, offsetBy: offset)) }
-        return UUID(uuidString: text)
+    static func receive(_ wake: PagerDelivery) -> PagerStopStore.Status {
+        if wake.canceled {
+            stop(wake.id)
+            return .stopped
+        }
+        let state = status(wake.id)
+        if state == .stopped { cancelAlarm(wake.id) }
+        return state
     }
 
-    @MainActor static func acknowledge(_ id: String) async {
-        guard let uuid = alarmID(id) else { return }
-        UserDefaults.standard.set(id, forKey: lastAck)
+    static func stop(_ id: String) {
+        if !PagerStopStore.stop(id) {
+            // Keep the app from rearming even if the shared container is temporarily unwritable.
+            UserDefaults.standard.set(true, forKey: "mobile.failedStop." + id)
+        }
+        cancelAlarm(id)
+    }
+
+    private static func cancelAlarm(_ id: String) {
+        guard let uuid = PagerStopStore.alarmID(id) else { return }
+        try? AlarmManager.shared.stop(id: uuid)
         try? AlarmManager.shared.cancel(id: uuid)
+    }
+
+    static func ring(_ wake: PagerDelivery, title: String) async -> Bool {
+        let manager = AlarmManager.shared
+        guard let alarmID = PagerStopStore.alarmID(wake.id), manager.authorizationState == .authorized else { return false }
+        return await wake.ring {
+            status(wake.id) != .active
+        } hasAlarm: {
+            try manager.alarms.contains { $0.id == alarmID }
+        } schedule: {
+            let presentation = AlarmPresentation(alert: .init(title: "\(title)", stopButton:
+                .init(text: "I’m awake", textColor: .white, systemImageName: "checkmark")))
+            let attributes = AlarmAttributes(presentation: presentation, metadata: WakeMetadata(), tintColor: .orange)
+            _ = try await AlarmManager.shared.schedule(id: alarmID, configuration: .alarm(
+                schedule: .fixed(Date().addingTimeInterval(3)), attributes: attributes, stopIntent: AcknowledgeWake(wake.id)))
+        } cancel: {
+            cancelAlarm(wake.id)
+        }
+    }
+
+    static func acknowledge(_ id: String) {
+        guard PagerStopStore.alarmID(id) != nil else { return }
+        stop(id)
+        outbox.enqueue(id)
+        resumePending()
+    }
+
+    static func resumePending() {
+        for id in outbox.ids where pending[id] == nil {
+            startAck(id)
+        }
+    }
+
+    private static func startAck(_ id: String) {
+        let background = UIApplication.shared.beginBackgroundTask(withName: "Acknowledge page") {
+            pending[id]?.cancel()
+        }
+        pending[id] = Task {
+            defer {
+                pending[id] = nil
+                if background != .invalid { UIApplication.shared.endBackgroundTask(background) }
+            }
+            await PagerDelivery.retryAck { timeout in
+                guard await sendAck(id, timeout: timeout) else { return false }
+                outbox.sent(id)
+                return true
+            }
+        }
+    }
+
+    nonisolated private static func sendAck(_ id: String, timeout: TimeInterval) async -> Bool {
         guard let config = try? KeychainStore().loadSetupBundle(),
-              let base = URL(string: config.skirosBaseURL), base.scheme == "https" else { return }
+              let base = URL(string: config.skirosBaseURL), base.scheme == "https" else { return false }
         let transport = SkirosAPIClient.makeNoRedirectHTTPTransport()
         defer { transport.finishTasksAndInvalidate() }
         let request = HTTPRequest(method: "POST", url: base.appending(path: "v1/mobile/wake/ack"),
             headers: ["Authorization": "Bearer " + config.skirosToken, "Content-Type": "application/json"],
-            body: try? JSONEncoder().encode(["wakeId": id]), timeoutInterval: 5)
-        _ = try? await transport.send(request)
+            body: try? JSONEncoder().encode(["wakeId": id]), timeoutInterval: timeout)
+        guard let response = try? await transport.send(request) else { return false }
+        return (200..<300).contains(response.statusCode)
     }
 }
