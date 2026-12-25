@@ -5,6 +5,14 @@ private final class BotProtocol: URLProtocol, @unchecked Sendable {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     static let lock = NSLock()
+    static let historyTexts = [
+        "<mobile_voice>quoted</mobile_voice>",
+        "<voice_mode>quoted</voice_mode>\n\nKeep",
+        "<voice_context>quoted</voice_context>\nKeep",
+        "$mobile-voice-message 2026-02-30T10:00+04:00\n\nKeep",
+        "$mobile-voice-message 2026-12-25T10:00+04:00\n\nLiteral example",
+        "Explain <screen_only>quoted</screen_only>",
+    ]
     static var connections = 0
     static var pending: [BotProtocol] = []
     override func stopLoading() {}
@@ -24,11 +32,12 @@ private final class BotProtocol: URLProtocol, @unchecked Sendable {
             return
         case ("GET", "/v1/mobile/bots/demo/messages/live"):
             let attempt = Self.lock.withLock { Self.connections += 1; return Self.connections }
+            let user = #"{"id":"user","role":"user","text":"<mobile_voice>quoted</mobile_voice>","createdAt":"2026-12-19T23:59:59Z"}"#
             let old = #"{"id":"old","role":"assistant","text":"First","createdAt":"2026-12-20T00:00:00Z","runId":"shared"}"#
             let new = #"{"id":"new","role":"assistant","text":"Second","createdAt":"2026-12-20T00:00:01Z","runId":"shared","openURL":"https://example.org/"}"#
             let baseline = """
             {}
-            {"type":"snapshot","messages":[\(old)],"newAssistantIds":["old"]}
+            {"type":"snapshot","messages":[\(user),\(old)],"newAssistantIds":["old"]}
 
             """
             body = attempt == 1 ? baseline : baseline + """
@@ -46,17 +55,7 @@ private final class BotProtocol: URLProtocol, @unchecked Sendable {
             let row = #"{"id":"same","role":"assistant","text":"Hello<screen_only> details</screen_only>","createdAt":"2026-12-20T00:00:00Z"}"#
             body = "{\"messages\":[\(row),\(row)]}"
         case ("GET", "/v1/mobile/bots/history/messages"):
-            let context = "<voice_context>Interrupted</voice_context>\n"
-            let texts = [
-                VoicePromptBuilder.wrapUserMessage(context + "First"),
-                context + "Second",
-                "  <voice_mode>Legacy <screen_only>text</screen_only></voice_mode>\r\n\r\nThird",
-                "Explain <voice_context>quoted</voice_context> and <mobile_voice>x</mobile_voice>",
-                "<voice_context>unfinished",
-                VoicePromptBuilder.wrapUserMessage(""),
-                VoicePromptBuilder.wrapUserMessage("Fourth\n\n<voice_mode>quoted</voice_mode>")
-            ]
-            let rows = texts.enumerated().map { index, text in
+            let rows = Self.historyTexts.enumerated().map { index, text in
                 ["id": String(index), "role": "user", "text": text, "createdAt": "2026-12-20T00:00:00Z"]
             }
             body = String(decoding: try! JSONEncoder().encode(["messages": rows]), as: UTF8.self)
@@ -110,6 +109,7 @@ final class MobileBotTransportTests: XCTestCase {
         sink.finish()
         var frames: [BotHistorySnapshot] = []
         for await snapshot in snapshots { frames.append(snapshot) }
+        XCTAssertEqual(frames.first?.turns.first?.fullText, "<mobile_voice>quoted</mobile_voice>")
         XCTAssertEqual(frames.map(\.isBaseline), [true, true, false, false, false])
         XCTAssertEqual(frames.map(\.newAssistantIds), [[], [], [], ["new"], []])
         XCTAssertEqual(frames.last?.turns.compactMap(\.canonicalMessageId), ["old", "new"])
@@ -161,16 +161,12 @@ final class MobileBotTransportTests: XCTestCase {
         await client.disconnect()
     }
 
-    func testHistoryStripsOnlyLeadingVoiceMetadata() async throws {
+    func testHistoryPreservesServerUserText() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [BotProtocol.self]
         let client = MobileBotTransport(origin: URL(string: "https://example.test")!, token: "fixture", configuration: config)
         let history = try await client.history(botId: "history")
-        XCTAssertEqual(history.map(\.fullText), [
-            "First", "Second", "Third",
-            "Explain <voice_context>quoted</voice_context> and <mobile_voice>x</mobile_voice>",
-            "<voice_context>unfinished", "Fourth\n\n<voice_mode>quoted</voice_mode>"
-        ])
+        XCTAssertEqual(history.map(\.fullText), BotProtocol.historyTexts)
         XCTAssertEqual(history.map(\.spokenText), history.map(\.fullText))
     }
 

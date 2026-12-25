@@ -1,3 +1,6 @@
+Read [Automation by task](docs/spec/README.md) and the matching spec before changing user-visible behavior.
+Update that spec when a user-visible decision changes. Keep its ID, reason, source and release status.
+
 # Background work
 
 - Use events instead of polling whenever possible.

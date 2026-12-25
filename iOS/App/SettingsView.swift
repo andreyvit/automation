@@ -151,25 +151,6 @@ struct SettingsView: View {
                         appState.setVoiceSpeed(value)
                     }
 
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("Spoken reply length")
-                            Spacer()
-                            Text("~\(appState.maxWords) words")
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
-                        }
-                        Slider(
-                            value: Binding(
-                                get: { Double(appState.maxWords) },
-                                set: { appState.maxWords = Int($0.rounded()) }
-                            ),
-                            in: 40...200,
-                            step: 10
-                        )
-                    }
-
                     Toggle("Keep screen on while charging", isOn: $appState.keepScreenOnWhileCharging)
                 }
 

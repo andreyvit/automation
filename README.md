@@ -1,5 +1,7 @@
 # Automation
 
+[Start with Automation by task](docs/spec/README.md) for the Mac, iPhone and server. It explains what each part does, why it works that way and which changes are still pending.
+
 A background Mac app for switching apps, controlling T3 Code and driving the AJAZZ AKP03E revision 2.
 Keyboard and deck events share one command queue. Shortcuts live in Swift.
 

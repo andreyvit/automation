@@ -1,0 +1,76 @@
+# Join, record and revisit a call
+
+[Mac overview](mac.md) · [Dictate during a call](mac-dictation.md) · [Agent connections](mac-connected.md)
+
+**Three prompts have different consequences.** The calendar offer waits for you. A detected call can start recording automatically. A finish warning can stop recording automatically. The Mac captures **the microphone and all system audio**, including unrelated sounds.
+
+## MAC-16 · Join from the calendar
+
+**User · Mac §3272, 3304.** Check all calendars configured on the Mac, including Google. One minute before a Zoom, Google Meet or Teams call, offer Ignore and a split Join & Record button. Include unanswered and tentative invites because the user often attends without accepting.
+
+**Current · Mac §3303–3305.** Skip cancelled, declined and all-day entries. Recognize actual join links, including redirected links and custom Zoom domains. An agenda link alone is insufficient. Refresh on calendar, clock or wake changes and schedule the next offer. No repeating calendar scan.
+
+- **Join & Record** opens Zoom directly or Meet and Teams in Chrome. Start immediately with the event title. If already recording, keep that recording and update the title.
+- **Join without recording** in the dropdown opens the same destination and suppresses the detected-call offer during joining. Current protection covers an active call and a 90-second window. A late connection may still trigger detection. This action does not stop an existing recording.
+- **Ignore** dismisses this invitation. Otherwise it expires at event end. Neither case starts recording. Independently joining a call can still trigger detection.
+
+## MAC-17 · Start now or let detection act
+
+**User · Voice §7, 34, 111, 414 · Mac §3240, 3262, 3272.** Keep manual recording independent of the meeting provider. ⌃⌥⌘R starts and ⌃⌥⌘S stops. Separate keys avoid accidental toggles. The initial icon-only design gave way to a prominent prompt like the finish warning.
+
+**Current · Mac §3221, 3260–3303.** When a supported call appears, offer **Record** and **Ignore** without taking keyboard focus. With no action, **start after 60 seconds** if the call persists. A 20-second false detection ends without capture. Manual start cancels the countdown. Ignore suppresses it for this call. Stopping while still connected also prevents an immediate restart.
+
+Detection serves other features too. It uses mic activity and supporting app or window signals for clients such as Zoom, Teams, Webex and supported Chromium calls. Calendar recognition does not guarantee live detection. Earlier notifications missed calls in an already open client. Watch device changes and recover after wake or audio service restart. Avoid idle polling. While recording, recheck even after a manual start.
+
+The bolt remains available. A separate call indicator hides when idle. Orange means a call is detected without capture, red shows elapsed recording time and health, and gray shows processing. Click for actions, stage or retry. Show start and end prompts over other spaces and full-screen apps.
+
+## MAC-18 · Finish if the user walks away
+
+**User · Mac §2952, 3036–3039, 3240.** A forgotten recording ran for hours and captured unrelated speech. This replaces the earlier menu-only, never-auto-stop choice in Voice §414. Offer **Finish** and **Ignore**. **Five minutes without action finishes recording.** A one-minute timeout was too short for someone walking around during a call.
+
+| Trigger | Ignore means |
+| --- | --- |
+| Two continuous hours recording | Keep recording. Ask again in one hour |
+| A detected call ends | Keep recording. Wait for another call to start and end before raising this reason again |
+
+**Current · Mac §3022, 3097.** Give a detected end 15 seconds of grace. A new call dismisses an end-only prompt. The independent duration limit still applies. Use elapsed wall time through sleep. Stay quiet until the final minute, then beep every five seconds and every second for the last ten. For back-to-back calls the user can ignore the first end and keep one recording.
+
+## MAC-19 · Keep the audio recoverable
+
+**User · Voice §7, 34–35, 51–52, 111, 237, 382–383 · Mac §2952, 3198–3223.** Capture locally even if transcription, filing or T3 is down. Store working recordings and transcripts under `~/Transient/MeetingRecordings/`. This replaces the proposed Personal folder (Voice §107, 111). Only filed text belongs in the personal knowledge base. Headphones are assumed. Dictation remains available for quick requests. Local speech during a call can still enter the recording. Do not restart for an update during capture. Wait for processing and handoff when requested.
+
+**Current · Voice §141–179, 233–249, 304, 370.** System audio needs permission and macOS 14.2 or later. Keep mic and system sound aligned on separate tracks. Exclude the recorder's own output. Prefer display then built-in mic. Recover from device changes and stalls. Distinguish a broken stream from a quiet pause. Preserve gaps so later speech stays aligned.
+
+Stage locally, recover interrupted work on launch and verify lossless files before discarding temporary audio. Keep a dated working folder per recording, grouped by year, with source, times, health, results and warnings.
+
+**Open.** Capturing only the call app and recognizing several people sharing the local mic are possible later improvements. A one-off trim after a forgotten recording was not approval for automatic deletion.
+
+## MAC-20 · Identify people without inventing speakers
+
+**User · Voice §7, 377, 382–383 · Mac §3177–3240.** Capture real meeting titles and possible participants. People join late. Sample the first **20 minutes**, replacing ten, and restart on each detected end and new call even inside one recording. A combined list is sufficient for occasional samples. Timestamped membership was reconsidered and deferred.
+
+**Current · Mac §3221, 3238, 3260, 3303.** For Zoom, inspect meeting tiles about every 30 seconds. Keep chat, toolbar text, audio status suffixes and screen-sharing status out of names and titles. Prefer the room name over a generic window title. The list may be empty. A quick room switch without a detected end can be missed.
+
+**Open.** Mute state cannot establish who spoke. A trial to detect active speakers was prepared. No reliable link from a participant name to a numbered voice was demonstrated. Other clients may have detection without participant lists.
+
+## MAC-21 · Transcribe, review and retry
+
+**User · Voice §7, 393, 399–407, 425–426.** Detect language automatically. Use the Russian dictionary despite the additional cost, reversing the earlier omission. Keep the local owner distinct from remote speakers. Preserve successful work when a later step fails.
+
+**Current · Voice §370–396, 429–444.** ElevenLabs Scribe processes usable tracks separately because combined audio did not support the required speaker separation. Use general and Russian spelling hints. Label the local track as the owner and separate remote voices by number. Merge speech by time. Save each successful result independently. If one track fails, show warnings with any partial transcript. Retry missing work without paying to redo successful tracks. No verified quota follows from trial cost estimates.
+
+Open Recordings with ⌘R in the window. Browse the latest 100, newest first. Show start, duration, manual or automatic source, app, title and people when known. Prefer Summary when present. Show long transcripts read-only. Files lets the user reveal or open audio and text. Distinguish audio saved, transcript ready, sent to T3 and summary ready.
+
+## MAC-22 · File the result once
+
+**User · Voice §7, 111, 251, 272–275, 325, 333, 386, 414.** Use a reusable local T3 connection rather than a public connection or one-off command. Failure to connect must leave the recording usable.
+
+**Current · Voice §304–337, 370–396, 444 · Mac §3022, 3175, 3228.** After transcription, automatically request filing for recordings of at least 60 seconds unless already filed or launched. Short tests still get transcripts. Send to T3 can request filing manually at any duration. Save a stable request identity before sending and remember the resulting conversation so retries cannot create duplicates. Refresh connection status when opening Recordings and retry pending work after reconnecting.
+
+The current handoff opens a fresh dated meeting conversation in the personal workspace with Neon at high effort. **Agent choice · Voice §304–337, 370.** The implementation launches that conversation with T3 full access. The user specified the local connection and left the access level open.
+
+The external ingest-meeting workflow should classify calls, skip junk and tests, copy the full transcript with supported speaker corrections and produce a short sibling summary. File by category and date. Update relevant long-term personal notes before daily or next-action notes. Exclude routine work details. Keep the filing result separate from recorder-owned status so neither overwrites the other.
+
+**Open.** A confirmed launch does not prove downstream filing, speaker attribution or summary quality. The first live calendar and unattended countdown outcomes need separate confirmation. The intended private diagnostics also need review. The current coordinator includes calendar titles in join and ignore logs.
+
+Evidence includes CalendarMeetingMonitor, MeetingCoordinator, MeetingMonitor, MeetingCapture, MeetingSpeakerReader, MeetingPipeline, RecordingsView, T3MCPClient and the calendar, prompt and pipeline tests.

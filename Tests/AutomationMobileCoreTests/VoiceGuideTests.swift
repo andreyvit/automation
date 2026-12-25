@@ -25,7 +25,9 @@ final class VoiceGuideTests: XCTestCase {
                        voiceId: "", accentHex: "", turnPolicy: .patient, pinned: false)
         }
         let examples = VoiceCommand.examples(bots: bots)
-        XCTAssertEqual(examples.map(\.command), [.speed(12), .length(80), .agent("chief"), .agent("therapy")])
+        XCTAssertEqual(examples.map(\.command), [.speed(12), .agent("chief"), .agent("therapy")])
+        XCTAssertNil(VoiceCommand.parse("set reply length to 80"))
+        XCTAssertNil(VoiceCommand.parse("длина ответа 80"))
         let fixed = VoiceCommand.guide.flatMap(\.entries)
         for command in [VoiceCommand.discardDictation, .sendAndStop, .stopAfterReply, .previous, .replay] {
             XCTAssertTrue(fixed.contains { $0.command == command })

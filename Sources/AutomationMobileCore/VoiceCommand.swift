@@ -4,7 +4,7 @@ public enum VoiceCommand: Equatable, Sendable {
     case discardDictation, sendAndStop, stopAfterReply
     case reconnect, retryConfig, discardEnrollment, importBundle, onboarding, pause, previous
     case help, stop, settings, close, audio, sync, health, push, readAlert, dismissAlert
-    case faster, slower, speed(Int), length(Int), interrupt(Bool), screen(Bool)
+    case faster, slower, speed(Int), interrupt(Bool), screen(Bool)
     case mic(AudioPortKind?), output(AudioRoutePreference), agent(String), replay, setup
 
     private static let aliases = [
@@ -23,9 +23,6 @@ public enum VoiceCommand: Equatable, Sendable {
         for prefix in ["set speed to ", "скорость "] where phrase.hasPrefix(prefix) {
             let raw = phrase.dropFirst(prefix.count).replacingOccurrences(of: ",", with: ".")
             if let n = Double(raw), (0.5...2).contains(n), n * 10 == (n * 10).rounded() { return .speed(Int(n * 10)) }
-        }
-        for prefix in ["set reply length to ", "длина ответа "] where phrase.hasPrefix(prefix) {
-            if let n = Int(phrase.dropFirst(prefix.count)), (40...200).contains(n), n % 10 == 0 { return .length(n) }
         }
         for prefix in ["switch to ", "switch me to ", "switch chat to ", "talk to ", "переключи на ", "переключись на ", "переключи меня на "] where phrase.hasPrefix(prefix) {
             let target = String(phrase.dropFirst(prefix.count))
@@ -178,8 +175,6 @@ extension VoiceCommand {
         var entries = [
             Entry(.speed(12), "Speed 0.5–2× in steps of 0.1 · Скорость 0,5–2× с шагом 0,1",
                   ["set speed to 1.2", "скорость 1,2"]),
-            Entry(.length(80), "Spoken reply target, 40–200 words in tens · Длина ответа от 40 до 200 слов с шагом 10",
-                  ["set reply length to 80", "длина ответа 80"]),
         ]
         for bot in bots {
             let name = bot.id == "automation-mobile" ? "Automation" : bot.name

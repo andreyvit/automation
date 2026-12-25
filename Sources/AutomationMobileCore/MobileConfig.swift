@@ -59,7 +59,6 @@ public enum MobileConfigError: Error, Sendable, Equatable, LocalizedError {
     case duplicateBotID(String)
     case duplicateThreadID(String)
     case invalidBotField(String)
-    case invalidMaxWords(Int)
     case invalidPairingInput(String)
 
     public var errorDescription: String? {
@@ -76,8 +75,6 @@ public enum MobileConfigError: Error, Sendable, Equatable, LocalizedError {
             return "Duplicate threadId in setup bundle: \(threadId)"
         case .invalidBotField(let detail):
             return "Invalid bot profile: \(detail)"
-        case .invalidMaxWords(let count):
-            return "Invalid maxWords value: \(count). Must be positive."
         case .invalidPairingInput(let detail):
             return "Invalid T3 pairing input: \(detail)"
         }
@@ -85,15 +82,12 @@ public enum MobileConfigError: Error, Sendable, Equatable, LocalizedError {
 }
 
 public struct SetupBundle: Codable, Sendable, Equatable {
-    public static let defaultMaxWords = 80
-
     public let t3BaseURL: String
     public let skirosBaseURL: String
     public let skirosToken: String
     public let elevenLabsKey: String
     public let jevKey: String
     public let bots: [BotProfile]
-    public let maxWords: Int
 
     public init(
         t3BaseURL: String,
@@ -101,8 +95,7 @@ public struct SetupBundle: Codable, Sendable, Equatable {
         skirosToken: String,
         elevenLabsKey: String,
         jevKey: String,
-        bots: [BotProfile],
-        maxWords: Int = SetupBundle.defaultMaxWords
+        bots: [BotProfile]
     ) {
         self.t3BaseURL = t3BaseURL
         self.skirosBaseURL = skirosBaseURL
@@ -110,7 +103,6 @@ public struct SetupBundle: Codable, Sendable, Equatable {
         self.elevenLabsKey = elevenLabsKey
         self.jevKey = jevKey
         self.bots = bots
-        self.maxWords = maxWords
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -120,7 +112,6 @@ public struct SetupBundle: Codable, Sendable, Equatable {
         case elevenLabsKey
         case jevKey
         case bots
-        case maxWords
     }
 
     public init(from decoder: Decoder) throws {
@@ -131,7 +122,6 @@ public struct SetupBundle: Codable, Sendable, Equatable {
         self.elevenLabsKey = try container.decodeIfPresent(String.self, forKey: .elevenLabsKey) ?? ""
         self.jevKey = try container.decodeIfPresent(String.self, forKey: .jevKey) ?? ""
         self.bots = try container.decode([BotProfile].self, forKey: .bots)
-        self.maxWords = try container.decodeIfPresent(Int.self, forKey: .maxWords) ?? Self.defaultMaxWords
     }
 
     public static func decodeJSON(_ text: String) throws -> SetupBundle {
@@ -184,9 +174,6 @@ public struct SetupBundle: Codable, Sendable, Equatable {
             guard seenThreadIds.insert(trimmedThreadId).inserted else {
                 throw MobileConfigError.duplicateThreadID(trimmedThreadId)
             }
-        }
-        guard maxWords > 0 else {
-            throw MobileConfigError.invalidMaxWords(maxWords)
         }
     }
 
