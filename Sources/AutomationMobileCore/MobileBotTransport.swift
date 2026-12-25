@@ -75,7 +75,8 @@ public enum PhotoSendError: LocalizedError {
 
 
 protocol BotLiveHistorySource: BotHistorySource {
-    func observeHistory(botId: String, _ receive: @escaping @Sendable (BotHistorySnapshot) async -> Void) async
+    func observeHistory(botId: String, onFailure: @escaping @Sendable () async -> Void,
+                        _ receive: @escaping @Sendable (BotHistorySnapshot) async -> Void) async
 }
 
 struct BotHistorySnapshot: Sendable {
@@ -121,6 +122,10 @@ public actor MobileBotTransport: T3VoiceTransport, BotLiveHistorySource, PhotoMe
     private let token: String
     private let session: URLSession
     private let photoSession: URLSession
+    // Long-lived run and device streams must not occupy the connections
+    // needed to load the selected chat or its one-shot recovery request.
+    private let historySession: URLSession
+    private let snapshotSession: URLSession
     private var observers: [UUID: AsyncStream<T3RunEvent>.Continuation] = [:]
     private var streams: [String: Task<Void, Never>] = [:]
     private var historyStreams: [UUID: Task<Void, Never>] = [:]
@@ -141,11 +146,18 @@ public actor MobileBotTransport: T3VoiceTransport, BotLiveHistorySource, PhotoMe
         config.urlCache = nil
         config.httpShouldSetCookies = false
         config.urlCredentialStorage = nil
+        historySession = URLSession(configuration: config, delegate: SkirosNoRedirectSessionDelegate(), delegateQueue: nil)
+        snapshotSession = URLSession(configuration: config, delegate: SkirosNoRedirectSessionDelegate(), delegateQueue: nil)
         photoSession = URLSession(configuration: config, delegate: SkirosNoRedirectSessionDelegate(), delegateQueue: nil)
         session = URLSession(configuration: config, delegate: SkirosNoRedirectSessionDelegate(), delegateQueue: nil)
     }
 
-    deinit { session.invalidateAndCancel(); photoSession.invalidateAndCancel() }
+    deinit {
+        session.invalidateAndCancel()
+        photoSession.invalidateAndCancel()
+        historySession.invalidateAndCancel()
+        snapshotSession.invalidateAndCancel()
+    }
 
     public func makeEventStream() -> AsyncStream<T3RunEvent> {
         let id = UUID()
@@ -419,7 +431,9 @@ extension MobileBotTransport {
 
     public func history(botId: String) async throws -> [VoiceTurn] {
         let epoch = generation
-        let (data, response) = try await session.data(for: request("v1", "mobile", "bots", botId, "messages"))
+        var get = try request("v1", "mobile", "bots", botId, "messages")
+        get.timeoutInterval = 14
+        let (data, response) = try await snapshotSession.data(for: get)
         guard epoch == generation, !Task.isCancelled else { throw CancellationError() }
         try validate(response)
         let history = try JSONDecoder().decode(History.self, from: data)
@@ -444,11 +458,12 @@ extension MobileBotTransport {
         }
     }
 
-    func observeHistory(botId: String, _ receive: @escaping @Sendable (BotHistorySnapshot) async -> Void) async {
+    func observeHistory(botId: String, onFailure: @escaping @Sendable () async -> Void = {},
+                        _ receive: @escaping @Sendable (BotHistorySnapshot) async -> Void) async {
         guard !Task.isCancelled,
               let get = try? request("v1", "mobile", "bots", botId, "messages", "live") else { return }
         let id = UUID()
-        let task = Task { await followHistory(get, botId: botId, receive: receive) }
+        let task = Task { await followHistory(get, botId: botId, onFailure: onFailure, receive: receive) }
         historyStreams[id] = task
         defer { historyStreams[id] = nil }
         await withTaskCancellationHandler {
@@ -458,16 +473,20 @@ extension MobileBotTransport {
         }
     }
 
-    private func followHistory(_ get: URLRequest, botId: String,
+    private func followHistory(_ get: URLRequest, botId: String, onFailure: @Sendable () async -> Void,
                                receive: @Sendable (BotHistorySnapshot) async -> Void) async {
         var delay = 1
         while !Task.isCancelled {
+            let started = ContinuousClock.now
             do {
-                let (bytes, response) = try await session.bytes(for: get)
+                let (bytes, response) = try await historySession.bytes(for: get)
                 defer { bytes.task.cancel() }
                 try Task.checkCancellation()
                 if let status = (response as? HTTPURLResponse)?.statusCode,
-                   (400..<500).contains(status), ![401, 408, 429].contains(status) { return }
+                   (400..<500).contains(status), ![401, 408, 429].contains(status) {
+                    VoiceDiagnostics.record("history.failure", "\(botId) live HTTP \(status)")
+                    return
+                }
                 try validate(response)
                 // Each connection starts with a silent baseline, even after a gap.
                 var isBaseline = true
@@ -481,6 +500,7 @@ extension MobileBotTransport {
                     let ids = Set(turns.compactMap { $0.role == .assistant ? $0.canonicalMessageId : nil })
                     var fresh = Set<String>()
                     if isBaseline {
+                        VoiceDiagnostics.record("history.live", "\(botId) count=\(turns.count) bytes=\(line.utf8.count) \(started.duration(to: .now))")
                         suppressed = ids
                     } else {
                         delay = 1
@@ -491,9 +511,15 @@ extension MobileBotTransport {
                     await receive(BotHistorySnapshot(turns: turns, newAssistantIds: fresh, isBaseline: isBaseline))
                     isBaseline = false
                 }
+                guard !Task.isCancelled else { return }
+                VoiceDiagnostics.record("history.failure", "\(botId) live EOF")
             } catch {
-                if Task.isCancelled || (error as? URLError)?.code == .userAuthenticationRequired { return }
+                guard !Task.isCancelled else { return }
+                VoiceDiagnostics.record("history.failure", "\(botId) live \((error as NSError).code)")
+                if (error as? URLError)?.code == .userAuthenticationRequired { return }
             }
+            await onFailure()
+            VoiceDiagnostics.record("history.retry", "\(botId) live delay=\(delay)")
             do { try await Task.sleep(for: .seconds(delay)) } catch { return }
             delay = min(30, delay * 2)
         }

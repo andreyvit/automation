@@ -430,10 +430,28 @@ private actor FakeT3Transport: T3VoiceTransport, BotLiveHistorySource {
     private var observers: [String: @Sendable (BotHistorySnapshot) async -> Void] = [:]
     private(set) var observed: [String] = []
     private var stalled = false
-    func stallHistory() { stalled = true }
-    func observeHistory(botId: String, _ receive: @escaping @Sendable (BotHistorySnapshot) async -> Void) async {
+    private(set) var stalledConnections = 0
+    private(set) var recoveries = 0
+    private var failGET = false
+    private var holdGET = false
+    private var getGate: CheckedContinuation<Void, Never>?
+    private var reportFailure: (@Sendable () async -> Void)?
+    func stallHistory(fail: Bool = false, hold: Bool = false) {
+        stalled = true
+        failGET = fail
+        holdGET = hold
+    }
+    func failLive() async { await reportFailure?() }
+    func releaseGET() { getGate?.resume(); getGate = nil }
+    func observeHistory(botId: String, onFailure: @escaping @Sendable () async -> Void,
+                        _ receive: @escaping @Sendable (BotHistorySnapshot) async -> Void) async {
         observers[botId] = receive
-        if stalled { try? await Task.sleep(for: .seconds(60)); return }
+        if stalled {
+            stalledConnections += 1
+            reportFailure = onFailure
+            try? await Task.sleep(for: .seconds(60))
+            return
+        }
         await receive(.init(turns: (try? await history(botId: botId)) ?? [], newAssistantIds: []))
         observed.append(botId)
     }
@@ -446,7 +464,12 @@ private actor FakeT3Transport: T3VoiceTransport, BotLiveHistorySource {
     var historyCount = 0
     func setHistoryCount(_ count: Int) { historyCount = count }
     func history(botId: String) async throws -> [VoiceTurn] {
-        (0..<historyCount).map { index in
+        if stalled {
+            recoveries += 1
+            if failGET { throw URLError(.cannotConnectToHost) }
+            if holdGET { await withCheckedContinuation { getGate = $0 } }
+        }
+        return (0..<historyCount).map { index in
             VoiceTurn(id: "\(botId)-\(index)", role: .assistant, botId: botId,
                       fullText: "Answer \(index)", spokenText: "Answer \(index)", createdAt: .distantPast)
         }
@@ -1902,6 +1925,112 @@ final class VoiceSessionEngineTests: XCTestCase {
         let sent = await h.transport.dispatched
         XCTAssertTrue(sent.isEmpty)
         XCTAssertFalse(h.recorder.snapshot().contains { $0.kind.contains("Answer ") })
+    }
+
+    func testStalledHistoryRecoversOnceAndFirstLiveFrameStaysSilent() async {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.startPlayMode()
+        await h.engine.setForeground(false)
+        await h.transport.stallHistory()
+        await h.transport.setHistoryCount(2)
+        await h.engine.setForeground(true)
+        await h.clock.waitUntil { await h.transport.stalledConnections == 1 && h.clock.hasSleeper(dueIn: 8) }
+        await h.clock.advance(by: 7.9)
+        let pending = await h.engine.currentState()
+        XCTAssertEqual(pending.historyState, .loading)
+        let early = await h.transport.recoveries
+        XCTAssertEqual(early, 0)
+        await h.clock.advance(by: 0.2)
+        await h.clock.waitUntil { await h.engine.currentState().historyState == .loaded }
+        let loaded = await h.engine.currentState()
+        XCTAssertEqual(loaded.currentSessionTurns.count, 2)
+        await h.transport.failLive()
+        let old = historyRow("old", "Catch up")
+        await h.transport.snapshot([old], fresh: ["old"])
+        await h.clock.advance(by: 23)
+        let calls = await h.tts.calls
+        XCTAssertTrue(calls.isEmpty)
+        let count = await h.transport.recoveries
+        XCTAssertEqual(count, 1)
+        await h.transport.snapshot([old, historyRow("fresh", "New")], fresh: ["fresh"])
+        await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+        await h.clock.advance(by: 0.2)
+        let spoken = await h.tts.calls
+        XCTAssertEqual(spoken.map(\.text), ["New"])
+    }
+
+    func testFailedHistoryRetriesAndEmptySnapshotIsSuccess() async {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        await h.transport.stallHistory(fail: true)
+        await h.engine.selectBot(id: EngineHarness.patientBot.id)
+        await h.clock.waitUntil { await h.transport.stalledConnections == 1 }
+        await h.transport.failLive()
+        await h.clock.waitUntil { await h.engine.currentState().historyState == .failed }
+        await h.transport.stallHistory()
+        await h.engine.retryHistory()
+        await h.clock.waitUntil { await h.transport.stalledConnections == 2 }
+        let retry = await h.engine.currentState()
+        XCTAssertEqual(retry.historyState, .loading)
+        await h.transport.failLive()
+        await h.clock.waitUntil { await h.engine.currentState().historyState == .loaded }
+        let state = await h.engine.currentState()
+        XCTAssertTrue(state.currentSessionTurns.isEmpty)
+        let count = await h.transport.recoveries
+        XCTAssertEqual(count, 2)
+    }
+
+    func testHistoryDeadlineAndLiveWinAgainstLateGET() async {
+        for timeout in [true, false] {
+            let h = await EngineHarness.make(historyCount: 1)
+            defer { Task { await h.engine.shutdown() } }
+            await h.engine.setForeground(false)
+            await h.transport.stallHistory(hold: true)
+            await h.engine.setForeground(true)
+            await h.clock.waitUntil { await h.transport.stalledConnections == 1 }
+            await h.transport.failLive()
+            await h.clock.waitUntil { await h.transport.recoveries == 1 && h.clock.hasSleeper(dueIn: 14) }
+            if timeout {
+                await h.clock.advance(by: 14)
+                await h.clock.waitUntil { await h.engine.currentState().historyState == .failed }
+            }
+            let cached = await h.engine.currentState()
+            XCTAssertEqual(cached.currentSessionTurns.map(\.fullText), ["Answer 0"])
+            await h.transport.snapshot([historyRow("live", "Live")])
+            await h.transport.releaseGET()
+            await h.clock.advance(by: 24)
+            let state = await h.engine.currentState()
+            XCTAssertEqual(state.historyState, .loaded)
+            XCTAssertEqual(state.currentSessionTurns.map(\.fullText), ["Live"])
+        }
+    }
+
+    func testFastHistorySwitchRetainsCacheAndRejectsStaleCallbacks() async {
+        let h = await EngineHarness.make(historyCount: 1)
+        defer { Task { await h.engine.shutdown() } }
+        await h.transport.stallHistory(hold: true)
+        await h.engine.selectBot(id: EngineHarness.patientBot.id)
+        await h.clock.waitUntil { await h.transport.stalledConnections == 1 }
+        await h.transport.failLive()
+        await h.clock.waitUntil { await h.transport.recoveries == 1 }
+        await h.engine.selectBot(id: EngineHarness.chiefBot.id)
+        await h.clock.waitUntil { await h.transport.stalledConnections == 2 }
+        await h.transport.releaseGET()
+        let late = VoiceTurn(id: "late", role: .assistant, botId: EngineHarness.patientBot.id,
+                             fullText: "Late", spokenText: "Late", createdAt: .distantPast)
+        await h.transport.snapshot([late])
+        await h.clock.settleTasks()
+        let cached = await h.engine.currentState()
+        XCTAssertEqual(cached.historyState, .loading)
+        XCTAssertEqual(cached.currentSessionTurns.map(\.id), ["bot-chief-0"])
+        await h.transport.snapshot([historyRow("latest", "Latest")])
+        await h.clock.advance(by: 24)
+        let state = await h.engine.currentState()
+        XCTAssertEqual(state.historyState, .loaded)
+        XCTAssertEqual(state.currentSessionTurns.map(\.fullText), ["Latest"])
+        let count = await h.transport.recoveries
+        XCTAssertEqual(count, 1)
     }
 
     func testSilentHistoryOnLaunchAndSelection() async throws {

@@ -45,9 +45,14 @@ private final class BotProtocol: URLProtocol, @unchecked Sendable {
             let user = #"{"id":"user","role":"user","text":"<mobile_voice>quoted</mobile_voice>","createdAt":"2026-12-19T23:59:59Z"}"#
             let old = #"{"id":"old","role":"assistant","text":"First","createdAt":"2026-12-20T00:00:00Z","runId":"shared"}"#
             let new = #"{"id":"new","role":"assistant","text":"Second","createdAt":"2026-12-20T00:00:01Z","runId":"shared","openURL":"https://example.org/"}"#
+            // Exercise a single NDJSON record much larger than a network buffer.
+            let text = String(repeating: "Sample ", count: 1200)
+            let rows = (0..<18).map { index in
+                #"{"id":"row\#(index)","role":"user","text":"\#(text)","createdAt":"2026-12-20T00:00:00Z"}"#
+            }.joined(separator: ",")
             let baseline = """
             {}
-            {"type":"snapshot","messages":[\(user),\(old)],"newAssistantIds":["old"]}
+            {"type":"snapshot","messages":[\(user),\(rows),\(old)],"newAssistantIds":["old"]}
 
             """
             body = attempt == 1 ? baseline : baseline + """
@@ -172,21 +177,23 @@ final class MobileBotTransportTests: XCTestCase {
         let received = expectation(description: "Two baselines, a visible reply, then two late notifications")
         received.expectedFulfillmentCount = 5
         let stopped = expectation(description: "Cancelled while waiting for more bytes")
+        let failed = expectation(description: "EOF reported before reconnect")
         let (snapshots, sink) = AsyncStream<BotHistorySnapshot>.makeStream()
         let reader = Task {
-            await client.observeHistory(botId: "demo") { snapshot in
+            await client.observeHistory(botId: "demo", onFailure: { failed.fulfill() }) { snapshot in
                 sink.yield(snapshot)
                 received.fulfill()
             }
             sink.finish()
             stopped.fulfill()
         }
-        await fulfillment(of: [received], timeout: 4)
+        await fulfillment(of: [failed, received], timeout: 4, enforceOrder: true)
         reader.cancel()
         await fulfillment(of: [stopped], timeout: 2)
         sink.finish()
         var frames: [BotHistorySnapshot] = []
         for await snapshot in snapshots { frames.append(snapshot) }
+        XCTAssertEqual(frames.first?.turns.count, 20)
         XCTAssertEqual(frames.first?.turns.first?.fullText, "<mobile_voice>quoted</mobile_voice>")
         XCTAssertEqual(frames.map(\.isBaseline), [true, true, false, false, false])
         XCTAssertEqual(frames.map(\.newAssistantIds), [[], [], [], ["new"], []])

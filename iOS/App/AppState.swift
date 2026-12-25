@@ -340,6 +340,11 @@ final class AppState {
         Task { await voiceEngine?.undoDiscard() }
     }
 
+    func retryHistory() {
+        guard let id = voiceState.activeBot?.id else { return }
+        Task { [voiceEngine] in await voiceEngine?.retryHistory(botID: id) }
+    }
+
     func replayTurn(id: String) {
         guard !needsOnboarding else { return }
         Task { await voiceEngine?.replayTurn(id: id) }

@@ -359,6 +359,10 @@ public enum PhotoDeliveryStatus: Sendable, Equatable {
     case pending, sending, sent, failed
 }
 
+public enum VoiceHistoryState: Sendable, Equatable {
+    case loading, loaded, failed
+}
+
 public struct VoiceUIState: Sendable, Equatable {
     public let activeBot: BotProfile?
     public let bots: [BotPillState]
@@ -373,6 +377,7 @@ public struct VoiceUIState: Sendable, Equatable {
     public let uploadingPhoto: Bool
     public let sendingMessageID: String?
     public let lastAcceptedMessageID: String?
+    public let historyState: VoiceHistoryState
     public let currentSessionTurns: [VoiceTurn]
     public let replayID: String?
     public let previousID: String?
@@ -413,7 +418,8 @@ public struct VoiceUIState: Sendable, Equatable {
         photoStatuses: [String: PhotoDeliveryStatus] = [:],
         pendingPhotoIDs: [String] = [],
         photoProgress: [String: Double] = [:],
-        uploadingPhoto: Bool = false
+        uploadingPhoto: Bool = false,
+        historyState: VoiceHistoryState = .loaded
     ) {
         let playable = currentSessionTurns.filter { $0.role == .assistant && $0.hasSpeech }.map(\.id)
         let cursor = replayCursorID.flatMap { playable.firstIndex(of: $0) } ?? (playable.count - 1)
@@ -431,6 +437,7 @@ public struct VoiceUIState: Sendable, Equatable {
         self.pendingPhotoIDs = pendingPhotoIDs
         self.photoProgress = photoProgress
         self.uploadingPhoto = uploadingPhoto
+        self.historyState = historyState
         self.lastSpokenTurnID = lastSpokenTurnID
         self.sendingMessageID = sendingMessageID
         self.lastAcceptedMessageID = lastAcceptedMessageID
@@ -470,7 +477,8 @@ public struct VoiceUIState: Sendable, Equatable {
             isBusy: false,
             canUndoDiscard: false,
             activeError: nil,
-            openInT3ThreadId: nil
+            openInT3ThreadId: nil,
+            historyState: selected == nil ? .loaded : .loading
         )
     }
 
@@ -847,47 +855,117 @@ public actor VoiceSessionEngine {
         }
     }
 
-    private func refreshHistory() {
+    private var historyState: VoiceHistoryState = .loaded
+    private var historyStarted = ContinuousClock.now
+    private var historyDelay: Task<Void, Never>?
+    private var historyRequest: Task<Void, Never>?
+    private var historyDeadline: Task<Void, Never>?
+
+    private func cancelHistoryRecovery() {
+        historyDelay?.cancel()
+        historyDelay = nil
+        historyRequest?.cancel()
+        historyRequest = nil
+        historyDeadline?.cancel()
+        historyDeadline = nil
+    }
+
+    private func cancelHistory() {
         historyTask?.cancel()
+        historyTask = nil
+        cancelHistoryRecovery()
         historyGeneration += 1
-        let generation = historyGeneration
         awaitingBaseline = false
         awaitingOwners.removeAll()
+    }
+
+    public func retryHistory(botID: String? = nil) {
+        guard foreground, historyState == .failed, let bot = activeBotProfile(),
+              botID == nil || botID == bot.id else { return }
+        VoiceDiagnostics.record("history.retry", "\(bot.id) manual")
+        refreshHistory()
+        publishState()
+    }
+
+    private func refreshHistory() {
+        cancelHistory()
         guard foreground, hasStartedT3Observer, let source = transport as? any BotHistorySource,
               let bot = activeBotProfile() else { return }
-        if let live = source as? any BotLiveHistorySource {
-            awaitingBaseline = true
-            if let state = botStates[bot.id] {
-                awaitingOwners.formUnion(state.activeRuns.values.compactMap(\.userMessageId))
-                if let id = state.pendingDispatch?.messageId { awaitingOwners.insert(id) }
+        let generation = historyGeneration
+        if botStates[bot.id] == nil { botStates[bot.id] = PerBotState() }
+        historyState = .loading
+        historyStarted = .now
+        VoiceDiagnostics.record("history.start", "\(bot.id) \(generation)")
+        guard let live = source as? any BotLiveHistorySource else {
+            startHistoryRequest(for: bot, generation: generation)
+            return
+        }
+        awaitingBaseline = true
+        if let state = botStates[bot.id] {
+            awaitingOwners.formUnion(state.activeRuns.values.compactMap(\.userMessageId))
+            if let id = state.pendingDispatch?.messageId { awaitingOwners.insert(id) }
+        }
+        // A live connection can emit only heartbeats, or retry forever. Give
+        // normal snapshots a head start, then race one independent bounded GET.
+        historyDelay = Task { [weak self, clock] in
+            do { try await clock.sleep(for: 8) } catch { return }
+            await self?.startHistoryRequest(for: bot, generation: generation)
+        }
+        historyTask = Task { [weak self] in
+            await live.observeHistory(botId: bot.id, onFailure: { [weak self] in
+                await self?.startHistoryRequest(for: bot, generation: generation)
+            }) { [weak self] snapshot in
+                await self?.applyHistory(snapshot, for: bot, generation: generation)
             }
-            historyTask = Task { [weak self] in
-                await live.observeHistory(botId: bot.id) { [weak self] snapshot in
-                    await self?.applyHistory(snapshot, for: bot, generation: generation)
-                }
-                guard !Task.isCancelled, await self?.needsBaseline(generation) == true,
-                      let turns = try? await source.history(botId: bot.id) else { return }
-                await self?.applyHistory(.init(turns: turns, newAssistantIds: []), for: bot, generation: generation)
-            }
-        } else {
-            historyTask = Task { [weak self] in
-                guard let turns = try? await source.history(botId: bot.id) else { return }
-                await self?.applyHistory(.init(turns: turns, newAssistantIds: []), for: bot, generation: generation)
+            await self?.startHistoryRequest(for: bot, generation: generation)
+        }
+    }
+
+    private func startHistoryRequest(for bot: BotProfile, generation: Int) {
+        guard !Task.isCancelled, generation == historyGeneration, historyState == .loading,
+              historyRequest == nil, let source = transport as? any BotHistorySource else { return }
+        historyDelay?.cancel()
+        historyDelay = nil
+        VoiceDiagnostics.record("history.retry", "\(bot.id) \(generation) REST")
+        historyDeadline = Task { [weak self, clock] in
+            do { try await clock.sleep(for: 14) } catch { return }
+            await self?.historyFailed(bot.id, generation: generation, reason: "timeout")
+        }
+        historyRequest = Task { [weak self] in
+            do {
+                let turns = try await source.history(botId: bot.id)
+                await self?.applyHistory(.init(turns: turns, newAssistantIds: [], isBaseline: true),
+                                         for: bot, generation: generation, fromREST: true)
+            } catch {
+                await self?.historyFailed(bot.id, generation: generation, reason: String((error as NSError).code))
             }
         }
     }
 
-    private func needsBaseline(_ generation: Int) -> Bool {
-        awaitingBaseline && historyGeneration == generation
+    private func historyFailed(_ id: String, generation: Int, reason: String) {
+        guard !Task.isCancelled, generation == historyGeneration, historyState == .loading else { return }
+        cancelHistoryRecovery()
+        historyState = .failed
+        VoiceDiagnostics.record("history.failure", "\(id) \(generation) REST \(reason) \(historyStarted.duration(to: .now))")
+        publishState()
     }
 
-    private func applyHistory(_ snapshot: BotHistorySnapshot, for bot: BotProfile, generation: Int) {
+    private func applyHistory(_ snapshot: BotHistorySnapshot, for bot: BotProfile, generation: Int, fromREST: Bool = false) {
         guard !Task.isCancelled, foreground, generation == historyGeneration,
               activeBotId == bot.id, activeBotProfile()?.threadId == bot.threadId,
               var state = botStates[bot.id] else { return }
         let acceptsSpeech = isPlayMode || activeScribe != nil || (isCurrentlySpeaking && !micOffReplay && urgentAlertReturnTarget == nil)
+        guard !fromREST || historyState == .loading else { return }
         let baseline = awaitingBaseline || snapshot.isBaseline
-        awaitingBaseline = false
+        if historyState != .loaded {
+            let channel = fromREST ? "REST" : "live"
+            VoiceDiagnostics.record("history.baseline", "\(bot.id) \(generation) \(channel) count=\(snapshot.turns.count) \(historyStarted.duration(to: .now))")
+            historyState = .loaded
+            if fromREST { historyRequest = nil }
+            cancelHistoryRecovery()
+        }
+        // The first live frame is silent even if REST got here first.
+        if !fromREST { awaitingBaseline = false }
         awaitingOwners.removeAll()
         let recent = snapshot.turns.filter { $0.botId == bot.id }.suffix(20)
         var local = state.turns.filter { !state.historyIDs.contains($0.id) }
@@ -1195,7 +1273,8 @@ public actor VoiceSessionEngine {
             photoStatuses: activeState.photoStatuses,
             pendingPhotoIDs: activeState.photos.map(\.messageID).filter { !activeState.sentPhotos.contains($0) },
             photoProgress: activeState.photoProgress,
-            uploadingPhoto: botStates.values.contains { $0.sendingPhoto != nil }
+            uploadingPhoto: botStates.values.contains { $0.sendingPhoto != nil },
+            historyState: historyState
         )
     }
 
@@ -1444,8 +1523,7 @@ public actor VoiceSessionEngine {
     /// turns, queued replies, active runs, and pending dispatches) before switching to a newly paired T3 server.
     public func resetForNewPairing() async {
         stopPhotos()
-        historyTask?.cancel()
-        historyGeneration += 1
+        cancelHistory()
         await stopSession(preserveDraft: false)
         subscribedThreads.removeAll()
         for botId in Array(botStates.keys) {
@@ -1460,8 +1538,7 @@ public actor VoiceSessionEngine {
     /// Tears down all active timers, audio capture/playback, Scribe, reconnects, and transport observation.
     public func shutdown() async {
         stopPhotos()
-        historyTask?.cancel()
-        historyGeneration += 1
+        cancelHistory()
         hasStartedT3Observer = false
         t3EventTask?.cancel()
         t3EventTask = nil
@@ -1537,6 +1614,7 @@ public actor VoiceSessionEngine {
         VoiceDiagnostics.record("foreground", active ? "on" : "off")
         if active { resumePhotos(reconnected: true) }
         refreshHistory()
+        if active { publishState() }
         guard let bot = activeBotProfile() else { return }
         if active {
             if isPlayMode, !isCurrentlySpeaking { restorePlayPhase(bot); publishState() }
