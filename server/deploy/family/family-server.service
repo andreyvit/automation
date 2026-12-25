@@ -1,0 +1,32 @@
+[Unit]
+Description=Private family Telegram service
+After=network-online.target
+
+[Service]
+User=family-server
+Group=family-server
+ExecStart=/srv/family-server/bin/family-server -config /etc/family-server/config.json
+Restart=on-failure
+RestartPreventExitStatus=78
+RestartSec=30
+TimeoutStopSec=45
+StateDirectory=family-server
+StateDirectoryMode=0700
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+ReadOnlyPaths=/srv/automation-server/family-mac
+InaccessiblePaths=-/etc/automation-server -/srv/automation-server/data
+
+[Install]
+WantedBy=multi-user.target

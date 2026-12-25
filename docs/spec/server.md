@@ -85,7 +85,7 @@ Distinguish submission, acceptance, progress and final outcome. A failed request
 
 Reserve the event identity before forwarding. Current defaults allow five minutes of clock difference and reject repeats for ten minutes. Acceptance means T3 received a task, not that it succeeded. A crash can reserve an event before forwarding. On a duplicate, lost response or uncertain failure check T3 before resending. No automatic retry for hooks. T3 owns schedules and retains their results.
 
-**Open** (Server §0, §175, §208). Public event intake, social publishing triggers and moving the separate legacy bot remain future work. Keep existing service uninterrupted and its instructions separate from executable code. Live hook and schedule delivery were not established in these checks.
+**Open** (Server §0, §175, §208). Public event intake and social publishing triggers remain future work. [SRV-13](#srv-13--family-reminders) supersedes the earlier assumption that moving the separate legacy bot could wait. Keep existing service uninterrupted and its instructions separate from executable code. Live hook and schedule delivery were not established in these checks.
 
 ### SRV-09 · Give agents the right phone and Mac tools
 
@@ -101,6 +101,17 @@ Reserve the event identity before forwarding. Current defaults allow five minute
 **Verified** (Mobile §3051–3137). Uploads and Mac staging worked. The Mac pulls complete days for a selected installation at login and hourly by default. Staging does not update LifeBase. The old writer remained active. Before changing writers, check coverage and how late corrections reach already logged days. See [phone services](phone-services.md).
 
 **Alerts** (Mobile §188, §2966–3213, Server §965, §1219–1267). Keep device registration separate from permission to send alerts. Reject stale registrations. Update app capabilities even if the push token stays unchanged. Route taps by known agent. An accepted push does not prove the owner saw it. Build 9 registration was verified. The later build 10 installation did not release the pager. **Escalation remained on hold** and the existing wake service remained active. See [urgent alerts](urgent-alerts.md) for the coordinated switch, retries and acknowledgments.
+
+### SRV-13 · Family reminders
+
+**Owner, relayed via Mobile** (25 December 2026). Give the family its own Telegram bot so family requests cannot reach personal conversations, data or tools. Keep the two bot identities, routing and private state separate. Use only family schedule data and the Mac reminders designated for this workflow.
+
+- Send playful reminders only. Never lock a device automatically.
+- Record arrival only when someone explicitly reports it. Apply an explicit change for tonight to that night alone. Put lasting rule changes through Panel review and update the spec.
+
+**Verified on 25 December 2026.** The dedicated service runs fixed actions and is enabled at boot. The rules passed verification. Two Telegram polling cycles completed without conflicts. The restricted Mac bridge passed a silent check. No one sent a real reminder or test message during verification.
+
+**Chat disabled.** The isolated T3 instance passed its health check. Keep family chat separate from personal sessions and off until sign-in and chat checks are complete. The latest chat retry and filtering fixes are in source only.
 
 ## Operations
 

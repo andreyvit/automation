@@ -109,6 +109,19 @@ type retryable struct {
 	after time.Duration
 }
 
+type temporaryMedia struct{ error }
+
+// TemporaryMedia reports transient preparation failures. A media retry
+// cannot duplicate a chat message, even if the provider lost its response.
+func TemporaryMedia(err error) bool {
+	var temporary *temporaryMedia
+	return errors.As(err, &temporary)
+}
+
+func temporaryStatus(code int) bool {
+	return code == http.StatusRequestTimeout || code == http.StatusTooManyRequests || (code >= 500 && code < 600)
+}
+
 func (c *Client) Send(ctx context.Context, chat int64, text string) (int64, error) {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
@@ -158,7 +171,11 @@ func (c *Client) call(ctx context.Context, method string, args, result any) erro
 		return fmt.Errorf("telegram %s: invalid response", method)
 	}
 	if !res.OK {
-		return fmt.Errorf("telegram %s: API error %d", method, res.Code)
+		safe := fmt.Errorf("telegram %s: API error %d", method, res.Code)
+		if method == "getFile" && temporaryStatus(res.Code) {
+			return &temporaryMedia{safe}
+		}
+		return safe
 	}
 	if bytes.Equal(res.Result, []byte("null")) || json.Unmarshal(res.Result, result) != nil {
 		return fmt.Errorf("telegram %s: invalid result", method)
@@ -183,12 +200,16 @@ func (c *Client) request(ctx context.Context, op, url, contentType string, body 
 	if url == c.scribeURL {
 		req.Header.Set("xi-api-key", c.scribeKey)
 	}
+	media := op == "telegram getFile" || op == "telegram download" || op == "scribe"
 	resp, err := c.http.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		safe := fmt.Errorf("%s: request failed", op)
+		if media {
+			return nil, &temporaryMedia{safe}
+		}
 		var dial *net.OpError
 		if errors.As(err, &dial) && dial.Op == "dial" {
 			return nil, &retryable{safe, 0}
@@ -198,6 +219,9 @@ func (c *Client) request(ctx context.Context, op, url, contentType string, body 
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		safe := fmt.Errorf("%s: HTTP %d", op, resp.StatusCode)
+		if media && temporaryStatus(resp.StatusCode) {
+			return nil, &temporaryMedia{safe}
+		}
 		// A gateway can emit Telegram-shaped JSON after the upstream accepted the send.
 		if resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout {
 			return nil, safe
@@ -226,7 +250,11 @@ func (c *Client) request(ctx context.Context, op, url, contentType string, body 
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, fmt.Errorf("%s: read failed", op)
+		safe := fmt.Errorf("%s: read failed", op)
+		if media {
+			return nil, &temporaryMedia{safe}
+		}
+		return nil, safe
 	}
 	if int64(len(b)) > limit {
 		return nil, fmt.Errorf("%s: response too large", op)
@@ -250,7 +278,7 @@ func (c *Client) download(ctx context.Context, id string, limit int64) ([]byte, 
 		return nil, err
 	}
 	if len(b) == 0 || file.Size > 0 && int64(len(b)) != file.Size {
-		return nil, errors.New("telegram: incomplete file")
+		return nil, &temporaryMedia{errors.New("telegram: incomplete file")}
 	}
 	return b, nil
 }

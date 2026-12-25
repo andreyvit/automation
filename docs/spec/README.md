@@ -15,6 +15,7 @@ Automation helps one person get work done across a Mac and an iPhone. On the Mac
 | Get someone’s attention urgently | An agent can send an explicit urgent alert. Ordinary replies stay in chat. A push service accepting an alert gives no assurance someone saw it. | [Urgent alerts and wake-ups](urgent-alerts.md) |
 | Give an agent access to the phone | Pair once. With the relevant permissions, retrieve recent photos, open a link or hand a destination to navigation. Health sync exports daily snapshots separately. | [Phone services](phone-services.md) |
 | Reach an agent without the app | Send text, photos or a voice note through the private Telegram bot. Reply to an older answer to target its conversation once. A configured external event can also start a fixed task. | [Server and message delivery](server.md) |
+| Coordinate family reminders | The separate family Telegram bot uses the family schedule for playful reminders. Agent chat is still off. | [Family reminders](server.md#srv-13--family-reminders) |
 | Let agents work on the Mac | Authorized agents can use Calendar, Reminders and Contacts. Shared skills become available to multiple agent apps. | [Mac agent tools](mac-connected.md) |
 
 ## Priorities that explain the controls

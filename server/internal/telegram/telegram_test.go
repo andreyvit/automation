@@ -206,3 +206,42 @@ func TestSendRetryClassification(t *testing.T) {
 	}
 	checkSafe(t, err)
 }
+
+func TestTemporaryMedia(t *testing.T) {
+	for _, tc := range []struct {
+		endpoint  string
+		status    int
+		body      string
+		temporary bool
+	}{
+		{"/bottest-token/getFile", 429, "private", true},
+		{"/bottest-token/getFile", 200, `{"ok":false,"error_code":503,"description":"private"}`, true},
+		{"/bottest-token/getFile", 400, "private", false},
+		{"/file/bottest-token/audio", 502, "private", true},
+		{"/file/bottest-token/audio", 200, "", true},
+		{"/file/bottest-token/audio", 404, "private", false},
+		{"/scribe", 504, "private", true},
+		{"/scribe", 401, "private", false},
+	} {
+		c := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == tc.endpoint {
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+				return
+			}
+			switch r.URL.Path {
+			case "/bottest-token/getFile":
+				fmt.Fprint(w, `{"ok":true,"result":{"file_path":"audio"}}`)
+			case "/file/bottest-token/audio":
+				fmt.Fprint(w, "sound")
+			default:
+				t.Error("unexpected request")
+			}
+		})
+		_, err := c.Prepare(t.Context(), []Update{{VoiceID: "voice"}})
+		checkSafe(t, err)
+		if TemporaryMedia(fmt.Errorf("wrapped: %w", err)) != tc.temporary {
+			t.Errorf("%s %d: %v", tc.endpoint, tc.status, err)
+		}
+	}
+}
