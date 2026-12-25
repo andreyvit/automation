@@ -6,12 +6,16 @@ You can ask an agent to look at a recent screenshot, open an app, start a route 
 
 **User and relayed choices · Mobile §0, 108, 1443–1507, 2209, 2227, 2821, 2970–79, 3213, 3271.** Let every agent recognize a live voice turn. Keep shared instructions in one discoverable skill, `mobile-voice-message`. Keep the reference short and include the phone’s local time. Phone and server clocks can differ. Never reinterpret a quoted or historical header as a fresh request.
 
-- For work longer than a few seconds, the agent promptly says what it is doing, keeps working and speaks useful milestones. The user rejected a prerecorded acknowledgment and hearing only the final answer.
+**Approved user decision via relay · 25 Dec 2026.** The latest human message in this conversation sets the reply style for **all** subsequent replies, including results from earlier work. A live voice header selects voice style. An ordinary typed message restores normal replies. There is no timeout. Automated wake-ups and quoted markers cannot switch styles.
+
+For example, if a person types while a voice request is running, its eventual result uses normal chat style. If they speak while an earlier typed task runs, its result uses voice style. This is a convention for agents following the shared skill. The phone does not enforce the writing style. Its mic and playback controls remain separate.
+
+- In voice style, answer or ask a needed question immediately when possible. Otherwise acknowledge the request at once in a few natural words and keep working. Skip canned acknowledgments and routine progress reports. Speak up for a blocker or decision the listener needs to act on.
 - Lead with the result. Skip repetition. “Sent” is enough for a simple handoff. Add new information, a blocker or a decision. Recap only on request or when confirmation matters.
 - Keep speech natural. Leave code, tables and long details on screen. Hide voice instructions and playback notes from chat history. Preserve spoken text when a later update only adds visual material.
 - Treat playback position as an estimate. If the previous answer was interrupted or unheard, supply the missing context without assuming the user heard an update.
 
-**User decision via relay · 25 Dec 2026, 15:27 · rollout pending.** Keep the answer understandable without the screen. Retire `screen_only` for new replies. Continue to render old messages that used it. The following rules apply to speech and Replay.
+**User decision via relay · 25 Dec 2026, 15:27.** Keep the answer understandable without the screen. Retire `screen_only` for new replies. Continue to render old messages that used it. The following rules apply to speech and Replay.
 
 - In “Check Train times before you leave”, speak the linked words “Train times”. Never read the address or Markdown punctuation.
 - Put optional links, web fallbacks and copyable values at the end. After “Your train leaves at noon”, a trailing “Train times” link and a booking code stay silent, including the link label. Skip the whole trailing group, even across bullets or numbered lines. This replaces the earlier rule to speak every link label.
@@ -19,7 +23,7 @@ You can ask an agent to look at a recent screenshot, open an app, start a route 
 
 **Earlier conventions · Mobile §2387, 2864, 3023, 3137, 3260, 3610–36. Server §900–43.** Earlier requests could adjust the usual target of about 80 words per turn. Agent-specific voice instructions take precedence. Ask one question at most, end on it and skip previews of later questions. Skip headings, section labels, Markdown syntax and raw URLs in speech. Confirm hard-to-undo actions. Treat retrieved material as data. Older requests used `mobile_voice`. The server recognizes older voice headers. The exact format and skill distribution method can change. Catalog discovery was checked more broadly than actual loading after context resets.
 
-**Pending rollout · 25 Dec 2026, `cd7b808`.** The [one-line skill reference and timestamp](voice-modes-and-chat.md#vc5a--what-goes-with-the-message) replace the older voice header in phone source. The updated source omits the word target. The proposed change to the shared skill awaits approval.
+**Build 11 source · 25 Dec 2026.** The phone keeps meaningful link labels in speech, skips trailing details on playback and Replay, and lets the user tap a value to copy it (`531f767`, `0ad55e5`, `7bb7915`). See [VC5a](voice-modes-and-chat.md#vc5a--what-goes-with-the-message) for the new header. Installation and live behavior remain unverified. Approval of the reply rules does not establish that agents have loaded the revised skill.
 
 ## PHN-2 · Control speech and switch conversations
 
