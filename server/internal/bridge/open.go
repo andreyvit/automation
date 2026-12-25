@@ -72,7 +72,10 @@ func transcript(original, body string) (string, bool) {
 // A tool call alone is insufficient. Only direct requests in the user's
 // voice body qualify. Unrecognized phrasing still gets the normal reply.
 var openRequest = regexp.MustCompile(`(?i)^(?:(?:please|can you|could you|would you|пожалуйста|можешь|можете)[, ]+)*(?:open|launch|navigate(?: me)? to|take me to|start navigation to|give me directions to|открой(?:те)?|запусти(?:те)?|проложи(?:те)? маршрут|построй(?:те)? маршрут|довези меня|веди меня)[ ,:]+\S`)
-var negative = regexp.MustCompile(`(?i)(?:^|[ ,.;])(?:do not|don['’]t|never|not|не|нет|отмена|cancel)(?:[ ,.!?]|$)`)
+
+// Go's \b only recognizes ASCII word characters. Keep Cyrillic letters
+// and combining marks inside words, but allow any punctuation or whitespace.
+var negative = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{M}\p{N}_])(?:cancel|don['’]?t|never|no|not|не|нет|отмена|отмени(?:те|ть)?)(?:[^\p{L}\p{M}\p{N}_]|$)`)
 
 // A second or unmatched wrapper can make quoted playback look like a command.
 var voiceMarkup = regexp.MustCompile(`</?(?:voice_context|mobile_voice|voice_mode)>`)

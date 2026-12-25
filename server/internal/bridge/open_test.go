@@ -99,3 +99,27 @@ func TestInvalidVoiceHeader(t *testing.T) {
 		check(msg)
 	}
 }
+
+func TestVoiceActionCancellation(t *testing.T) {
+	for _, header := range []string{
+		"$mobile-voice-message 2026-12-25T18:00+04:00\n\n",
+		"<mobile_voice>\nInstructions\n</mobile_voice>\n\n",
+		"<voice_mode>\nInstructions\n</voice_mode>\n\n",
+	} {
+		for _, request := range []string{"Open the map", "Navigate to Rome", "Открой карту", "Построй маршрут домой"} {
+			for _, suffix := range []string{
+				".\nCancel.", "—CANCEL!", "\tNo.", "…don’t.", ": do not!", " (never mind)",
+				" — отмена!", ".\nОтмени.", "…отмените!", " — нет.", ":\u00a0не надо.",
+			} {
+				msg := header + request + suffix
+				if WantsLink(msg) || WantsNavigation(msg) {
+					t.Errorf("authorized canceled action %q", msg)
+				}
+			}
+		}
+		const context = "<voice_context>Cancel. Отмени.</voice_context>\n"
+		if !WantsLink(header+context+"Open Notes") || !WantsNavigation(header+context+"Построй маршрут до Невского проспекта") {
+			t.Errorf("context or word fragment canceled a request under %q", header)
+		}
+	}
+}
