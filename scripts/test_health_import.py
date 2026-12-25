@@ -264,6 +264,47 @@ class ImportTest(unittest.TestCase):
             self.cli(status=3)
             self.assertEqual(self.snapshot(), before)
 
+    def test_conflicts_block_other_corrections_even_without_complete_upload(self):
+        source = self.export("2026-12-17")
+        self.export("2027-01-01")
+        self.cli()
+        self.cli(True)
+        self.export("2027-01-01", 42, 2)
+        for partial in (False, True):
+            if partial:
+                self.export("2026-12-17", dayComplete=False)
+            else:
+                source.unlink()
+            for target in (self.dec, self.archive()):
+                original = target.read_bytes()
+                for delete in (False, True):
+                    with self.subTest(partial=partial, target=target.name, delete=delete):
+                        if delete:
+                            target.unlink()
+                        else:
+                            target.write_bytes(original.replace(b"steps 11", b"steps 77")
+                                               if target == self.dec else original + b" ")
+                        before = self.snapshot()
+                        self.cli(status=3)
+                        self.assertEqual(self.snapshot(), before)
+                    target.write_bytes(original)
+        self.cli()
+        self.cli(True)
+        self.assertIn("steps 43,", self.jan.read_text())
+
+    def test_ownership_checks_stop_at_through(self):
+        self.export("2026-12-17")
+        self.export("2027-01-01")
+        self.cli()
+        self.cli(True)
+        self.jan.unlink()
+        self.archive("2027-01-01").unlink()
+        self.through = dt.date(2026, 12, 31)
+        self.export("2026-12-17", 42, 2)
+        self.cli()
+        self.cli(True)
+        self.assertIn("steps 43,", self.dec.read_text())
+
     def test_unowned_archive_can_only_adopt_identical_bytes(self):
         path = self.export("2026-12-17")
         self.archive().parent.mkdir(parents=True)

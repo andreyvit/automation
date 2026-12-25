@@ -258,26 +258,35 @@ def run(source_dir, repo, state_dir, through, confirm=False):
         return
 
     require(source_dir.is_dir() and not source_dir.is_symlink())
+    # Ownership survives gaps and partial uploads. Check the whole batch
+    # before applying any corrections, even for days absent from the source.
+    cutoff = through.isoformat()
+    for day, record in owned.items():
+        if day <= cutoff and not month(day).matches(day, record):
+            raise Conflict
+    for day, record in archives.items():
+        if day <= cutoff:
+            target = archive_path(repo, day)
+            if not target.exists() or file_hash(target.read_bytes()) != record["hash"]:
+                raise Conflict
+
     planned, files, changes = {}, {}, []
     for path in sorted(source_dir.iterdir()):
         match = SOURCE.fullmatch(path.name)
-        if not match or not FIRST_DAY <= match[1] <= through.isoformat():
+        if not match or not FIRST_DAY <= match[1] <= cutoff:
             continue
         day = match[1]
         result = snapshot(path, dt.date.fromisoformat(day), pin)
         if result is None:
             continue
         revision, raw, metrics, line = result
-        target = archive_path(repo, day)
-        before = target.read_bytes() if target.exists() else None
         archived = archives.get(day)
         previous = owned.get(day)
-        if previous and not month(day).matches(day, previous):
-            raise Conflict
-        if archived:
-            if before is None or file_hash(before) != archived["hash"]:
-                raise Conflict
-        elif before is not None and before != raw:
+        if archived and revision == archived["revision"]:
+            continue
+        target = archive_path(repo, day)
+        before = target.read_bytes() if target.exists() else None
+        if not archived and before is not None and before != raw:
             raise Conflict
 
         # Existing row-only ownership also establishes a lower bound on
@@ -285,8 +294,9 @@ def run(source_dir, repo, state_dir, through, confirm=False):
         if any(record and revision < record["revision"] for record in (previous, archived)):
             continue
         if archived:
-            if revision == archived["revision"]:
-                continue
+            # Recheck the exact bytes used as the base for replacement.
+            if before is None or file_hash(before) != archived["hash"]:
+                raise Conflict
             old = {m["name"]: m for m in read_json(before)["data"]["metrics"]}
             if not old.keys() <= metrics.keys():
                 continue
