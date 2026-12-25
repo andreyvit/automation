@@ -129,7 +129,7 @@ struct TranscriptScrollView<Content: View>: View {
             align()
         }
         .onChange(of: target) { _, _ in align() }
-        .overlay(alignment: .topTrailing) {
+        .overlay(alignment: .bottomTrailing) {
             if follow.manual {
                 Button {
                     follow.bottom()
@@ -139,9 +139,11 @@ struct TranscriptScrollView<Content: View>: View {
                         .font(.headline.bold())
                         .frame(width: 44, height: 44)
                         .background(.thinMaterial, in: Circle())
+                        .padding(.trailing, 12)
+                        .frame(width: 110, height: 56, alignment: .trailing)
+                        .contentShape(Rectangle())
                 }
                 .accessibilityLabel("Scroll to bottom")
-                .padding(.top, 42).padding(.trailing, 12)
             }
         }
     }
