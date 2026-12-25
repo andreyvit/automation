@@ -1,0 +1,9 @@
+[Unit]
+Description=Family T3 outbound proxy socket
+
+[Socket]
+ListenStream=/run/family-t3-out/proxy
+SocketUser=family-t3
+SocketMode=0600
+Accept=yes
+MaxConnections=48

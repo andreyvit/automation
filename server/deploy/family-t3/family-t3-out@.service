@@ -1,0 +1,16 @@
+[Unit]
+Description=One family T3 outbound connection
+
+[Service]
+DynamicUser=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_UNIX
+StandardInput=socket
+StandardOutput=null
+RuntimeMaxSec=1h
+ExecStart=/usr/bin/python3 -IB /usr/local/lib/family-t3/connect.py

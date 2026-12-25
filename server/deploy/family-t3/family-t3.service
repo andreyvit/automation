@@ -1,0 +1,46 @@
+[Unit]
+Description=Family T3 private environment
+Requires=family-t3-out.socket
+After=family-t3-out.socket
+
+[Service]
+User=family-t3
+Group=family-t3
+RootDirectory=/var/lib/family-t3-root
+MountAPIVFS=yes
+BindReadOnlyPaths=/usr/bin /usr/lib /usr/lib64 /usr/share/git-core /run/family-t3-out:/run/egress
+WorkingDirectory=/home/family/project
+Environment=SHELL=/bin/sh HOME=/home/family CODEX_HOME=/home/family/.codex PATH=/opt/t3:/opt/bin:/usr/bin LANG=C.UTF-8
+Environment=HTTPS_PROXY=http://127.0.0.1:18444 NO_PROXY=localhost,127.0.0.1
+PrivateNetwork=yes
+PrivatePIDs=yes
+PrivateDevices=yes
+PrivateTmp=disconnected
+ProtectSystem=strict
+ReadWritePaths=+/home/family
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+InaccessiblePaths=-+/sys
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=~@mount @reboot @swap @raw-io @privileged
+UMask=0077
+LimitCORE=0
+TasksMax=256
+MemoryMax=2G
+StandardOutput=null
+StandardError=null
+ExecStart=/bin/sh -ec '/usr/bin/socat TCP4-LISTEN:18444,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/run/egress/proxy & exec /opt/t3/t3 serve --base-dir /home/family/.t3 --host 127.0.0.1 --port 18443 /home/family/project'
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

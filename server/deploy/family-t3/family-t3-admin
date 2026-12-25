@@ -1,0 +1,26 @@
+#!/bin/bash
+set -euo pipefail
+case ${1:-} in
+  login) set -- codex login --device-auth ;;
+  status) set -- codex login status ;;
+  bridge|ui)
+    label=$1
+    set -- t3 auth pairing create --base-dir /home/family/.t3 --ttl 5m \
+      --label "family-$label" --scope orchestration:read --scope orchestration:operate --json ;;
+  *) echo 'Use login, status, bridge or ui' >&2; exit 2 ;;
+esac
+pid=$(systemctl show -p MainPID --value family-t3.service)
+[[ $pid -gt 1 ]]
+inside() {
+  env -i PATH=/opt/t3:/opt/bin:/usr/bin HOME=/home/family USER=family-t3 \
+    CODEX_HOME=/home/family/.codex HTTPS_PROXY=http://127.0.0.1:18444 \
+    NO_PROXY=127.0.0.1,localhost LANG=C.UTF-8 \
+    /usr/bin/nsenter -t "$pid" -m -n -p -r --wdns=/home/family/project \
+    --setuid="$(id -u family-t3)" --setgid="$(id -g family-t3)" -- "$@"
+}
+if [[ $1 = t3 ]]; then
+  [[ ! -t 1 ]] || { echo 'Pipe into the pairing client or private clipboard' >&2; exit 2; }
+  inside "$@" | python3 -c 'import sys,json; v=json.load(sys.stdin)["credential"]; assert isinstance(v,str) and v; print(v,end="")'
+else
+  inside "$@"
+fi
