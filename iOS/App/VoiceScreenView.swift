@@ -59,7 +59,7 @@ struct VoiceScreenView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     private enum Panel: String, Identifiable {
-        case audio, settings, guide, camera, library
+        case audio, settings, guide, camera, library, photos
         var id: String { rawValue }
     }
     @State private var panel: Panel?
@@ -303,6 +303,9 @@ struct VoiceScreenView: View {
         }
         .background { agentGestures }
         .overlay { agentHUD }
+        .onChange(of: photoOwner) { _, _ in
+            if panel == .photos { panel = nil }
+        }
         .onChange(of: voiceState.activeBot?.id) { old, new in
             if let old, old != new { previousID = old }
         }
@@ -324,6 +327,10 @@ struct VoiceScreenView: View {
         #endif
         .onChange(of: appState.voicePresentation) { _, command in
             guard let command else { return }
+            if savingPhoto {
+                appState.voicePresentation = nil
+                return
+            }
             switch command {
             case .close: panel = nil
             case .help: panel = .guide
@@ -357,6 +364,7 @@ struct VoiceScreenView: View {
         }
         .onChange(of: appState.pendingEnrollmentInput) { _, incoming in
             if incoming != nil {
+                guard !savingPhoto else { return }
                 if panel != nil || isPanelLive {
                     panel = nil
                 } else {
@@ -383,6 +391,16 @@ struct VoiceScreenView: View {
         switch destination {
         case .guide:
             NavigationStack { VoiceCommandGuide(bots: appState.setupBundle?.bots ?? []) }
+        case .photos:
+            let queue = photoQueue
+            PhotoQueueView(queue: queue, retry: { id in
+                guard photoOwner == queue.owner, voiceState.photoStatuses[id] == .failed else { return }
+                appState.retryPhoto(id: id)
+            }, discard: { id in
+                guard photoOwner == queue.owner else { return }
+                appState.discardPhoto(id: id)
+            })
+            .id(queue.owner)
         case .camera:
             EmptyView() // Presented by fullScreenCover.
         case .library:
@@ -476,14 +494,39 @@ struct VoiceScreenView: View {
         }
     }
 
+    private var savingPhoto: Bool {
+        (panel == .camera || panel == .library) && appState.preparingPhotos.values.contains { $0 > 0 }
+    }
+
+    private var photoOwner: PhotoQueue.Owner {
+        .init(scope: appState.photoScope, botID: voiceState.activeBot?.id, routeID: voiceState.activeBot?.routeId)
+    }
+
+    private var photoQueue: PhotoQueue {
+        let owner = photoOwner
+        let preparing = owner.botID.flatMap { appState.preparingPhotos[$0] } ?? 0
+        return PhotoQueue(state: voiceState, scope: owner.scope, preparing: preparing) { id in
+            guard photoOwner == owner else { return nil }
+            let data = await appState.photoThumbnail(id: id)
+            return photoOwner == owner ? data : nil
+        }
+    }
+
     private var plusKey: some View {
         let stale = appState.healthSyncManager.isConfigured && appState.healthSyncManager.isStale
-        let actions: [(String, Panel)] = [("Settings", .settings), ("What can I say?", .guide),
-                                         ("Photo Library", .library), ("Camera", .camera)]
+        let queue = photoQueue
+        var actions: [(String, Panel)] = [("Settings", .settings), ("What can I say?", .guide)]
+        if queue.count > 0 { actions.append(("Pending photos", .photos)) }
+        actions += [("Photo Library", .library), ("Camera", .camera)]
         return Image(systemName: "plus")
             .font(.title3.weight(.semibold))
             .frame(width: Keys.middle, height: 56)
-            .background(Keys.fill, in: Keys.shape)
+            .background {
+                ZStack {
+                    Keys.fill
+                    PhotoQueueFill(queue: queue)
+                }.clipShape(Keys.shape)
+            }
             .overlay(alignment: .topTrailing) {
                 if stale {
                     Circle().fill(Palette.staleHealthYellow).frame(width: 8, height: 8)
@@ -491,7 +534,7 @@ struct VoiceScreenView: View {
                 }
             }
             .padding(.trailing, 12)
-            .modifier(SlideMenu(rows: actions.map { $0.0 }, selected: nil, trailing: true) { index in
+            .modifier(SlideMenu(rows: actions.map { $0.0 }, selected: nil, trailing: true, queue: queue) { index in
                 guard !agentTouches.blocked else { return }
                 let destination = actions[index].1
                 if destination == .camera || destination == .library {
@@ -499,6 +542,8 @@ struct VoiceScreenView: View {
                 }
                 panel = destination
             })
+            .id(queue.owner)
+            .accessibilityValue(queue.count > 0 ? "\(queue.count) pending photos" : "")
             .accessibilityLabel(stale ? "More, health sync stale" : "More")
             .accessibilityHint("Choose a photo, help or settings.")
     }
@@ -882,24 +927,23 @@ struct VoiceScreenView: View {
 
     private var transcriptArea: some View {
         Group {
+            let transcript = voiceState.currentSessionTurns.filter { turn in
+                guard let status = voiceState.photoStatuses[turn.id] else { return true }
+                return status == .sent && turn.botId == voiceState.activeBot?.id
+            }
             TranscriptScrollView(playback: transcriptPlayback, replayRequest: replayRequest) {
                 VStack(alignment: .leading, spacing: 18) {
-                    if voiceState.currentSessionTurns.isEmpty && voiceState.liveDraftPreview.isEmpty {
+                    if transcript.isEmpty && voiceState.liveDraftPreview.isEmpty {
                         emptyTranscriptView
                             .padding(.top, hasActiveUrgentAlert ? 8 : 24)
                     }
 
-                    ForEach(voiceState.currentSessionTurns) { turn in
-                        if turn.role == .user, turn.botId == voiceState.activeBot?.id,
-                           let status = voiceState.photoStatuses[turn.id] {
-                            PhotoDeliveryRow(status: status, retry: {
-                                guard voiceState.activeBot?.id == turn.botId else { return }
-                                appState.retryPhoto(id: turn.id)
-                            }, discard: {
-                                guard voiceState.activeBot?.id == turn.botId else { return }
-                                appState.discardPhoto(id: turn.id)
-                            })
-                            .id(turn.id)
+                    ForEach(transcript) { turn in
+                        if voiceState.photoStatuses[turn.id] == .sent {
+                            Label("Photo sent", systemImage: "checkmark")
+                                .font(.body.weight(.medium))
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                .id(turn.id)
                         } else if turn.role == .user {
                             DictationText(source: turn.fullText, fontSize: replyFontSize,
                                           delivery: turn.id == voiceState.sendingMessageID ? .sending
@@ -1479,54 +1523,6 @@ private struct HoldSurface: View {
     }
 }
 
-private struct PhotoDeliveryRow: View {
-    let status: PhotoDeliveryStatus
-    let retry: () -> Void
-    let discard: () -> Void
-
-    private var title: String {
-        switch status {
-        case .pending: "Photo queued"
-        case .sending: "Sending photo…"
-        case .sent: "Photo sent"
-        case .failed: "Photo unconfirmed"
-        }
-    }
-
-    var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 12) { label; Spacer(); actions }
-            VStack(alignment: .leading, spacing: 4) {
-                label
-                HStack(spacing: 12) { actions }
-            }
-        }
-        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-        .accessibilityElement(children: .contain)
-    }
-
-    private var label: some View {
-        Label(title, systemImage: status == .sent ? "checkmark" : "photo")
-            .foregroundStyle(status == .failed ? Color.orange : Color.white)
-            .font(.body.weight(.medium))
-    }
-
-    @ViewBuilder private var actions: some View {
-        if status == .failed {
-            Button(action: retry) {
-                Text("Retry").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
-            }
-            .accessibilityLabel("Retry photo")
-        }
-        if status == .pending || status == .failed {
-            Button(role: .destructive, action: discard) {
-                Text("Discard").frame(minHeight: 44).contentShape(Rectangle())
-            }
-            .accessibilityLabel("Discard photo")
-        }
-    }
-}
-
 private struct ReplayKey: View {
     enum Target: Int {
         case previous = -1, replay = 0, next = 1
@@ -1616,10 +1612,12 @@ private struct SlideMenu: ViewModifier {
     let rows: [String]
     let selected: String?
     let trailing: Bool
+    var queue: PhotoQueue? = nil
     let choose: (Int) -> Void
     @GestureState private var drag: CGPoint?
     @State private var top: CGFloat?
     @State private var accessibleMenu = false
+    @State private var pressedRows: [String]?
 
     private var rowHeight: CGFloat {
         let ideal: CGFloat = trailing ? 56 : 48
@@ -1650,18 +1648,30 @@ private struct SlideMenu: ViewModifier {
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0)
                 .updating($drag) { event, value, _ in value = event.location }
+                .onChanged { event in
+                    if pressedRows == nil { pressedRows = rows }
+                }
                 .onEnded { event in
+                    // Never activate a different command if the queue drains mid-slide.
+                    guard pressedRows == rows else { return }
                     if let row = index(event.location) { choose(row) }
                 })
+            .onChange(of: drag == nil) { _, idle in if idle { pressedRows = nil } }
             .overlay(alignment: trailing ? .topTrailing : .topLeading) {
                 if drag != nil {
                     VStack(spacing: 0) {
                         ForEach(rows.indices, id: \.self) { i in
-                            HStack {
-                                Text(rows[i]).lineLimit(1).minimumScaleFactor(0.75)
-                                Spacer()
-                                if rows[i] == selected { Image(systemName: "checkmark") }
-                            }.padding(.horizontal, 14).frame(height: rowHeight)
+                            Group {
+                                if let queue, queue.count > 0, i == 2 {
+                                    PhotoQueueStrip(queue: queue)
+                                } else {
+                                    HStack {
+                                        Text(rows[i]).lineLimit(1).minimumScaleFactor(0.75)
+                                        Spacer()
+                                        if rows[i] == selected { Image(systemName: "checkmark") }
+                                    }.padding(.horizontal, 14)
+                                }
+                            }.frame(height: rowHeight).clipped()
                                 .background(hovered == i ? Color.blue : .clear, in: RoundedRectangle(cornerRadius: 12))
                         }
                     }
