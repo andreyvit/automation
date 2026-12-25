@@ -41,3 +41,26 @@ let airPods = SoundPreviewRoute(before: port(.bluetoothHFP), active: port(.bluet
 precondition(airPods?.allows(port(.bluetoothA2DP)) == true)
 precondition(SoundPreviewRoute(before: port(.bluetoothHFP), active: port(.bluetoothA2DP, name: "Other")) == nil)
 print("Verified preview speaker selection, accessory retention and disconnect safety")
+
+precondition(CuePreviewMode(active: false, listening: false, speaking: false) == .idle)
+precondition(CuePreviewMode(active: true, listening: true, speaking: false) == .listening)
+precondition(CuePreviewMode(active: true, listening: false, speaking: false) == .unavailable)
+for active in [false, true] {
+    precondition(CuePreviewMode(active: active, listening: true, speaking: true) == .unavailable)
+}
+let usb = port(.usbAudio)
+let live = AudioRouteChoice(mic: usb, output: speaker)
+let privateRoute = AudioRouteChoice(mic: usb, output: port(.headphones))
+precondition(SoundPreviewRoute.stableForListening(observed: live, actual: live))
+precondition(SoundPreviewRoute.stableForListening(observed: privateRoute, actual: privateRoute))
+precondition(!SoundPreviewRoute.stableForListening(observed: privateRoute, actual: live))
+precondition(!SoundPreviewRoute.stableForListening(observed: nil, actual: live))
+precondition(!SoundPreviewRoute.stableForListening(observed: live, actual: .init(mic: nil, output: speaker)))
+precondition(!SoundPreviewRoute.stableForListening(observed: live, actual: .init(mic: port(.builtInMic), output: speaker)))
+let quiet = AudioRouteChoice(mic: usb, output: receiver)
+precondition(!SoundPreviewRoute.stableForListening(observed: quiet, actual: quiet))
+for cue in AudioEarcon.allCases {
+    precondition(ListeningCue.earcon(cue).buffer === AudioCuePlayer.buffer(for: cue))
+}
+precondition(ListeningCue.tick.buffer === AudioCuePlayer.softTickBuffer)
+print("Verified live preview modes, stable USB and private routes, and identical short cues")

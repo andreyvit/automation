@@ -375,12 +375,19 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
 
     private var ttsPlayerNode: AVAudioPlayerNode?
     private var earconPlayerNode: AVAudioPlayerNode?
+    private var livePreviewNode: AVAudioPlayerNode?
+    private var livePreviewID: UUID?
+    private var livePreviewFinished: (@MainActor @Sendable (Bool) -> Void)?
+    private var lastLiveCue = Date.distantPast
     private var isAudioSessionActive = false
     private var previewID: UUID?
     private var isPlayingTTS = false
     private var tapMode: TapMode = .none {
         didSet {
-            if oldValue == .capture && tapMode != .capture { resetUSBMonitorLocked() }
+            if oldValue == .capture && tapMode != .capture {
+                stopLivePreviewLocked()
+                resetUSBMonitorLocked()
+            }
         }
     }
     private var usbSignal = USBMicSignal()
@@ -461,7 +468,10 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
         queue.async { [self] in
             guard routing.active != active else { return }
             routing.setActive(active)
-            if !active { resetUSBMonitorLocked() }
+            if !active {
+                stopLivePreviewLocked()
+                resetUSBMonitorLocked()
+            }
             pendingChoice = nil
             // Silent Play can start well before the first AVAudioSession activation.
             observedRoute = active ? actualChoice() : nil
@@ -1121,6 +1131,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                     playbackClock = SpeechPlaybackClock()
                     finalSpeechPosition = nil
                     playbackDrain = tracker
+                    stopLivePreviewLocked()
                     isPlayingTTS = true
                     if let requestedSpeed { speechTempo?.rate = requestedSpeed }
                     remoteMedia.activateForPlayback(title: "Automation Mobile") { [weak self] in
@@ -1284,6 +1295,8 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                         continuation.resume()
                         return
                     }
+                    stopLivePreviewLocked()
+                    lastLiveCue = Date()
                     node.stop()
                     // Configuration changes can discard an earcon without a callback.
                     let pending = OSAllocatedUnfairLock(initialState: true)
@@ -1310,6 +1323,44 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
         AVAudioSession.sharedInstance().currentRoute.outputs.first.map(makePortDescriptor)
     }
 
+    // The node is connected at engine creation. Never activate, reroute, restart
+    // or stop the voice engine for a sample. Live audio always takes priority.
+    func previewWhileListening(_ cue: ListeningCue, id: UUID,
+                               finished: @escaping @MainActor @Sendable (Bool) -> Void) {
+        queue.async { [self] in
+            guard routing.active, isAudioSessionActive, tapMode == .capture, !isPlayingTTS,
+                  engine?.isRunning == true, let node = livePreviewNode, livePreviewID == nil,
+                  pendingChoice == nil, !outputLossPending, Date().timeIntervalSince(lastLiveCue) > 0.35,
+                  let actual = actualChoice(), privacy.allows(actual.output),
+                  SoundPreviewRoute.stableForListening(observed: observedRoute, actual: actual) else {
+                DispatchQueue.main.async { finished(false) }
+                return
+            }
+            livePreviewID = id
+            livePreviewFinished = finished
+            let done: @Sendable () -> Void = { [weak self] in
+                self?.queue.async { [weak self] in
+                    guard let self, self.livePreviewID == id else { return }
+                    self.stopLivePreviewLocked()
+                }
+            }
+            node.scheduleBuffer(cue.buffer, completionCallbackType: .dataPlayedBack) { _ in done() }
+            node.play()
+            // A graph change can discard the completion callback.
+            queue.asyncAfter(deadline: .now() + 1, execute: done)
+        }
+    }
+
+    private func stopLivePreviewLocked() {
+        guard livePreviewID != nil else { return }
+        livePreviewID = nil
+        livePreviewNode?.stop()
+        if let finished = livePreviewFinished {
+            livePreviewFinished = nil
+            DispatchQueue.main.async { finished(true) }
+        }
+    }
+
     func beginPreview(_ id: UUID, ready: @escaping @MainActor @Sendable (SoundPreviewRoute?) -> Void) {
         queue.async { [self] in
             guard !routing.active, !isAudioSessionActive, previewID == nil else {
@@ -1333,6 +1384,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
 
     func endPreview(_ id: UUID) {
         queue.async { [self] in
+            if livePreviewID == id { stopLivePreviewLocked() }
             // A delayed completion must never deactivate a new preview or voice session.
             guard previewID == id else { return }
             previewID = nil
@@ -1352,6 +1404,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                 activeConverterTap = nil
                 activeCaptureSink = nil
                 activeBargeInConfirmedHandler = nil
+                stopLivePreviewLocked()
                 earconPlayerNode?.stop()
                 if let observer = engineConfigObserver {
                     NotificationCenter.default.removeObserver(observer)
@@ -1361,6 +1414,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                 engine = nil
                 ttsPlayerNode = nil
                 speechTempo = nil
+                livePreviewNode = nil
                 earconPlayerNode = nil
                 isAudioSessionActive = false
                 if outputLossPending { privacy.select(nil) }
@@ -1390,6 +1444,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                 self.pendingChoice = nil
                 self.observedRoute = nil
                 self.outputLossPending = true
+                self.stopLivePreviewLocked()
                 self.earconPlayerNode?.stop()
                 self.stopBargeInMonitoringLocked()
                 self.endPlaybackLocked()
@@ -1418,6 +1473,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
     private func handleRouteChange(reason: AVAudioSession.RouteChangeReason?, previous: AudioPortDescriptor?) {
         VoiceDiagnostics.record("audio.routeChange", String(reason?.rawValue ?? 0))
         queue.async { [self] in
+            stopLivePreviewLocked()
             let actual = actualChoice()
             if reason == .oldDeviceUnavailable,
                let lost = previous ?? observedRoute?.output,
@@ -1465,6 +1521,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
         resetUSBMonitorLocked()
         pendingChoice = nil
         observedRoute = nil
+        stopLivePreviewLocked()
         earconPlayerNode?.stop()
         stopBargeInMonitoringLocked()
         endPlaybackLocked()
@@ -1490,6 +1547,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
     /// current hardware input format, restarting `AVAudioEngine` ONLY if an active owner needs it.
     private func rebuildActiveAudioPipelinesForCurrentFormatLocked() {
         guard let activeEngine = engine, isAudioSessionActive else { return }
+        stopLivePreviewLocked()
         lastRoute = Self.activeRouteIDs()
         coldStart = true
         guard playbackGraphIsIntactLocked() else { return }
@@ -1673,7 +1731,9 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
         guard routing.active, isAudioSessionActive, !outputLossPending, engine?.isRunning == true,
               let output = actualChoice()?.output, privacy.allows(output),
               let node = earconPlayerNode, Date().timeIntervalSince(lastCue) > 0.35 else { return 0 }
+        stopLivePreviewLocked()
         lastCue = Date()
+        lastLiveCue = lastCue
         let buffer = AudioCuePlayer.buffer(for: .routeChanged)
         node.scheduleBuffer(buffer)
         node.play()
@@ -1683,6 +1743,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
 
     private func requestLocked(_ next: AudioRouteChoice, cue: RouteCueCause?) {
         guard pendingChoice != next else { return }
+        stopLivePreviewLocked()
         pendingChoice = next
         // iOS may have switched before it notified us. In that case only
         // allow a cue on a newly selected private output.
@@ -1861,8 +1922,10 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
 
         let ttsNode = AVAudioPlayerNode()
         let earconNode = AVAudioPlayerNode()
+        let previewNode = AVAudioPlayerNode()
         newEngine.attach(ttsNode)
         newEngine.attach(earconNode)
+        newEngine.attach(previewNode)
         // Adjust speech independently of the microphone and audio cues.
         let tempo = AVAudioUnitTimePitch()
         let tenths = UserDefaults.standard.object(forKey: Self.speedKey) as? Int ?? Self.defaultSpeedTenths
@@ -1871,6 +1934,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
         newEngine.connect(ttsNode, to: tempo, format: pcm24kFloatFormat)
         newEngine.connect(tempo, to: newEngine.mainMixerNode, format: pcm24kFloatFormat)
         speechTempo = tempo
+        newEngine.connect(previewNode, to: newEngine.mainMixerNode, format: pcm24kFloatFormat)
         newEngine.connect(earconNode, to: newEngine.mainMixerNode, format: pcm24kFloatFormat)
 
         if let oldObserver = engineConfigObserver {
@@ -1888,6 +1952,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
         self.engine = newEngine
         self.ttsPlayerNode = ttsNode
         self.earconPlayerNode = earconNode
+        self.livePreviewNode = previewNode
         return newEngine
     }
 

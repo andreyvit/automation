@@ -20,14 +20,18 @@ struct SoundPreviewView: View {
         body: "This is how an urgent message looks on your phone."
     )
 
-    private var busy: Bool {
-        appState.isVoiceSessionActive || appState.isSpeaking || appState.isReadingUrgentAlert
+    private var mode: CuePreviewMode {
+        CuePreviewMode(active: appState.isVoiceSessionActive,
+                       listening: appState.voiceState.phase.isListeningLike && appState.voiceState.isCapturing,
+                       speaking: appState.isSpeaking || appState.isReadingUrgentAlert)
     }
 
     var body: some View {
         List {
-            if busy {
-                Text("End the voice session to preview sounds.")
+            if mode == .listening {
+                Text("Short sounds use your current output. The mic stays on. End the session to try narration or the wake-up sound.")
+            } else if mode == .unavailable {
+                Text("Try short sounds while listening or after the session ends. Wait for speech to finish first.")
             }
             Section("Voice session") {
                 ForEach(AudioEarcon.allCases, id: \.self) { cue in
@@ -35,14 +39,14 @@ struct SoundPreviewView: View {
                 }
                 playButton(.tick, "Waiting tick")
             }
-            .disabled(busy)
+            .disabled(mode == .unavailable)
 
             Section {
                 if showCard {
                     UrgentAlertCard(
                         alert: sample, botName: "Preview", accentColor: .blue,
                         isReadingAloud: preview.current == .speech,
-                        onReadAloud: { preview.toggle(.speech, text: sample.body) },
+                        onReadAloud: { preview.toggle(.speech, text: sample.body, mode: mode) },
                         onDismiss: {
                             preview.stop()
                             showCard = false
@@ -55,14 +59,14 @@ struct SoundPreviewView: View {
                 playButton(.wake, "Wake-up sound · Loud · 24 sec")
                     .confirmationDialog("This sound can be loud. Check your volume first.",
                                         isPresented: $confirmWake, titleVisibility: .visible) {
-                        Button("Play Wake-up Sound") { if !busy { preview.toggle(.wake) } }
+                        Button("Play Wake-up Sound") { if mode == .idle { preview.toggle(.wake, mode: mode) } }
                     }
             } header: {
                 Text("Notifications")
             } footer: {
                 Text("The sample uses the on-device narrator. It sends no notification and sets no alarm. iOS doesn’t offer a preview of your default alert tone here.")
             }
-            .disabled(busy)
+            .disabled(mode != .idle)
 
             Section("Haptics") {
                 Button("Selection · Change agent") { UISelectionFeedbackGenerator().selectionChanged() }
@@ -81,7 +85,12 @@ struct SoundPreviewView: View {
             Button("OK") {}
         }
         .onDisappear { preview.stop() }
-        .onChange(of: busy) { if busy { preview.stop() } }
+        .onChange(of: mode) { preview.stop() }
+        .alert("Sound temporarily unavailable", isPresented: $preview.liveUnavailable) {
+            Button("OK") {}
+        } message: {
+            Text("Wait for the current sound or device change to finish, then try again while listening.")
+        }
         .onChange(of: scenePhase) { if scenePhase != .active { preview.stop() } }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
             .receive(on: DispatchQueue.main)) { note in
@@ -103,7 +112,7 @@ struct SoundPreviewView: View {
                 preview.stop()
                 confirmWake = true
             } else {
-                preview.toggle(sound)
+                preview.toggle(sound, mode: mode)
             }
         } label: {
             Label(title, systemImage: playing ? "stop.circle.fill" : "play.circle.fill")
@@ -129,7 +138,7 @@ private extension AudioEarcon {
     }
 }
 
-/// Use a separate output engine. LiveAudioSession serializes access to the shared session.
+/// Only idle previews own an output engine.
 @MainActor @Observable
 private final class PreviewPlayer {
     enum Sound: Equatable {
@@ -138,6 +147,7 @@ private final class PreviewPlayer {
 
     private(set) var current: Sound?
     var failed = false
+    var liveUnavailable = false
     private var engine: AVAudioEngine?
     private var speech: Task<Void, Never>?
     private var generation = UUID()
@@ -168,12 +178,26 @@ private final class PreviewPlayer {
         session.endPreview(id)
     }
 
-    func toggle(_ sound: Sound, text: String = "") {
+    func toggle(_ sound: Sound, text: String = "", mode: CuePreviewMode) {
         let playing = current == sound
         stop()
-        guard !playing else { return }
+        guard !playing, mode != .unavailable else { return }
         current = sound
         let id = generation
+        if mode == .listening {
+            let cue: ListeningCue
+            switch sound {
+            case .cue(let value): cue = .earcon(value)
+            case .tick: cue = .tick
+            case .wake, .speech: stop(); return
+            }
+            session.previewWhileListening(cue, id: id) { [weak self] accepted in
+                guard let self, self.generation == id else { return }
+                self.stop()
+                self.liveUnavailable = !accepted
+            }
+            return
+        }
         session.beginPreview(id) { [weak self, session] route in
             guard let self, self.generation == id else {
                 session.endPreview(id)
