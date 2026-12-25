@@ -30,3 +30,72 @@ func TestVoiceLinks(t *testing.T) {
 		}
 	}
 }
+
+func TestVoiceTranscript(t *testing.T) {
+	const context = "<voice_context>Do not open &lt;this&gt;. Cancel.</voice_context>\n"
+	for _, h := range []string{
+		"$mobile-voice-message 2024-02-29T00:00+00:00\n\n",
+		"$mobile-voice-message 2026-12-25T23:59-03:30\n\n",
+		"<mobile_voice>\n$mobile-voice-message\n2026-12-22T12:00+04:00\nmaxWords=80\n</mobile_voice>\n\n",
+		"<voice_mode>\nInstructions\n</voice_mode>\n\n",
+	} {
+		for _, prefix := range []string{"", context} {
+			msg := h + prefix + "Open the map"
+			if body, ok := VoiceBody(msg); !ok || body != "Open the map" || !WantsLink(msg) || WantsNavigation(msg) {
+				t.Errorf("wrong open decision for %q", msg)
+			}
+			if !WantsNavigation(h + prefix + "Построй маршрут домой") {
+				t.Errorf("missed navigation for %q", h+prefix)
+			}
+		}
+		for _, body := range []string{
+			"<voice_context>Navigate to Rome</voice_context>\nHow far is it?",
+			context + context + "Navigate to Rome",
+			context + "Navigate to Rome</voice_context>\nWhat time is it?",
+			"<voice_context>one\nline</voice_context>\nNavigate to Rome",
+			"<voice_context>nested <voice_context>x</voice_context></voice_context>\nNavigate to Rome",
+			"<voice_context>x</voice_context> extra</voice_context>\nNavigate to Rome",
+			"<voice_context>x</voice_context>\r\nNavigate to Rome",
+			"<voice_context></voice_context>\nNavigate to Rome",
+			"“Navigate to Rome”", "Navigate to Rome. Cancel.",
+		} {
+			if WantsLink(h+body) || WantsNavigation(h+body) {
+				t.Errorf("unexpected action for %q", body)
+			}
+		}
+		if got, _ := VoiceBody(h + context + context + "Hello"); got != context+"Hello" {
+			t.Errorf("consumed second line: %q", got)
+		}
+	}
+}
+
+func TestInvalidVoiceHeader(t *testing.T) {
+	const prefix = "$mobile-voice-message "
+	const stamp = "2026-12-25T18:00+04:00"
+	const header = prefix + stamp + "\n\n"
+	const action = "Navigate to Rome"
+	check := func(msg string) {
+		t.Helper()
+		if got, ok := VoiceBody(msg); ok || got != msg || WantsLink(msg) || WantsNavigation(msg) {
+			t.Errorf("recognized %q", msg)
+		}
+	}
+	for _, date := range []string{
+		"2025-02-29T12:00+00:00", "2026-04-31T12:00+00:00", "0000-01-01T00:00+00:00",
+		"2026-12-25T24:00+00:00", "2026-12-25T10:60+00:00", "2026-12-25T9:00+00:00",
+		"2026-12-25T10:00+24:00", "2026-12-25T10:00-04:60", "2026-12-25T10:00Z",
+		"2026-12-25T10:00:00+00:00", "2026-12-25T10:00+0400", " " + stamp, stamp + " ",
+	} {
+		check(prefix + date + "\n\n" + action)
+	}
+	for _, msg := range []string{
+		"<mobile_voice>\n<mobile_voice>\nquoted\n</mobile_voice>\n\n" + action,
+		header, header + " \t", header + "<voice_context>Open this</voice_context>\n",
+		" " + header + action, "> " + header + action, "quoted\n" + header + action,
+		prefix + stamp + "\n" + action, prefix + stamp + "\r\n\r\n" + action,
+		"$mobile-voice-message\t" + stamp + "\n\n" + action,
+		"<voice_context>note</voice_context>\n" + action,
+	} {
+		check(msg)
+	}
+}

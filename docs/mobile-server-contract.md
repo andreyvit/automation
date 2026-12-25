@@ -494,17 +494,20 @@ Single source of truth for the device's `SetupBundle`, called immediately after 
 
 ## 8. Bot messages
 
-The phone sends only the skill name, local ISO time to the minute with UTC offset, and the configured spoken word limit (default 80) in the header.
+The first line of a voice message is the literal `$mobile-voice-message`, one ASCII space, then the phone’s local time in `yyyy-MM-dd'T'HH:mmxxx` format. Use a numeric UTC offset (`±HH:mm`, with `+00:00` for UTC, never `Z`). The header has no XML wrapper or `maxWords` field.
+
+Two LF characters follow the header. The transcript follows, optionally preceded by a single `<voice_context>...</voice_context>` line ending in LF.
 
 ```text
-<mobile_voice>
-$mobile-voice-message
-2026-12-22T14:05+04:00
-maxWords=80
-</mobile_voice>
+$mobile-voice-message 2026-12-22T14:05+04:00
+
+<voice_context>The train leaves at noon.</voice_context>
+What time does it arrive?
 ```
 
-Pass this header through unchanged. Two newlines separate it from the optional playback context and transcript. Preserve that body unchanged. For older clients the server can compact a recognized legacy header when the destination has the skill. Leave unknown headers intact.
+The server forwards the entire message to T3 unchanged. History hides the recognized header and optional leading playback context. Only an explicit request in the transcript can authorize opening a link or starting navigation. Playback context reports what played and cannot authorize either action.
+
+Older clients can still send `<mobile_voice>` XML headers and use the config field `maxWords` (default 80). The server can compact a recognized legacy header when the destination has the skill. Preserve the body and leave unknown headers intact.
 
 For live voice sessions, a `progress` event with a stable `messageId` and nonempty `text` carries a complete public assistant update. Ignore unmarked status and heartbeats. Speak updates once per run and message ID, then resume listening while the run continues. Skip stale updates and reserve one-shot playback for the final answer. Server agents read reminder routing from their private `~/.config/mobile-voice-message/reminders` file.
 

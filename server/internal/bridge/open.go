@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -30,16 +31,42 @@ func SafeLink(raw string) bool {
 	return true
 }
 
+// Go's time parser alone accepts single-digit hours, zone hour 24 and zone minute 60.
+var voiceHeader = regexp.MustCompile(`^\$mobile-voice-message ([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2})[+-](?:[01][0-9]|2[0-3]):[0-5][0-9]\n\n`)
+
+// VoiceBody extracts the transcript for history and action checks only.
 func VoiceBody(text string) (string, bool) {
+	if m := voiceHeader.FindStringSubmatch(text); m != nil {
+		if t, err := time.Parse("2006-01-02T15:04", m[1]); err != nil || t.Year() == 0 {
+			return text, false
+		}
+		return transcript(text, text[len(m[0]):])
+	}
 	for _, tag := range []string{"mobile_voice", "voice_mode"} {
-		if strings.HasPrefix(text, "<"+tag+">\n") {
-			_, body, ok := strings.Cut(text, "\n</"+tag+">\n\n")
-			if ok {
-				return strings.TrimSpace(body), true
+		if rest, found := strings.CutPrefix(text, "<"+tag+">"); found && strings.HasPrefix(rest, "\n") {
+			header, body, ok := strings.Cut(rest, "\n</"+tag+">\n\n")
+			if ok && !voiceMarkup.MatchString(header) {
+				return transcript(text, body)
 			}
 		}
 	}
 	return text, false
+}
+
+func transcript(original, body string) (string, bool) {
+	// Swift escapes angle brackets in playback excerpts. Consume one
+	// complete line only, leaving quoted markup in the transcript intact.
+	if rest, ok := strings.CutPrefix(body, "<voice_context>"); ok {
+		note, tail, found := strings.Cut(rest, "</voice_context>\n")
+		if found && strings.TrimSpace(note) != "" && !strings.ContainsAny(note, "<>\r\n") {
+			body = tail
+		}
+	}
+	body = strings.TrimSpace(body)
+	if body == "" {
+		return original, false
+	}
+	return body, true
 }
 
 // A tool call alone is insufficient. Only direct requests in the user's
@@ -47,7 +74,14 @@ func VoiceBody(text string) (string, bool) {
 var openRequest = regexp.MustCompile(`(?i)^(?:(?:please|can you|could you|would you|пожалуйста|можешь|можете)[, ]+)*(?:open|launch|navigate(?: me)? to|take me to|start navigation to|give me directions to|открой(?:те)?|запусти(?:те)?|проложи(?:те)? маршрут|построй(?:те)? маршрут|довези меня|веди меня)[ ,:]+\S`)
 var negative = regexp.MustCompile(`(?i)(?:^|[ ,.;])(?:do not|don['’]t|never|not|не|нет|отмена|cancel)(?:[ ,.!?]|$)`)
 
-func WantsLink(text string) bool {
+// A second or unmatched wrapper can make quoted playback look like a command.
+var voiceMarkup = regexp.MustCompile(`</?(?:voice_context|mobile_voice|voice_mode)>`)
+
+func wantsAction(text string, request *regexp.Regexp) bool {
 	body, voice := VoiceBody(text)
-	return voice && openRequest.MatchString(body) && !negative.MatchString(body)
+	return voice && request.MatchString(body) && !negative.MatchString(body) && !voiceMarkup.MatchString(body)
+}
+
+func WantsLink(text string) bool {
+	return wantsAction(text, openRequest)
 }

@@ -219,7 +219,7 @@ func (p projection) history() []bridge.HistoryMessage {
 		switch {
 		case m.Role == "user" && m.human():
 			runID = runFor[m.ID]
-			text = stripVoice(text)
+			text = stripVoice(m.Text)
 		case m.Role == "assistant" && isAnswer:
 			if answer := combined[m.ID]; answer != "" {
 				text = strings.TrimSpace(answer)

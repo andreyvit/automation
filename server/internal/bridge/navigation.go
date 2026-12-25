@@ -15,6 +15,5 @@ func (n *Navigation) Valid() bool {
 var routeRequest = regexp.MustCompile(`(?i)^(?:(?:please|can you|could you|would you|пожалуйста|можешь|можете)[, ]+)*(?:navigate(?: me)?(?: to| home| there)|take me (?:to|home|there)|(?:start|launch|open) (?:yandex navigator|navigation)|(?:get|give me) directions to|(?:build|plan|start) (?:a |the )?route to|(?:построй|проложи|составь|открой|запусти)(?:те)?(?: мне)? маршрут|(?:открой|запусти|включи)(?:те)? (?:яндекс[ .-]?)?навиг(?:атор|ацию)|(?:довези|отвези|веди|проведи)(?:те)? меня)(?:[ ,:.!?]|$)`)
 
 func WantsNavigation(text string) bool {
-	body, voice := VoiceBody(text)
-	return voice && routeRequest.MatchString(body) && !negative.MatchString(body)
+	return wantsAction(text, routeRequest)
 }

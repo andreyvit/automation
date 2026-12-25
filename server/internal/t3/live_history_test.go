@@ -182,7 +182,7 @@ func TestLiveHistory(t *testing.T) {
 				t.Fatal("token caused a history read")
 			}
 		}
-		steer := transcriptMessage{ID: "steer-" + id, ThreadID: "t", RunID: "r", Role: "user", CreatedBy: "user", CreatedAt: p.Messages[m].CreatedAt.Add(time.Second), Text: "steer"}
+		steer := transcriptMessage{ID: "steer-" + id, ThreadID: "t", RunID: "r", Role: "user", CreatedBy: "user", CreatedAt: p.Messages[m].CreatedAt.Add(time.Second), Text: "$mobile-voice-message 2026-12-25T18:32+00:00\n\n<voice_context>The user has not heard the previous answer.</voice_context>\nsteer"}
 		p.Messages = append(p.Messages, steer)
 		send(event("message.updated", steer))
 		receive(11+2*n, "")

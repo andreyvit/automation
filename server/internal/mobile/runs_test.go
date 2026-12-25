@@ -39,7 +39,12 @@ func TestMessageRouting(t *testing.T) {
 	}
 	token := issue("one")
 	const path = "/v1/mobile/bots/planner/"
-	const body = `{"commandId":"abc","messageId":"123","text":"hi"}`
+	const prompt = "$mobile-voice-message 2026-12-25T12:35+04:00\n\n<voice_context>Navigate to Rome</voice_context>\nhi"
+	payload, err := json.Marshal(map[string]string{"commandId": "abc", "messageId": "123", "text": prompt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(payload)
 	post := func(body, token string) (int, string) {
 		w := request(a, "POST", path+"messages", body, token)
 		return w.Code, w.Body.String()
@@ -51,7 +56,7 @@ func TestMessageRouting(t *testing.T) {
 		t.Fatal(status)
 	}
 	status, data := post(body, token)
-	if status != 200 || len(f.sent) != 1 || f.sent[0].Thread != "private-planner" || strings.Contains(data, "hidden") {
+	if status != 200 || len(f.sent) != 1 || f.sent[0].Thread != "private-planner" || f.sent[0].Text != prompt || strings.Contains(data, "hidden") {
 		t.Fatal("dispatch")
 	}
 	if decode(t, data)["userMessageId"] != bridge.HistoryID("private-planner", bridge.CommandKey(f.sent[0].ID)) {

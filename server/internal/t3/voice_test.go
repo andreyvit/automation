@@ -30,3 +30,10 @@ func TestShortVoiceHeader(t *testing.T) {
 		t.Fatal("changed short voice prompt")
 	}
 }
+
+func TestVoiceSkillPassthrough(t *testing.T) {
+	const msg = "$mobile-voice-message 2026-12-25T18:00+00:00\n\n<voice_context>Previous answer interrupted near ⟦interrupted⟧</voice_context>\nПривет 👋\n  "
+	if compactHeader(msg, func() bool { t.Fatal("unexpected skill lookup"); return true }) != msg {
+		t.Fatal("changed voice prompt")
+	}
+}
