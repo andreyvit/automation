@@ -3,13 +3,49 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-/// Only the oriented, downsampled pixels survive the picker callback.
+/// Keep pixels for preparation, never the original file or its metadata.
 enum PhotoAttachment {
     enum Failure: Error { case unreadable, tooLarge }
     static let workingEdge = 3072
     static let sendEdge = 2048
     static let byteLimit = 4 * 1024 * 1024
     static let full = CGRect(x: 0, y: 0, width: 1, height: 1)
+
+    enum Selection: Sendable {
+        case camera(CGImage, orientation: CGImagePropertyOrientation)
+        case library(CGImage, crop: CGRect)
+
+        @MainActor @discardableResult
+        func handoff(botID: String, routeID: String?,
+                     enqueue: @escaping @MainActor (Data, String, String?) async throws -> Void,
+                     finished: @escaping @MainActor (String?) -> Void) -> Task<Void, Never> {
+            Task {
+                let data: Data
+                do {
+                    data = try await Task.detached(priority: .userInitiated) { try jpeg() }.value
+                } catch {
+                    finished("Couldn’t prepare the photo. Please try again.")
+                    return
+                }
+                do {
+                    try await enqueue(data, botID, routeID)
+                    finished(nil)
+                } catch {
+                    finished("Couldn’t queue the photo. Please try again.")
+                }
+            }
+        }
+
+        func jpeg() throws -> Data {
+            switch self {
+            case let .camera(image, orientation):
+                let upright = try PhotoAttachment.camera(image, orientation: orientation)
+                return try PhotoAttachment.jpeg(upright, crop: full)
+            case let .library(image, crop):
+                return try PhotoAttachment.jpeg(image, crop: crop)
+            }
+        }
+    }
 
     static func library(_ url: URL) throws -> CGImage {
         let options: [CFString: Any] = [
@@ -26,7 +62,7 @@ enum PhotoAttachment {
 
     static func camera(_ image: CGImage, orientation: CGImagePropertyOrientation) throws -> CGImage {
         let input = CIImage(cgImage: image).oriented(orientation)
-        let scale = min(1, CGFloat(workingEdge) / max(input.extent.width, input.extent.height))
+        let scale = min(1, CGFloat(sendEdge) / max(input.extent.width, input.extent.height))
         let output = input.transformed(by: CGAffineTransform(scaleX: scale, y: scale), highQualityDownsample: true)
         let size = CGSize(width: max(1, output.extent.width.rounded()), height: max(1, output.extent.height.rounded()))
         guard let result = CIContext(options: [.cacheIntermediates: false])

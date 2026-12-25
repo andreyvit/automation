@@ -9,14 +9,13 @@ struct PhotoComposer: View {
     let camera: Bool
     @Environment(\.dismiss) private var dismiss
     @State private var recipient: BotProfile?
-    @State private var opened = false
+    @State private var ready = false
     @State private var presenting = false
     @State private var cancelled = false
     @State private var image: CGImage?
     @State private var crop = PhotoAttachment.full
     @State private var editing = false
-    @State private var sending = false
-    @State private var jpeg: Data?
+    @State private var submitted = false
     @State private var error: String?
 
     init(appState: AppState, camera: Bool) {
@@ -26,6 +25,52 @@ struct PhotoComposer: View {
     }
 
     var body: some View {
+        if !ready {
+            Color.clear.task { await prepare() }
+        } else if camera {
+            SystemCamera(cancel: { dismiss() }, confirm: submit)
+                .ignoresSafeArea()
+                .interactiveDismissDisabled()
+        } else {
+            library
+        }
+    }
+
+    private func prepare() async {
+        guard let original = recipient else { fail("Choose an agent first."); return }
+        if camera {
+            guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
+                fail("This device has no available camera.")
+                return
+            }
+            guard await AVCaptureDevice.requestAccess(for: .video) else {
+                fail("Allow camera access in Settings → Apps → Automation.")
+                return
+            }
+        }
+        guard !Task.isCancelled else { return }
+        let available = await appState.preparePhotoCapture()
+        guard !Task.isCancelled else { return }
+        guard available else {
+            if appState.photoError == nil { appState.reportPhotoError("Couldn’t prepare this chat for photos.") }
+            dismiss()
+            return
+        }
+        guard let selected = appState.selectedBot, selected.id == original.id,
+              original.routeId?.isEmpty != false || original.routeId == selected.routeId else {
+            fail("The selected chat changed. Open the photo picker again.")
+            return
+        }
+        guard selected.routeId?.isEmpty == false else {
+            fail("This chat isn’t ready for photos. Reconnect and try again.")
+            return
+        }
+        recipient = selected
+        presenting = !camera
+        ready = true
+    }
+
+    private var library: some View {
         NavigationStack {
             VStack(spacing: 16) {
                 if let image {
@@ -43,26 +88,22 @@ struct PhotoComposer: View {
                             editing.toggle()
                         }
                     }
-                    .disabled(sending)
-                } else if error == nil {
-                    ProgressView("Preparing photo…")
-                }
-                if let error {
+                    if !editing {
+                        Button {
+                            submit(.library(image, crop: crop))
+                        } label: {
+                            Label("Send", systemImage: "paperplane.fill")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                        .disabled(submitted)
+                    }
+                } else if let error {
                     Text(error).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                    if image == nil, recipient != nil {
-                        Button("Try Again") { Task { await openPicker() } }
-                    }
-                }
-                if image != nil, !editing {
-                    Button {
-                        send()
-                    } label: {
-                        Label(sending ? "Sending…" : "Send", systemImage: "paperplane.fill")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    .disabled(sending || recipient == nil)
+                    Button("Try Again") { self.error = nil; presenting = true }
+                } else {
+                    ProgressView("Preparing photo…")
                 }
             }
             .padding()
@@ -70,93 +111,117 @@ struct PhotoComposer: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }.disabled(sending)
+                    Button("Cancel") { dismiss() }
                 }
             }
-        }
-        .interactiveDismissDisabled(sending)
-        .onChange(of: crop) { jpeg = nil; error = nil }
-        .task {
-            // The sheet reappears while the provider may still be downloading from iCloud.
-            guard !opened else { return }
-            opened = true
-            await openPicker()
         }
         .fullScreenCover(isPresented: $presenting, onDismiss: {
             if cancelled { dismiss() }
         }) {
-            SystemPhotoPicker(camera: camera, cancel: {
-                cancelled = true
+            LibraryPicker { provider in
+                cancelled = provider == nil
                 presenting = false
-            }, picked: { load in
-                presenting = false
-                Task {
-                    do { image = try await load() }
-                    catch { self.error = "Couldn’t open this photo. Try another one." }
+                guard let provider else { return }
+                provider.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { @Sendable url, _ in
+                    // The file exists only for the duration of this callback.
+                    let result = url.flatMap { try? PhotoAttachment.library($0) }
+                    Task { @MainActor in
+                        image = result
+                        if result == nil { error = "Couldn’t open this photo. Try another one." }
+                    }
                 }
-            })
+            }
             .ignoresSafeArea()
             .interactiveDismissDisabled()
         }
     }
 
-    private func openPicker() async {
-        error = nil
-        guard recipient != nil else { error = "Choose an agent first."; return }
-        if camera {
-            guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
-                error = "This device has no available camera."
-                return
-            }
-            guard await AVCaptureDevice.requestAccess(for: .video) else {
-                error = "Allow camera access in Settings → Apps → Automation."
-                return
-            }
-        }
-        if !Task.isCancelled { presenting = true }
+    private func fail(_ message: String) {
+        dismiss()
+        appState.reportPhotoError(message)
     }
 
-    private func send() {
-        guard let image, let recipient, !sending else { return }
-        sending = true
-        error = nil
-        Task {
-            defer { sending = false }
-            do {
-                if jpeg == nil {
-                    jpeg = try await Task.detached(priority: .userInitiated) { [crop] in
-                        try PhotoAttachment.jpeg(image, crop: crop)
-                    }.value
-                }
-                guard let jpeg else { return }
-                try await appState.sendPhoto(jpeg: jpeg, botID: recipient.id)
-                dismiss()
-            } catch let failure as PhotoSendError {
-                self.error = failure.errorDescription
-            } catch {
-                self.error = jpeg == nil ? "Couldn’t prepare this photo. Try a smaller crop."
-                    : "Couldn’t confirm delivery. Tap Send to retry."
-            }
+    private func submit(_ selection: PhotoAttachment.Selection?) {
+        guard !submitted, let recipient else { return }
+        submitted = true
+        guard let selection else { fail("Couldn’t read the camera photo. Try again."); return }
+        appState.acceptPhoto(selection, botID: recipient.id, routeID: recipient.routeId)
+        dismiss()
+    }
+}
+
+private extension AppState {
+    // The app owns the work after confirmation. Dismissing the picker must not cancel it.
+    func acceptPhoto(_ selection: PhotoAttachment.Selection, botID: String, routeID: String?) {
+        let background = PhotoPreparationTime()
+        selection.handoff(botID: botID, routeID: routeID) { [self] jpeg, botID, routeID in
+            try await sendPhoto(jpeg: jpeg, botID: botID, routeID: routeID)
+        } finished: { [self] message in
+            if let message { reportPhotoError(message) }
+            background.end()
         }
     }
 }
 
-private struct SystemPhotoPicker: UIViewControllerRepresentable {
-    let camera: Bool
+/// Give encoding and the local write time to finish if the phone locks after Use Photo.
+@MainActor
+private final class PhotoPreparationTime {
+    private var id = UIBackgroundTaskIdentifier.invalid
+
+    init() {
+        id = UIApplication.shared.beginBackgroundTask(withName: "Queue photo") { [weak self] in
+            self?.end()
+        }
+    }
+
+    func end() {
+        guard id != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(id)
+        id = .invalid
+    }
+}
+
+private struct SystemCamera: UIViewControllerRepresentable {
     let cancel: () -> Void
-    let picked: (@escaping @MainActor () async throws -> CGImage) -> Void
+    let confirm: (PhotoAttachment.Selection?) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
-    func makeUIViewController(context: Context) -> UIViewController {
-        if camera {
-            let picker = UIImagePickerController()
-            picker.sourceType = .camera
-            picker.mediaTypes = [UTType.image.identifier]
-            picker.cameraCaptureMode = .photo
-            picker.delegate = context.coordinator
-            return picker
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let picker = UIImagePickerController()
+        picker.sourceType = .camera
+        picker.mediaTypes = [UTType.image.identifier]
+        picker.cameraCaptureMode = .photo
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ controller: UIImagePickerController, context: Context) {}
+
+    @MainActor
+    final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+        let picker: SystemCamera
+        init(_ picker: SystemCamera) { self.picker = picker }
+
+        func imagePickerControllerDidCancel(_ controller: UIImagePickerController) { picker.cancel() }
+
+        func imagePickerController(_ controller: UIImagePickerController,
+                                   didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+            guard let photo = info[.originalImage] as? UIImage, let pixels = photo.cgImage else {
+                picker.confirm(nil)
+                return
+            }
+            picker.confirm(.camera(pixels, orientation: CGImagePropertyOrientation(photo.imageOrientation)))
         }
+    }
+}
+
+private struct LibraryPicker: UIViewControllerRepresentable {
+    let picked: (NSItemProvider?) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIViewController(context: Context) -> PHPickerViewController {
         var config = PHPickerConfiguration()
         config.filter = .images
         config.selectionLimit = 1
@@ -166,43 +231,15 @@ private struct SystemPhotoPicker: UIViewControllerRepresentable {
         return picker
     }
 
-    func updateUIViewController(_ controller: UIViewController, context: Context) {}
+    func updateUIViewController(_ controller: PHPickerViewController, context: Context) {}
 
     @MainActor
-    final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate, PHPickerViewControllerDelegate {
-        let picker: SystemPhotoPicker
-        init(_ picker: SystemPhotoPicker) { self.picker = picker }
-
-        func imagePickerControllerDidCancel(_ controller: UIImagePickerController) { picker.cancel() }
-
-        func imagePickerController(_ controller: UIImagePickerController,
-                                   didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
-            guard let photo = info[.originalImage] as? UIImage, let pixels = photo.cgImage else {
-                picker.picked { throw PhotoAttachment.Failure.unreadable }
-                return
-            }
-            let orientation = CGImagePropertyOrientation(photo.imageOrientation)
-            picker.picked {
-                try await Task.detached(priority: .userInitiated) {
-                    try PhotoAttachment.camera(pixels, orientation: orientation)
-                }.value
-            }
-        }
+    final class Coordinator: NSObject, PHPickerViewControllerDelegate {
+        let picker: LibraryPicker
+        init(_ picker: LibraryPicker) { self.picker = picker }
 
         func picker(_ controller: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
-            guard let provider = results.first?.itemProvider else { picker.cancel(); return }
-            picker.picked {
-                try await withCheckedThrowingContinuation { continuation in
-                    // The file only exists for the duration of this callback.
-                    provider.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { url, _ in
-                        guard let url else {
-                            continuation.resume(throwing: PhotoAttachment.Failure.unreadable)
-                            return
-                        }
-                        continuation.resume(with: Result { try PhotoAttachment.library(url) })
-                    }
-                }
-            }
+            picker.picked(results.first?.itemProvider)
         }
     }
 }

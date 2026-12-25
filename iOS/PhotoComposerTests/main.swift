@@ -62,11 +62,19 @@ for raw in 1...8 {
     }
 }
 
-let working = try PhotoAttachment.camera(fixture(4032, 3024), orientation: .right)
+let large = fixture(4032, 3024)
+let camera = PhotoAttachment.Selection.camera(large, orientation: .right)
+let uncropped = decode(try camera.jpeg())
+precondition(uncropped.width == 1536 && uncropped.height == 2048 && corners(uncropped) == expected[5])
+let source = CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil)!
+CGImageDestinationAddImage(source, large, [kCGImagePropertyOrientation: 6] as CFDictionary)
+precondition(CGImageDestinationFinalize(source))
+let working = try PhotoAttachment.library(url)
 precondition(working.width == 2304 && working.height == 3072)
 let full = decode(try PhotoAttachment.jpeg(working, crop: PhotoAttachment.full))
 precondition(full.width == 1536 && full.height == 2048)
-let detail = decode(try PhotoAttachment.jpeg(working, crop: CGRect(x: 0, y: 0, width: 0.5, height: 0.5)))
+let selected = PhotoAttachment.Selection.library(working, crop: CGRect(x: 0, y: 0, width: 0.5, height: 0.5))
+let detail = decode(try selected.jpeg())
 precondition(detail.width == 1152 && detail.height == 1536)
 let noise = canvas(2048, 2048)
 arc4random_buf(noise.data!, noise.bytesPerRow * noise.height)
@@ -75,3 +83,36 @@ _ = decode(noisy)
 try Data("invalid".utf8).write(to: url)
 precondition((try? PhotoAttachment.library(url)) == nil)
 print("Verified camera and library orientations, crops, metadata removal, dimensions, invalid data and JPEG size (noise: \(noisy.count) bytes)")
+
+// The caller returns before encoding and can change chats without retargeting the work.
+var bot = "first", route = "original"
+var enqueued = 0, completions = 0
+let pending = selected.handoff(botID: bot, routeID: route) { data, id, destination in
+    precondition(bot == "other" && id == "first" && destination == "original")
+    precondition(decode(data).width == 1152)
+    enqueued += 1
+} finished: { message in
+    precondition(message == nil)
+    completions += 1
+}
+precondition(enqueued == 0 && completions == 0)
+bot = "other"
+route = "replacement"
+await pending.value
+precondition(enqueued == 1 && completions == 1)
+let invalid = PhotoAttachment.Selection.library(original, crop: .zero)
+await invalid.handoff(botID: bot, routeID: nil) { _, _, _ in
+    fatalError("Invalid selection reached the outbox")
+} finished: { message in
+    precondition(message != nil)
+    completions += 1
+}.value
+await PhotoAttachment.Selection.camera(original, orientation: .up).handoff(botID: bot, routeID: nil) { _, _, destination in
+    precondition(destination == nil)
+    throw CocoaError(.fileWriteUnknown)
+} finished: { message in
+    precondition(message != nil)
+    completions += 1
+}.value
+precondition(completions == 3)
+print("Verified asynchronous handoff, frozen recipient, preparation failure and enqueue failure")
