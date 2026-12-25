@@ -76,7 +76,7 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSCameraUsageDescription</key>
-	<string>Automation Mobile uses the camera to scan setup bundle and T3 pairing QR codes.</string>
+	<string>Take photos to preview and send to an agent, or scan setup and T3 pairing QR codes.</string>
 	<key>NSHealthShareUsageDescription</key>
 	<string>Automation Mobile reads Apple Health metrics to export daily summaries to your Automation Server.</string>
 	<key>NSPhotoLibraryUsageDescription</key>

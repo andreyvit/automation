@@ -1,0 +1,71 @@
+import CoreImage
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+
+/// Only the oriented, downsampled pixels survive the picker callback.
+enum PhotoAttachment {
+    enum Failure: Error { case unreadable, tooLarge }
+    static let workingEdge = 3072
+    static let sendEdge = 2048
+    static let byteLimit = 4 * 1024 * 1024
+    static let full = CGRect(x: 0, y: 0, width: 1, height: 1)
+
+    static func library(_ url: URL) throws -> CGImage {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: workingEdge,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        else { throw Failure.unreadable }
+        return image
+    }
+
+    static func camera(_ image: CGImage, orientation: CGImagePropertyOrientation) throws -> CGImage {
+        let input = CIImage(cgImage: image).oriented(orientation)
+        let scale = min(1, CGFloat(workingEdge) / max(input.extent.width, input.extent.height))
+        let output = input.transformed(by: CGAffineTransform(scaleX: scale, y: scale), highQualityDownsample: true)
+        let size = CGSize(width: max(1, output.extent.width.rounded()), height: max(1, output.extent.height.rounded()))
+        guard let result = CIContext(options: [.cacheIntermediates: false])
+            .createCGImage(output, from: CGRect(origin: .zero, size: size), format: .RGBA8,
+                           colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
+        else { throw Failure.unreadable }
+        return result
+    }
+
+    static func jpeg(_ image: CGImage, crop: CGRect) throws -> Data {
+        let rect = crop.intersection(full).applying(CGAffineTransform(scaleX: CGFloat(image.width),
+                                                                      y: CGFloat(image.height))).integral
+        guard !rect.isEmpty, let pixels = image.cropping(to: rect) else { throw Failure.unreadable }
+        // Redraw into fresh sRGB pixels. Never forward the source container, EXIF, GPS or thumbnail.
+        for edge in [sendEdge, 1600, 1280] {
+            let scale = min(1, CGFloat(edge) / CGFloat(max(pixels.width, pixels.height)))
+            let width = max(1, Int((CGFloat(pixels.width) * scale).rounded()))
+            let height = max(1, Int((CGFloat(pixels.height) * scale).rounded()))
+            guard let canvas = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                         bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                         bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+            else { throw Failure.unreadable }
+            let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+            canvas.setFillColor(gray: 1, alpha: 1)
+            canvas.fill(bounds)
+            canvas.interpolationQuality = .high
+            canvas.draw(pixels, in: bounds)
+            guard let rendered = canvas.makeImage() else { throw Failure.unreadable }
+            for quality in [0.88, 0.8] {
+                let bytes = NSMutableData()
+                guard let destination = CGImageDestinationCreateWithData(bytes, UTType.jpeg.identifier as CFString, 1, nil)
+                else { throw Failure.unreadable }
+                CGImageDestinationAddImage(destination, rendered, [
+                    kCGImageDestinationLossyCompressionQuality: quality
+                ] as CFDictionary)
+                guard CGImageDestinationFinalize(destination) else { throw Failure.unreadable }
+                if bytes.length <= byteLimit { return bytes as Data }
+            }
+        }
+        throw Failure.tooLarge
+    }
+}
