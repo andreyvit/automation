@@ -141,10 +141,11 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	userID := bridge.HistoryID(thread, bridge.CommandKey("mobile:"+key))
 	if rec.FollowID != "" {
 		key = rec.FollowID
 	}
-	reply(w, 200, map[string]any{"runId": key, "queued": rec.FollowID == ""})
+	reply(w, 200, map[string]any{"userMessageId": userID, "runId": key, "queued": rec.FollowID == ""})
 }
 
 type event struct {
@@ -165,7 +166,7 @@ func terminal(result bridge.Result, rec receipt) event {
 	switch result.Status {
 	case "completed":
 		if result.Navigation != nil || result.Text != "" || result.OpenURL != "" {
-			return event{Navigation: result.Navigation, Type: "completed", Text: result.Text, OpenURL: result.OpenURL}
+			return event{MessageID: bridge.HistoryID(rec.Thread, result.MessageID), Navigation: result.Navigation, Type: "completed", Text: result.Text, OpenURL: result.OpenURL}
 		}
 		return event{Type: "failed", Text: "No answer is available for this run."}
 	case "needs_input":
@@ -216,7 +217,7 @@ func (a *API) stream(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		result, err := a.client.Wait(ctx, rec.Thread, rec.Run, func(id, text string) {
 			select {
-			case updates <- event{Type: "progress", MessageID: id, Text: text}:
+			case updates <- event{Type: "progress", MessageID: bridge.HistoryID(rec.Thread, id), Text: text}:
 			case <-ctx.Done():
 			}
 		})
@@ -293,5 +294,5 @@ func (a *API) history(w http.ResponseWriter, r *http.Request) {
 		fail(w, 401, "invalid_token")
 		return
 	}
-	reply(w, 200, map[string]any{"messages": msgs})
+	reply(w, 200, map[string]any{"messages": scopedHistory(msgs, device, r.PathValue("bot"), target)})
 }

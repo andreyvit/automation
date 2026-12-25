@@ -37,6 +37,9 @@ type fixture struct {
 	renewals, uploads, version atomic.Int32
 	expire, deny, changeHost   atomic.Bool
 	rpc                        func(*wire)
+	bounded                    atomic.Pointer[projection]
+	boundedSequence            atomic.Int64
+	boundedReads               atomic.Int32
 }
 
 func setup(t *testing.T, rpc func(*wire)) *fixture {
@@ -182,6 +185,10 @@ func (f *fixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			wire.expect("Ping")
 			wire.send(object{"_tag": "Pong"})
 		}
+	case "/api/orchestration/threads/t/bounded":
+		f.verify(r, r.Header.Get("DPoP"), "fixture-access")
+		f.boundedReads.Add(1)
+		send(object{"projection": f.bounded.Load(), "snapshotSequence": f.boundedSequence.Load()})
 	case "/api/attachments/upload/slot.signature":
 		b, err := io.ReadAll(r.Body)
 		if err != nil || !bytes.Equal(b, []byte{0, 1, 2}) || r.Method != "POST" || r.Header.Get("Authorization") != "" || r.Header.Get("DPoP") != "" {

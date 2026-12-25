@@ -3,7 +3,6 @@ package t3
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"fmt"
 	"regexp"
 	"strings"
@@ -61,7 +60,7 @@ func (c *Client) Submit(ctx context.Context, msg bridge.Message) (string, error)
 	}
 	defer ws.CloseNow()
 	// Keep chat identifiers out of the thread and T3 command logs.
-	key := fmt.Sprintf("automation-%x", sha256.Sum256([]byte(msg.ID)))
+	key := bridge.CommandKey(msg.ID)
 	lookup := func() (string, error) {
 		fields := []string{"runs"}
 		if msg.Steer {

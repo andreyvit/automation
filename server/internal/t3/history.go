@@ -2,7 +2,6 @@ package t3
 
 import (
 	"context"
-	"crypto/sha256"
 	"fmt"
 	"net/url"
 	"sort"
@@ -20,16 +19,23 @@ type transcriptMessage struct {
 }
 
 func (c *Client) History(ctx context.Context, thread string) ([]bridge.HistoryMessage, error) {
-	ws, err := c.connect(ctx)
+	env, err := c.environment(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer ws.CloseNow()
-	records, err := ws.projection(ctx, thread, "runs")
-	if err != nil {
-		return nil, err
-	}
-	s, err := c.credentials(ctx, ws.environment, "")
+	return c.readHistory(ctx, thread, env, &historyWindow{})
+}
+
+type historyWindow struct {
+	SnapshotSequence int64
+	Projection       projection
+	HistoryCursor    string
+}
+
+// A subscription's first snapshot defines the baseline. Page from its cursor
+// so a later answer cannot race into that baseline during a slow fetch.
+func (c *Client) readHistory(ctx context.Context, thread, env string, snap *historyWindow) ([]bridge.HistoryMessage, error) {
+	s, err := c.credentials(ctx, env, "")
 	if err != nil {
 		return nil, err
 	}
@@ -41,19 +47,39 @@ func (c *Client) History(ctx context.Context, thread string) ([]bridge.HistoryMe
 		}
 		return c.request(ctx, "GET", base+path+query, nil, "", proof, s.Token, out)
 	}
-	var snap struct {
-		Projection    projection
-		HistoryCursor string
-	}
-	if err := read("/bounded", "", &snap); err != nil {
-		return nil, fmt.Errorf("snapshot: %w", err)
+	if snap.Projection.Thread.ID == "" {
+		if err := read("/bounded", "", snap); err != nil {
+			return nil, fmt.Errorf("snapshot: %w", err)
+		}
 	}
 	p := snap.Projection
 	if p.Thread.ID != thread {
 		return nil, ErrProtocol
 	}
-	p.Runs = records.Runs
 	cursor := snap.HistoryCursor
+	// T3 retains runs for the current window only. Fetch statuses for older
+	// pages only when we actually need to page past that window.
+	if cursor != "" && len(p.history()) < 20 {
+		ws, err := c.connect(ctx)
+		if err != nil {
+			return nil, err
+		}
+		records, err := ws.projection(ctx, thread, "runs")
+		ws.CloseNow()
+		if err != nil {
+			return nil, err
+		}
+		// Preserve snapshot statuses for runs still active at subscription time.
+		known := map[string]bool{}
+		for _, r := range p.Runs {
+			known[r.ID] = true
+		}
+		for _, r := range records.Runs {
+			if !known[r.ID] {
+				p.Runs = append(p.Runs, r)
+			}
+		}
+	}
 	// A single page can contain only scheduled work. Bound the total reads
 	// and never turn a reconnect into a full transcript download.
 	for n := 0; n < 6 && cursor != "" && len(p.history()) < 20; n++ {
@@ -87,38 +113,99 @@ func stripVoice(text string) string {
 	return strings.TrimSpace(body)
 }
 
+func (m transcriptMessage) wake() bool {
+	return m.Notification != nil || m.DelegatedCompletion != nil || strings.HasPrefix(strings.TrimSpace(m.Text), "Automation Server event\n")
+}
+
+func (m transcriptMessage) human() bool {
+	return m.CreatedBy == "user" && m.ScheduledTaskID == "" && m.SenderThreadID == "" && m.LinkedSender == nil && !m.WorkflowScript && m.IdleCompaction == nil && !m.wake() && !strings.EqualFold(strings.TrimSpace(m.Text), "/compact")
+}
+
 func (p projection) history() []bridge.HistoryMessage {
-	// Message records carry the author and timestamp. Turn items distinguish a
-	// final answer from provider commentary and asynchronous notifications.
-	humanRuns := map[string]bool{}
-	human := map[string]bool{}
-	finals := map[string]turnItem{}
+	// Wake prompts are private, but their assistant replies belong in chat.
+	inputs := map[string]bool{}
+	runs := map[string]bool{}
+	runFor := map[string]string{}
+	visible := map[string]bool{}
 	for _, m := range p.Messages {
-		if m.ThreadID == p.Thread.ID && m.Role == "user" && m.CreatedBy == "user" && m.ScheduledTaskID == "" && m.SenderThreadID == "" && m.LinkedSender == nil && m.Notification == nil && !m.WorkflowScript && m.IdleCompaction == nil && m.DelegatedCompletion == nil {
-			human[m.ID] = true
+		if m.ThreadID != p.Thread.ID {
+			continue
+		}
+		if m.Role == "user" && (m.human() || m.wake()) {
+			inputs[m.ID] = true
 			if m.RunID != "" {
-				humanRuns[m.RunID] = true
+				runs[m.RunID] = true
 			}
+		}
+		if m.Role == "assistant" && !m.Streaming && !m.CreatedAt.IsZero() && strings.TrimSpace(m.Text) != "" {
+			visible[m.ID] = true
 		}
 	}
 	for _, i := range p.TurnItems {
-		if i.ThreadID != p.Thread.ID || i.RunID == "" || i.MessageID == "" || i.Type != "assistant_message" || i.Streaming || i.ParentItemID != "" || i.Status != "completed" || i.Delivery == "async" || i.Phase != "" && i.Phase != "final_answer" {
+		if i.ThreadID != p.Thread.ID {
 			continue
 		}
-		prior := finals[i.RunID]
-		if prior.MessageID == "" || i.Phase == "final_answer" && prior.Phase == "" || i.Phase == prior.Phase && i.Ordinal > prior.Ordinal {
-			finals[i.RunID] = i
+		if i.Type == "notification" {
+			runs[i.RunID] = true
+		}
+		if i.Type == "user_message" {
+			runFor[i.MessageID] = i.RunID
 		}
 	}
-	answers := map[string]string{}
+	eligible := map[string]string{}
 	for _, r := range p.Runs {
-		if r.ThreadID == p.Thread.ID && r.Status == "completed" && (human[r.UserMessageID] || humanRuns[r.ID]) {
-			best := finals[r.ID]
-			answers[best.MessageID] = ""
-			if combined := mobileAnswer(p.TurnItems, best); combined != best.Text {
-				answers[best.MessageID] = combined
+		if r.ThreadID != p.Thread.ID {
+			continue
+		}
+		if r.UserMessageID != "" {
+			if r.Status == "queued" && r.SteerWhenReadyRunID != "" {
+				runFor[r.UserMessageID] = r.SteerWhenReadyRunID
+			} else if runFor[r.UserMessageID] == "" {
+				runFor[r.UserMessageID] = r.ID
 			}
 		}
+		if r.Status != "rolled_back" && (inputs[r.UserMessageID] || runs[r.ID]) {
+			eligible[r.ID] = r.Status
+		}
+	}
+	// Explicit finals are independent, even if a wake reused an earlier run.
+	// Like Wait, hold only the best pending answer. Superseded unphased
+	// messages are progress and retain their own IDs.
+	answers := map[string]string{}
+	best := map[string]turnItem{}
+	for _, i := range p.TurnItems {
+		if i.ThreadID != p.Thread.ID || eligible[i.RunID] == "" || i.RunID == "" || i.MessageID == "" || i.Type != "assistant_message" || i.Streaming || i.ParentItemID != "" || i.Status != "completed" {
+			continue
+		}
+		if i.Phase == "commentary" || i.Phase == "partial_answer" || i.Delivery == "async" {
+			answers[i.MessageID] = i.RunID
+			continue
+		}
+		if i.Phase == "" || (i.Phase == "final_answer" && eligible[i.RunID] == "completed") {
+			answers[i.MessageID] = i.RunID
+		}
+		if i.replaces(best[i.RunID]) {
+			best[i.RunID] = i
+		}
+	}
+	combined := map[string]string{}
+	for _, i := range best {
+		if eligible[i.RunID] != "completed" {
+			delete(answers, i.MessageID)
+			continue
+		}
+		if i.Phase != "final_answer" || !screenOnly(strings.TrimSpace(i.Text)) {
+			continue
+		}
+		// Older item bodies can survive after their transcript records drop out.
+		// Only fold those missing bodies into the display-only tail.
+		var missing []turnItem
+		for _, prior := range p.TurnItems {
+			if !visible[prior.MessageID] {
+				missing = append(missing, prior)
+			}
+		}
+		combined[i.MessageID] = mobileAnswer(missing, i)
 	}
 	sort.SliceStable(p.Messages, func(i, j int) bool { return p.Messages[i].CreatedAt.Before(p.Messages[j].CreatedAt) })
 	seen := map[string]bool{}
@@ -128,12 +215,13 @@ func (p projection) history() []bridge.HistoryMessage {
 			continue
 		}
 		text := strings.TrimSpace(m.Text)
-		answer, isAnswer := answers[m.ID]
+		runID, isAnswer := answers[m.ID]
 		switch {
-		case m.Role == "user" && human[m.ID]:
+		case m.Role == "user" && m.human():
+			runID = runFor[m.ID]
 			text = stripVoice(text)
 		case m.Role == "assistant" && isAnswer:
-			if answer != "" {
+			if answer := combined[m.ID]; answer != "" {
 				text = strings.TrimSpace(answer)
 			}
 		default:
@@ -143,8 +231,11 @@ func (p projection) history() []bridge.HistoryMessage {
 			continue
 		}
 		seen[m.ID] = true
-		id := fmt.Sprintf("%x", sha256.Sum256([]byte(m.ThreadID+"\x00"+m.ID)))
-		out = append(out, bridge.HistoryMessage{ID: id, Role: m.Role, Text: text, CreatedAt: m.CreatedAt.UTC().Format(time.RFC3339Nano)})
+		if runID == "" {
+			runID = m.RunID
+		}
+		id := bridge.HistoryID(m.ThreadID, m.ID)
+		out = append(out, bridge.HistoryMessage{RawRunID: runID, ID: id, Role: m.Role, Text: text, CreatedAt: m.CreatedAt.UTC().Format(time.RFC3339Nano)})
 	}
 	return out[max(0, len(out)-20):]
 }
@@ -159,7 +250,14 @@ type historyItem struct {
 }
 
 func (p *projection) addHistoryItem(i historyItem) {
-	if i.ThreadID != p.Thread.ID || i.ParentItemID != "" || i.MessageID == "" || i.Streaming {
+	if i.ThreadID != p.Thread.ID || i.ParentItemID != "" || i.Streaming {
+		return
+	}
+	if i.Type == "notification" {
+		p.TurnItems = append(p.TurnItems, i.turnItem)
+		return
+	}
+	if i.MessageID == "" {
 		return
 	}
 	m := transcriptMessage{ID: i.MessageID, ThreadID: i.ThreadID, RunID: i.RunID, Text: i.Text, CreatedAt: i.StartedAt}

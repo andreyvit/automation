@@ -102,3 +102,12 @@ func (c config) destinations() (map[string]string, error) {
 	}
 	return routes, nil
 }
+
+func (d destinations) WatchHistory(ctx context.Context, target string, out chan<- bridge.HistorySnapshot) error {
+	dest := d[target]
+	reader, ok := dest.client.(bridge.HistoryWatcher)
+	if !ok {
+		return t3.ErrRejected
+	}
+	return reader.WatchHistory(ctx, dest.thread, out)
+}

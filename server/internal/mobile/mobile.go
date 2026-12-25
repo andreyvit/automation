@@ -129,6 +129,7 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/mobile/state", a.watch)
 	mux.HandleFunc("PATCH /v1/mobile/state", a.patch)
 	mux.HandleFunc("GET /v1/mobile/bots/{bot}/messages", a.history)
+	mux.HandleFunc("GET /v1/mobile/bots/{bot}/messages/live", a.liveHistory)
 	mux.HandleFunc("POST /v1/mobile/bots/{bot}/messages", a.submit)
 	mux.HandleFunc("GET /v1/mobile/bots/{bot}/runs/{run}", a.stream)
 	return mux

@@ -14,3 +14,9 @@ A completed run yields its last top-level final answer, or the last settled unph
 ## Local verification
 
 Run `go test -race ./internal/t3` from the server module. Set `T3_SOURCE` to a local T3 checkout with dependencies installed and add `-count=1` to check fixture proofs, exchange forms and RPC payloads with T3's own TypeScript verifier and schemas under Node. These tests use a loopback fixture and synthetic data. They do not start T3 or verify a deployed host.
+
+## Mobile history
+
+The phone reconciles progress and completion by message ID. A display-only final can carry the combined answer in the run stream under the last message ID. The history snapshot owns the displayed text for each ID. When earlier finals have their own rows, the last row contains only its own text.
+
+A bounded read can reach a reply before the WebSocket does. A later snapshot can repeat the same rows with new assistant IDs once the matching event arrives. Events beyond the original read's `snapshotSequence` cannot announce an already visible row.

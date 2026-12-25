@@ -1,7 +1,36 @@
 // Package bridge defines the boundary between Telegram and T3.
 package bridge
 
-import "context"
+import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"strings"
+)
+
+// CommandKey is also the ID of the user message T3 stores.
+func CommandKey(id string) string {
+	return fmt.Sprintf("automation-%x", sha256.Sum256([]byte(id)))
+}
+
+func HistoryID(target, id string) string {
+	if id == "" {
+		return ""
+	}
+	if _, thread, remote := strings.Cut(target, "#"); remote {
+		target = thread
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(target+"\x00"+id)))
+}
+
+type HistorySnapshot struct {
+	Messages        []HistoryMessage `json:"messages"`
+	NewAssistantIDs []string         `json:"newAssistantIds"`
+}
+
+type HistoryWatcher interface {
+	WatchHistory(context.Context, string, chan<- HistorySnapshot) error
+}
 
 type Photo struct {
 	Name string
@@ -16,6 +45,7 @@ type Message struct {
 	Photos []Photo
 }
 type Result struct {
+	MessageID  string
 	Navigation *Navigation
 	OpenURL    string
 	Text       string
@@ -33,6 +63,8 @@ type Client interface {
 }
 
 type HistoryMessage struct {
+	RawRunID  string `json:"-"`
+	RunID     string `json:"runId,omitempty"`
 	ID        string `json:"id"`
 	Role      string `json:"role"`
 	Text      string `json:"text"`

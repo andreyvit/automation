@@ -203,6 +203,7 @@ func (p projection) runResult(thread, id string, mobile bool) (bridge.Result, er
 				best = item
 			}
 		}
+		result.MessageID = best.MessageID
 		result.Text = best.Text
 		if mobile {
 			result.Text = mobileAnswer(p.TurnItems, best)

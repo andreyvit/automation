@@ -4,6 +4,8 @@ import (
 	"strconv"
 	"testing"
 	"time"
+
+	"github.com/andreyvit/automation/server/internal/bridge"
 )
 
 func TestHumanHistory(t *testing.T) {
@@ -34,7 +36,7 @@ func TestHumanHistory(t *testing.T) {
 		p.TurnItems = append(p.TurnItems, item)
 	}
 	out := p.history()
-	if len(out) != 20 || out[18].Text != "Hello" || out[19].Text != "final" || out[19].Role != "assistant" {
+	if len(out) != 20 || out[17].Text != "Hello" || out[18].Text != "commentary" || out[19].Text != "final" || out[19].Role != "assistant" {
 		t.Fatal(out)
 	}
 }
@@ -81,10 +83,81 @@ func TestMobileScreenOnlyWakeup(t *testing.T) {
 	if h := p.history(); len(h) != 2 || h[1].Text != want {
 		t.Fatal(h)
 	}
+	// Completed uses the last ID with combined text. In a snapshot the
+	// individual rows win, or the phone would repeat the earlier speech.
+	for _, i := range []turnItem{first, second} {
+		p.Messages = append(p.Messages, transcriptMessage{ThreadID: "t", ID: i.MessageID, Role: "assistant", CreatedAt: at.Add(time.Duration(i.Ordinal) * time.Second), Text: i.Text})
+	}
+	p.Messages[1].CreatedAt = at.Add(4 * time.Second)
+	h := p.history()
+	if len(h) != 4 || h[1].Text != "First." || h[2].Text != "Second." || h[3].Text != "<screen_only>Details</screen_only>" || h[3].ID != bridge.HistoryID("t", got.MessageID) || h[1].ID == h[2].ID || h[2].ID == h[3].ID {
+		t.Fatal(h)
+	}
 	if plain, _ := p.result("t", "r"); plain.Text != last.Text {
 		t.Fatal("changed non-mobile reply")
 	}
 	if got := mobileAnswer(p.TurnItems, second); got != "Second." {
 		t.Fatal(got)
+	}
+}
+
+func TestWakeHistory(t *testing.T) {
+	var p projection
+	p.Thread.ID = "t"
+	at := time.Now()
+	add := func(id string, m transcriptMessage) {
+		m.ID, m.RunID, m.ThreadID, m.Role, m.CreatedAt = id, id, "t", "user", at
+		p.Messages = append(p.Messages, m, transcriptMessage{ID: "a-" + id, ThreadID: "t", RunID: id, Role: "assistant", Text: id, CreatedAt: at})
+		p.Runs = append(p.Runs, run{ID: id, ThreadID: "t", UserMessageID: id, Status: "completed"})
+		p.TurnItems = append(p.TurnItems, turnItem{ThreadID: "t", RunID: id, MessageID: "a-" + id, Type: "assistant_message", Phase: "final_answer", Status: "completed"})
+	}
+	add("notification", transcriptMessage{Notification: struct{}{}, Text: "private"})
+	add("delegated", transcriptMessage{DelegatedCompletion: struct{}{}, Text: "private"})
+	add("workflow", transcriptMessage{CreatedBy: "user", WorkflowScript: true, Text: "private"})
+	add("compaction", transcriptMessage{CreatedBy: "user", Text: "/compact"})
+	add("pager", transcriptMessage{CreatedBy: "user", Text: "Automation Server event\n{}"})
+	add("nested", transcriptMessage{CreatedBy: "agent", SenderThreadID: "other", Text: "private"})
+	add("human", transcriptMessage{CreatedBy: "user", Text: "Hi"})
+	p.Runs = append(p.Runs, run{ID: "queued", ThreadID: "t", UserMessageID: "steer", Status: "queued", SteerWhenReadyRunID: "human"})
+	p.Messages = append(p.Messages, transcriptMessage{ID: "steer", ThreadID: "t", Role: "user", CreatedBy: "user", Text: "also", CreatedAt: at})
+	got := p.history()
+	if len(got) != 6 || got[0].Text != "notification" || got[1].Text != "delegated" || got[2].Text != "pager" || got[3].Text != "Hi" || got[4].Text != "human" || got[5].RawRunID != "human" {
+		t.Fatal(got)
+	}
+}
+
+func TestHistoryProgressReplay(t *testing.T) {
+	var p projection
+	p.Thread.ID = "t"
+	p.Runs = []run{{ID: "r", ThreadID: "t", UserMessageID: "u", Status: "running"}}
+	at := time.Now()
+	p.Messages = []transcriptMessage{{ThreadID: "t", ID: "u", Role: "user", CreatedBy: "user", CreatedAt: at, Text: "question"}}
+	for n, phase := range []string{"commentary", "partial_answer", "", "", "final_answer"} {
+		id := string(rune('a' + n))
+		i := turnItem{ThreadID: "t", RunID: "r", MessageID: id, Type: "assistant_message", Phase: phase, Status: "completed", Ordinal: int64(n), Text: "same"}
+		if id == "c" {
+			i.Delivery = "async"
+		}
+		p.TurnItems = append(p.TurnItems, i)
+		p.Messages = append(p.Messages, transcriptMessage{ThreadID: "t", RunID: "r", Role: "assistant", ID: id, CreatedAt: at, Text: i.Text})
+		if id == "d" && len(p.history()) != 4 {
+			t.Fatal("pending answer exposed early")
+		}
+	}
+	for _, status := range []string{"running", "completed"} {
+		p.Runs[0].Status = status
+		rows := p.history()
+		want := "abcd"
+		if status == "completed" {
+			want += "e"
+		}
+		if len(rows) != len(want)+1 {
+			t.Fatal(rows)
+		}
+		for n, id := range want {
+			if rows[n+1].ID != bridge.HistoryID("t", string(id)) {
+				t.Fatal(rows)
+			}
+		}
 	}
 }

@@ -23,7 +23,7 @@ func (f *fakeClient) Wait(_ context.Context, thread, id string, progress bridge.
 	if thread != "private-planner" || id != "hidden-run" {
 		return bridge.Result{Status: "failed"}, nil
 	}
-	return bridge.Result{Status: "completed", Text: "hello\nworld", OpenURL: "https://example.org", Link: "private-link"}, nil
+	return bridge.Result{MessageID: "last", Status: "completed", Text: "hello\nworld", OpenURL: "https://example.org", Link: "private-link"}, nil
 }
 func TestMessageRouting(t *testing.T) {
 	a := setup(t)
@@ -54,6 +54,9 @@ func TestMessageRouting(t *testing.T) {
 	if status != 200 || len(f.sent) != 1 || f.sent[0].Thread != "private-planner" || strings.Contains(data, "hidden") {
 		t.Fatal("dispatch")
 	}
+	if decode(t, data)["userMessageId"] != bridge.HistoryID("private-planner", bridge.CommandKey(f.sent[0].ID)) {
+		t.Fatal("wrong submitted id")
+	}
 	if s, x := post(body, token); s != 200 || x != data || len(f.sent) != 1 {
 		t.Fatal("duplicate dispatch")
 	}
@@ -69,7 +72,7 @@ func TestMessageRouting(t *testing.T) {
 		var heartbeat, progress, final event
 		d := json.NewDecoder(w.Body)
 		if d.Decode(&heartbeat) != nil || heartbeat != (event{Type: "progress"}) ||
-			d.Decode(&progress) != nil || progress != (event{Type: "progress", MessageID: "id-1", Text: "checking"}) || d.Decode(&final) != nil || final != (event{Type: "completed", Text: "hello\nworld"}) {
+			d.Decode(&progress) != nil || progress != (event{Type: "progress", MessageID: bridge.HistoryID("private-planner", "id-1"), Text: "checking"}) || d.Decode(&final) != nil || final != (event{MessageID: bridge.HistoryID("private-planner", "last"), Type: "completed", Text: "hello\nworld"}) {
 			t.Fatal("missing terminal")
 		}
 	}
