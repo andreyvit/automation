@@ -1071,20 +1071,35 @@ struct VoiceScreenView: View {
     }
 
     private func orbZone(height: CGFloat, compact: Bool) -> some View {
-        return VStack(spacing: compact ? 4 : 10) {
+        // Keep the stack centered in the whole tap target. Size it for both corners
+        // even when neither is visible, so their appearance never moves the label.
+        let cornerHeight: CGFloat = compact ? 44 : 48
+        let titleHeight: CGFloat = compact ? 22 : 26
+        let hintHeight: CGFloat = compact ? 18 : 21
+        let room = height - 2 * (cornerHeight + 3) - titleHeight - hintHeight
+        let spacing = min(10, max(2, (room - 30) / 2))
+        return VStack(spacing: spacing) {
             HStack {
                 Image(systemName: orbSymbolName).foregroundStyle(orbSymbolColor)
                 orbStateLabelView
-            }.font(.title2)
-            if let hint = orbSubhint { Text(hint).foregroundStyle(.secondary) }
+            }
+            .font(compact ? .headline : .title2)
+            .frame(height: titleHeight)
+            if let hint = orbSubhint {
+                Text(hint).foregroundStyle(.secondary)
+                    .font(compact ? .subheadline : .body)
+                    .frame(height: hintHeight)
+            }
             MicWaveform(meter: appState.liveAudioSession.micMeter,
                         accent: activeAccent, paused: frozenCaptureDate != nil ? !voiceState.phase.isListeningLike : isTimerPaused || !voiceState.isCapturing,
                         preview: frozenCaptureDate != nil)
-                .padding(.horizontal, 24).allowsHitTesting(false)
+                .frame(height: min(30, room - 2 * spacing))
+                .allowsHitTesting(false)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.top, (showsMicAction || !voiceState.liveDraftText.isEmpty) ? (compact ? 48 : 56) : 0)
-        .frame(height: height)
+        .lineLimit(1)
+        .minimumScaleFactor(0.5)
+        .padding(.horizontal, 24)
+        .frame(maxWidth: .infinity, minHeight: height, maxHeight: height)
         .background {
             TimelineView(.animation(minimumInterval: 1/24, paused: isOrbPaused)) { context in
                 let pulse = sin(context.date.timeIntervalSinceReferenceDate * 2.4)
@@ -1312,7 +1327,7 @@ private struct MicWaveform: View {
                     context.fill(Path(roundedRect: rect, cornerRadius: 2), with: .color(color))
                 }
             }
-            .frame(width: 160, height: 30)
+            .frame(width: 160)
             .accessibilityHidden(true)
         }
         .frame(maxWidth: 370)
