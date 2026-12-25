@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -48,7 +49,7 @@ type registration struct {
 }
 
 var registrations = []byte("mobile.push")
-var alerts = []byte("mobile.alerts")
+
 var hexToken = regexp.MustCompile("^[0-9a-f]{64,200}$")
 var bundleID = regexp.MustCompile("^[a-zA-Z0-9-]+([.][a-zA-Z0-9-]+)+$")
 
@@ -161,125 +162,214 @@ type Summary struct {
 	Results  []Result `json:"results"`
 }
 
-func (v Alert) payload() []byte {
-	if !nonempty(v.AlertID, v.BotID, v.EnvironmentID, v.ThreadID, v.Title, v.Body) || v.Level != "time-sensitive" || v.TTL < 1 || v.TTL > 86400 || len(v.AlertID) > 64 || strings.ContainsAny(v.AlertID, "\r\n\x00") {
-		return nil
-	}
-	data, _ := json.Marshal(map[string]any{
-		"aps":     map[string]any{"alert": map[string]string{"title": v.Title, "body": v.Body}, "sound": "default", "interruption-level": v.Level, "category": "URGENT_BOT_ALERT"},
-		"alertId": v.AlertID, "botId": v.BotID, "environmentId": v.EnvironmentID, "threadId": v.ThreadID, "deepLink": "automationmobile://bot/" + url.PathEscape(v.BotID) + "?alert=" + url.QueryEscape(v.AlertID),
-	})
-	if len(data) > 4096 {
-		return nil
-	}
-	return data
+func readPush(r *http.Request) ([]byte, error) {
+	return io.ReadAll(http.MaxBytesReader(nil, r.Body, 16384))
 }
 
-func (a *API) alert(w http.ResponseWriter, r *http.Request) {
-	if !a.isSender(r) {
-		if a.authenticate(w, r) != "" {
-			fail(w, 403, "forbidden")
+func (j pageJob) payload(now time.Time, loud bool, reason string) []byte {
+	alert := map[string]string{"title": j.Title, "body": j.Body}
+	aps := map[string]any{"category": "URGENT_BOT_ALERT", "interruption-level": "time-sensitive", "alert": alert}
+	obj := map[string]any{"aps": aps, "alertId": j.ID, "botId": j.BotID, "pageId": j.PageID, "level": j.Level, "deepLink": "automationmobile://bot/" + url.PathEscape(j.BotID) + "?alert=" + strings.ReplaceAll(url.QueryEscape(j.ID), "+", "%20")}
+	switch {
+	case reason != "":
+		obj["canceled"] = true
+		alert["title"] = j.Level + ": Canceled"
+		aps["mutable-content"] = 1
+		aps["content-available"] = 1
+		alert["body"] = reason
+	case loud:
+		aps["category"] = "WAKE_UP"
+		aps["mutable-content"] = 1
+		aps["content-available"] = 1
+		obj["wakeId"] = j.PageID
+		obj["wakeUntil"] = earlier(j.Until, now.Add(90*time.Second)).Unix()
+	default:
+		aps["sound"] = "default"
+		if j.escalating() {
+			alert["subtitle"] = "Alarm rings soon unless you open this"
 		}
-		return
 	}
-	var v Alert
-	raw, e := readPush(r)
-	if e != nil || json.Unmarshal(raw, &v) != nil {
-		fail(w, 422, "invalid_alert")
-		return
+	raw, _ := json.Marshal(obj)
+	// A long reason must never prevent the server from stopping retries.
+	for reason != "" && len(raw) > 4096 {
+		runes := []rune(reason)
+		reason = string(runes[:len(runes)/2])
+		alert["body"] = reason + "…"
+		raw, _ = json.Marshal(obj)
 	}
-	payload := v.payload()
-	if payload == nil {
-		fail(w, 422, "invalid_alert")
-		return
+	return raw
+}
+
+var versionWithBuild = regexp.MustCompile(`^[0-9]+(\.[0-9]+)* \(([0-9]+)\)$`)
+
+func supportsPager(version string) bool {
+	match := versionWithBuild.FindStringSubmatch(version)
+	if match == nil {
+		return false
 	}
+	build, err := strconv.Atoi(match[2])
+	return err == nil && build >= 8
+}
+
+// The request handler and the scheduler can both find the same pending
+// page. Hold push.mu through completion so the loser sees the winner’s counts.
+// Commit the reservation immediately before I/O. A crash after this point
+// leaves an uncertain outcome, never permission to repeat the gentle push.
+func (a *API) reserveInitial(j *pageJob) (bool, error) {
+	claimed := false
+	err := a.changePages(func(tx *bolt.Tx, jobs []pageJob, now time.Time) error {
+		for _, current := range jobs {
+			if current.PageID != j.PageID {
+				continue
+			}
+			*j = current
+			if !j.InitialPending {
+				return nil
+			}
+			j.InitialPending = false
+			if j.escalating() {
+				grace := time.Minute
+				if j.Level == "E2" {
+					grace = 3 * time.Minute
+				}
+				j.Next = now.Add(grace)
+			}
+			claimed = true
+			return j.save(tx)
+		}
+		s, err := j.receipt(tx)
+		j.PageStatus = s
+		return err
+	})
+	return claimed, err
+}
+
+func (a *API) dispatchPage(parent context.Context, j *pageJob, loud bool, reason string) ([]Result, error) {
 	a.push.mu.Lock()
 	defer a.push.mu.Unlock()
-	var targets []registration
-	key := []byte(v.AlertID)
-	s := Summary{ID: v.AlertID, Note: "apns_accepted_not_delivery_confirmed", Results: []Result{}}
-	// Reserve before contacting Apple. A crash leaves an unknown outcome,
-	// never permission to send the same alert again.
-	pending := false
-	err := a.db.Update(func(tx *bolt.Tx) error {
-		b, e := tx.CreateBucketIfNotExists(alerts)
-		if e != nil {
-			return e
-		}
-		if old := b.Get(key); old != nil {
-			if string(old) == "pending" {
-				pending = true
-				return nil
-			}
-			if e = json.Unmarshal(old, &s); e != nil {
-				return e
-			}
-			s.Replay = true
+	type target struct {
+		id string
+		d  registration
+	}
+	var targets []target
+	capable := false
+	err := a.db.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket(registrations)
+		if b == nil {
 			return nil
 		}
-		if d := tx.Bucket(registrations); d != nil {
-			if e = d.ForEach(func(k, raw []byte) error {
-				var reg registration
-				if err := json.Unmarshal(raw, &reg); err != nil {
-					return err
-				}
-				if reg.DeviceToken != "" {
-					targets = append(targets, reg)
-					s.Results = append(s.Results, Result{ID: string(k), Environment: reg.APNSEnvironment})
-				}
-				return nil
-			}); e != nil {
-				return e
+		return b.ForEach(func(k, raw []byte) error {
+			var d registration
+			if err := json.Unmarshal(raw, &d); err != nil {
+				return err
 			}
-		}
-		return b.Put(key, []byte("pending"))
+			if d.DeviceToken != "" {
+				if supportsPager(d.AppVersion) {
+					capable = true
+				} else if loud || reason != "" {
+					return nil
+				}
+				targets = append(targets, target{string(k), d})
+			}
+			return nil
+		})
 	})
 	if err != nil {
-		fail(w, 500, "storage_error")
-		return
+		return nil, err
 	}
-	if pending {
-		fail(w, 503, "dispatch_outcome_unknown")
-		return
-	}
-	if s.Replay {
-		reply(w, 200, s)
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-	defer cancel()
-	for i, d := range targets {
-		result := a.push.send(ctx, d, v, payload)
-		result.ID = s.Results[i].ID
-		result.Environment = d.APNSEnvironment
-		s.Results[i] = result
-		if result.Status == "accepted_by_apns" {
-			s.Accepted++
-		} else {
-			s.Failed++
+	if !loud && reason == "" {
+		if err := parent.Err(); err != nil {
+			return nil, err
+		}
+		claimed, err := a.reserveInitial(j)
+		if err != nil || !claimed {
+			return []Result{}, err
 		}
 	}
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	defer cancel()
+	results := []Result{}
+	for _, t := range targets {
+		if ctx.Err() != nil || a.push.send == nil {
+			break
+		}
+		// Ack and cancel commit independently of slow APNs calls. Recheck
+		// after acquiring push.mu and between devices.
+		if reason == "" {
+			var s PageStatus
+			if err := a.db.View(func(tx *bolt.Tx) error {
+				var err error
+				s, err = loadStatus(tx, j.ID)
+				return err
+			}); err != nil {
+				return nil, err
+			}
+			if s.PageID != j.PageID || s.State != "active" {
+				break
+			}
+		}
+		now := a.now().UTC()
+		ttl := int((j.Until.Sub(now) + time.Second - 1) / time.Second)
+		if loud {
+			ttl = min(40, ttl)
+		}
+		if reason != "" {
+			ttl = 90
+		}
+		if ttl < 1 {
+			break
+		}
+		v := Alert{AlertID: j.PageID, TTL: ttl}
+		display := *j
+		if !supportsPager(t.d.AppVersion) {
+			display.Busy = true
+		}
+		res := a.push.send(ctx, t.d, v, display.payload(now, loud, reason))
+		res.ID = t.id
+		res.Environment = t.d.APNSEnvironment
+		results = append(results, res)
+	}
 	err = a.db.Update(func(tx *bolt.Tx) error {
-		for _, res := range s.Results {
+		s, err := j.receipt(tx)
+		if err != nil {
+			return err
+		}
+		for _, res := range results {
 			if res.Status == "unregistered_token" {
 				if err := deactivate(tx.Bucket(registrations), res.ID); err != nil {
 					return err
 				}
 			}
+			if res.Status == "accepted_by_apns" {
+				s.Accepted++
+			} else {
+				s.Failed++
+			}
 		}
-		raw, _ := json.Marshal(s)
-		return tx.Bucket(alerts).Put(key, raw)
+		if reason != "" {
+			return nil
+		}
+		s.NoCapableDevice = s.Level != "W" && !capable
+		if len(results) > 0 {
+			s.Attempts++
+		}
+		j.PageStatus = s
+		if s.State == "active" {
+			var current pageJob
+			if err := json.Unmarshal(tx.Bucket(activePages).Get([]byte(j.ID)), &current); err != nil {
+				return err
+			}
+			current.PageStatus = s
+			return current.save(tx)
+		}
+		latest, err := loadStatus(tx, j.ID)
+		if err != nil {
+			return err
+		}
+		if latest.PageID != s.PageID {
+			return pagePut(tx, pageStatuses, s.ID+"\x00"+s.Level, s)
+		}
+		return saveStatus(tx, s)
 	})
-	if err != nil {
-		fail(w, 500, "storage_error")
-		return
-	}
-	if len(targets) == 0 {
-		reply(w, 200, s)
-	} else {
-		reply(w, 202, s)
-	}
-}
-func readPush(r *http.Request) ([]byte, error) {
-	return io.ReadAll(http.MaxBytesReader(nil, r.Body, 16384))
+	return results, err
 }

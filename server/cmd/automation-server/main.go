@@ -286,6 +286,7 @@ func serve(parent context.Context, service *bot.Service, h http.Handler, token s
 		context.AfterFunc(ctx, func() { photos.Close() })
 		wg.Go(func() { result <- phone.ServePhotos(photos) })
 		wg.Go(func() { phone.ServeWake(ctx) })
+		wg.Go(func() { phone.ServePageEvents(ctx) })
 		mobileServer := &http.Server{Handler: phone.Handler(), ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: time.Minute}
 		defer mobileServer.Close()
 		wg.Go(func() { result <- mobileServer.Serve(listener) })

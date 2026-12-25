@@ -1,0 +1,17 @@
+{
+  "aps": {
+    "alert": {
+      "title": "E1: Fixture",
+      "body": "Review the test.",
+      "subtitle": "Alarm rings soon unless you open this"
+    },
+    "category": "URGENT_BOT_ALERT",
+    "interruption-level": "time-sensitive",
+    "sound": "default"
+  },
+  "alertId": "fixture-e1",
+  "botId": "chief",
+  "pageId": "abcdef0123456789abcdef0123456789",
+  "level": "E1",
+  "deepLink": "automationmobile://bot/chief?alert=fixture-e1"
+}

@@ -67,7 +67,7 @@ func TestUrgent(t *testing.T) {
 		b, _ := io.ReadAll(r.Body)
 		obj := decode(t, string(b))
 		aps := obj["aps"].(map[string]any)
-		if aps["category"] != "URGENT_BOT_ALERT" || aps["interruption-level"] != "time-sensitive" || obj["deepLink"] != "automationmobile://bot/planner?alert="+r.Header.Get("apns-collapse-id") || r.URL.Host != "api.sandbox.push.apple.com" || r.Header.Get("apns-priority") != "10" || r.Header.Get("apns-topic") != "com.tarantsov.automation.mobile" || !strings.HasPrefix(r.Header.Get("Authorization"), "bearer ") {
+		if aps["category"] != "URGENT_BOT_ALERT" || aps["interruption-level"] != "time-sensitive" || obj["deepLink"] != "automationmobile://bot/planner?alert="+obj["alertId"].(string) || obj["pageId"] != r.Header.Get("apns-collapse-id") || obj["level"] != "W" || obj["threadId"] != nil || obj["environmentId"] != nil || r.URL.Host != "api.sandbox.push.apple.com" || r.Header.Get("apns-priority") != "10" || r.Header.Get("apns-topic") != "com.tarantsov.automation.mobile" || !strings.HasPrefix(r.Header.Get("Authorization"), "bearer ") {
 			t.Fatal("invalid APNs request")
 		}
 		status := 200

@@ -1,0 +1,16 @@
+{
+  "aps": {
+    "alert": {
+      "title": "W: Fixture",
+      "body": "By 10:00, review the test."
+    },
+    "category": "URGENT_BOT_ALERT",
+    "interruption-level": "time-sensitive",
+    "sound": "default"
+  },
+  "alertId": "fixture-w",
+  "botId": "chief",
+  "pageId": "0123456789abcdef0123456789abcdef",
+  "level": "W",
+  "deepLink": "automationmobile://bot/chief?alert=fixture-w"
+}
