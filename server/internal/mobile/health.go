@@ -33,10 +33,13 @@ var healthUnits = map[string]string{
 	"apple_stand_hour":                  "count",
 	"apple_stand_time":                  "min",
 	"blood_oxygen_saturation":           "%",
+	"blood_pressure":                    "mmHg",
 	"breathing_disturbances":            "count",
+	"cardio_recovery":                   "count/min",
 	"flights_climbed":                   "count",
 	"heart_rate":                        "count/min",
 	"heart_rate_variability":            "ms",
+	"mindful_minutes":                   "min",
 	"resting_heart_rate":                "count/min",
 	"running_cadence":                   "count/min",
 	"running_ground_contact_time":       "ms",
@@ -47,6 +50,7 @@ var healthUnits = map[string]string{
 	"sleep_analysis":                    "hr",
 	"step_count":                        "count",
 	"time_in_daylight":                  "min",
+	"vo2_max":                           "ml/(kg·min)",
 	"walking_asymmetry_percentage":      "%",
 	"walking_double_support_percentage": "%",
 	"walking_heart_rate_average":        "count/min",
@@ -77,6 +81,7 @@ func (d *healthDay) valid(day string) bool {
 			Data        []struct {
 				Date, Source                   string
 				Qty, Min, Avg, Max, TotalSleep *float64
+				Systolic, Diastolic            *float64
 				SleepStart, SleepEnd           string
 			}
 		}
@@ -88,6 +93,10 @@ func (d *healthDay) valid(day string) bool {
 				return false
 			}
 			switch m.Name {
+			case "blood_pressure":
+				if row.Systolic == nil || row.Diastolic == nil || row.Qty != nil {
+					return false
+				}
 			case "heart_rate":
 				if row.Min == nil || row.Avg == nil || row.Max == nil {
 					return false

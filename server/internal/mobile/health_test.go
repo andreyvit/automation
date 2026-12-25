@@ -229,3 +229,61 @@ func TestHealthDaySizeLimit(t *testing.T) {
 		t.Fatal("rejected upload changed stored day", err)
 	}
 }
+
+func TestHealthArchiveMetrics(t *testing.T) {
+	a := setup(t)
+	a.Mint()
+	token, _, _, _ := a.redeem(a.code, "one")
+	put := func(body string, want int) {
+		t.Helper()
+		if w := request(a, "PUT", healthURL, body, token); w.Code != want {
+			t.Fatalf("got %d, want %d", w.Code, want)
+		}
+	}
+	legacy := fixture(t, "health-day-2026-06-15")
+	put(legacy, 200)
+	const snapshot = `{
+		"schemaVersion":1,"day":"2026-06-15","timeZone":"America/Los_Angeles",
+		"exportedAt":"2026-06-16T07:10:05Z","queriedThrough":"2026-06-16T07:10:00Z","dayComplete":true,
+		"metricLastSampleAt":{
+			"vo2_max":"2026-06-15T15:00:00Z","mindful_minutes":"2026-06-15T15:00:00Z",
+			"cardio_recovery":"2026-06-15T15:00:00Z","blood_pressure":"2026-06-15T15:01:00Z"
+		},
+		"data":{"metrics":[
+			{"name":"vo2_max","units":"ml/(kg·min)","data":[{"date":"2026-06-15 08:00:00 -0700","qty":45.5,"source":"Test"}]},
+			{"name":"mindful_minutes","units":"min","data":[{"date":"2026-06-15 08:00:00 -0700","qty":2.5,"source":"Test"}]},
+			{"name":"cardio_recovery","units":"count/min","data":[{"date":"2026-06-15 08:00:00 -0700","qty":22,"source":"Test"}]},
+			{"name":"blood_pressure","units":"mmHg","data":[
+				{"date":"2026-06-15 08:01:00 -0700","systolic":120,"diastolic":80,"source":"Test"}
+			]}
+		]}}`
+	put(snapshot, 200)
+	correction := strings.NewReplacer("07:10:05Z", "07:10:06Z", "15:01:00Z", "15:02:00Z", "08:01:00", "08:02:00",
+		`"systolic":120,"diastolic":80`, `"systolic":117.5,"diastolic":77.5`).Replace(snapshot)
+	for from, to := range map[string]string{
+		"ml/(kg·min)": "ml/kg/min", "mmHg": "min", `"qty":22`: `"qty":null`,
+		`"blood_pressure":`: `"other":`, `"systolic":117.5,`: "", `"diastolic":77.5`: `"diastolic":null`,
+		`"systolic":117.5`: `"systolic":"117.5"`, `"diastolic":77.5,`: `"qty":1,"diastolic":77.5,`,
+		`,"diastolic":77.5`: `},{"date":"2026-06-15 08:02:00 -0700","diastolic":77.5`,
+	} {
+		t.Run(from, func(t *testing.T) {
+			w := request(a, "PUT", healthURL, strings.Replace(correction, from, to, 1), token)
+			if w.Code != 422 {
+				t.Fatal(w.Code)
+			}
+		})
+	}
+	path := filepath.Join(filepath.Dir(a.db.Path()), "health", "one", "HealthAutoExport-2026-06-15.json")
+	check := func(pair, timestamp string) {
+		t.Helper()
+		b, err := os.ReadFile(path)
+		if err != nil || !strings.Contains(string(b), pair) || !strings.Contains(string(b), timestamp) || strings.Count(string(b), `"systolic"`) != 1 {
+			t.Fatal("incorrect stored pair or timestamp", err)
+		}
+	}
+	check(`"systolic":120,"diastolic":80,"source":"Test"`, `"blood_pressure":"2026-06-15T15:01:00Z"`)
+	put(correction, 200)
+	put(snapshot, 409)
+	put(strings.Replace(legacy, "07:10:04Z", "07:10:07Z", 1), 200)
+	check(`"systolic":117.5,"diastolic":77.5,"source":"Test"`, `"blood_pressure":"2026-06-15T15:02:00Z"`)
+}

@@ -268,7 +268,9 @@ Idempotently uploads one local calendar day's `HealthAutoExport`-compatible JSON
 }
 ```
 
-### Supported Metrics & Wire Units (27 v1 metrics)
+<a id="supported-metrics--wire-units-27-v1-metrics"></a>
+
+### Supported Metrics & Wire Units (31 v1 metrics)
 
 Omit metrics with no samples. Each included metric needs exactly one matching RFC 3339 timestamp in `metricLastSampleAt`. Quantity rows use a numeric `qty` and may omit `source` when unavailable.
 
@@ -301,8 +303,14 @@ Omit metrics with no samples. Each included metric needs exactly one matching RF
 | `running_speed` | `mi/hr` | `{ date, qty, source }` (minute average) |
 | `running_power` | `W` | `{ date, qty, source }` (minute average) |
 | `running_cadence` | `count/min` | `{ date, qty, source }` (one derived average per run segment, dated at segment start) |
+| `vo2_max` | `ml/(kg·min)` | `{ date, qty, source }` |
+| `mindful_minutes` | `min` | `{ date, qty, source }` |
+| `cardio_recovery` | `count/min` | `{ date, qty, source }` |
+| `blood_pressure` | `mmHg` | `{ date, systolic, diastolic, source }` |
 
-**Rolling upgrades.** Upgrade the server before enabling running uploads. Older servers reject unfamiliar metrics and cannot validate stored days containing them. Keep the expanded allowlist on rollback. The server stores the phone’s averages without resampling. A newer export replaces each included metric’s rows and timestamp together. An older 21-metric client can still upload corrections without losing omitted running metrics. The stored `metricsCount` may exceed the number submitted.
+**Blood pressure.** Keep both numeric readings from one measurement in the same row. A missing reading, readings split across rows or a numeric `qty` invalidates the whole upload. Corrections replace the full series of pairs and its single `metricLastSampleAt.blood_pressure` timestamp together.
+
+**Rolling upgrades.** Upgrade the server before enabling new metrics on the phone. Older servers reject unfamiliar metrics and cannot validate stored days containing them. Keep the expanded allowlist on rollback. The server stores the phone’s averages without resampling. A newer export replaces each included metric’s rows and timestamp together. Older 21- and 27-metric clients can still upload corrections without losing omitted metrics. The stored `metricsCount` may exceed the number submitted.
 
 **Size limit.** Both the request body and the merged snapshot must fit in 16 MiB (16,777,216 bytes). Oversize input or a merge over the limit returns `422 invalid_health_day` and leaves the stored day intact.
 
