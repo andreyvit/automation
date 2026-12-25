@@ -6,6 +6,7 @@ import SwiftUI
 
 struct Chat: View {
     @State var playback = TranscriptScroll.Playback.idle
+    @State var tiny = false
     @State var lines = 12
     @State var second = false
     @State var narrow = false
@@ -27,10 +28,13 @@ struct Chat: View {
                 Button("Finish") { playback = .idle }
                 Button("Short") { lines = 0 }
             }
-            Button("Deliver") { sent.toggle() }
+            HStack {
+                Button("Deliver") { sent.toggle() }
+                Button("Tiny") { tiny = true; lines = 0 }
+            }
             TranscriptScrollView(playback: playback, replayRequest: replay) {
                 VStack(alignment: .leading, spacing: 18) {
-                    ForEach(0..<9) { row in
+                    ForEach((tiny ? 8 : 0)..<9, id: \.self) { row in
                         Text("Message \(row)")
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .frame(height: row == 2 ? 600 : 110, alignment: .top)

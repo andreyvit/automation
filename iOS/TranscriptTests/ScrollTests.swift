@@ -54,8 +54,15 @@ import XCTest
         tap("Switch")
         atBottom()
         tap("Short")
+        atBottom()
+        tap("Cue")
+        atBottom()
         tap("Last")
+        atBottom()
+        tap("Grow")
         playing(8)
+        tap("Short")
+        atBottom()
         scroll.swipeDown()
         XCTAssertTrue(bottom.waitForExistence(timeout: 3))
         for _ in 0..<5 where bottom.exists { scroll.swipeUp() }
@@ -66,5 +73,12 @@ import XCTest
         XCTAssertTrue(bottom.waitForExistence(timeout: 3))
         for _ in 0..<5 where bottom.exists { scroll.swipeUp() }
         atBottom()
+        tap("Tiny")
+        let original = app.staticTexts["Message 8"].frame.minY
+        for command in ["Cue", "Last", "Finish"] {
+            tap(command)
+            XCTAssertEqual(app.staticTexts["Message 8"].frame.minY, original, accuracy: 2)
+            XCTAssertFalse(bottom.exists)
+        }
     }
 }

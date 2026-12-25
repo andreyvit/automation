@@ -57,7 +57,9 @@ Keep names stationary unless the list exceeds the screen. Mark the selected agen
 
 Open the latest turns on launch, chat change and return. Usually one or two turns suffice. The user considered ten plenty. Current history keeps twenty messages in order. Older paging is optional. Follow the selected chat while visible, including messages begun elsewhere. Stop following it when hidden. Continue tracking work the phone submitted so a missed reply can be signaled.
 
-**Transcript scrolling · Andrey via Mobile, 25 Dec 2026 at 16:47.** Keep the bottom visible as dictation grows, messages arrive, delivery changes or lines rewrap. When a reply starts playing, put its first line below the top fade. Keep it there during the next cue, then follow each new spoken reply. Return to the bottom after the last reply, an interruption or a return to dictation.
+**Transcript scrolling · Andrey via Mobile, 25 Dec 2026 at 16:47.** Keep the bottom visible as dictation grows, messages arrive, delivery changes or lines rewrap. When a reply starts playing, put its first line below the top fade if there is enough content below it. Keep it there during the next cue, then follow each new spoken reply. Return to the bottom after the last reply, an interruption or a return to dictation.
+
+**Bottom limit · Andrey via Mobile, 25 Dec 2026 at 17:05.** Never add blank space to align playback. Stop at the natural bottom so a short latest reply stays still through preparation, playback and finish. This replaces the extra padding used in build 17. Phone release pending.
 
 Scrolling back to read takes control. During playback, scrolling farther down a long answer also takes control. Keep the reader’s place through dictation and speech. Show a translucent down arrow at the top right. Tapping it, scrolling to the bottom or changing chats restores automatic scrolling. Explicit replay can resume following speech unless the reader scrolls again. Verified with synthetic conversations and simulator swipes. Phone release pending.
 

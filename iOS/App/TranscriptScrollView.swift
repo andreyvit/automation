@@ -80,10 +80,9 @@ struct TranscriptScrollView<Content: View>: View {
     @State private var follow = TranscriptScroll()
     @State private var position = ScrollPosition(edge: .bottom)
     @State private var offsets: [String: CGFloat] = [:]
-    @State private var height: CGFloat = 0
+    @State private var limit: CGFloat = 0
 
-    // Leave the first line below the transcript's top fade. Only extend the
-    // bottom when the remaining messages cannot fill the viewport.
+    // Leave the first line below the fade without scrolling past the natural bottom.
     private var target: CGFloat? {
         guard !follow.manual else { return nil }
         return follow.turn.flatMap { offsets[$0] }.map { max(0, $0 - 44) }
@@ -91,60 +90,58 @@ struct TranscriptScrollView<Content: View>: View {
 
     private func align() {
         guard !follow.manual, !follow.dragging else { return }
-        if let target { position.scrollTo(y: target) }
+        if let target, target < limit { position.scrollTo(y: target) }
         else { position.scrollTo(edge: .bottom) }
     }
 
     var body: some View {
-        GeometryReader { viewport in
-            let extra = max(0, (target ?? 0) + viewport.size.height - height)
-            ScrollView {
-                content()
-                    .coordinateSpace(name: "transcript")
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
-                    .onPreferenceChange(TranscriptOffsets.self) { offsets = $0 }
-                    .padding(.bottom, target == nil ? 0 : extra)
-            }
-            .scrollIndicators(.hidden)
-            .defaultScrollAnchor(.bottom, for: .initialOffset)
-            .defaultScrollAnchor(.top, for: .sizeChanges)
-            .scrollPosition($position)
-            .onScrollPhaseChange { _, phase, context in
-                if phase == .interacting {
-                    follow.startDrag(y: context.geometry.contentOffset.y)
-                } else if phase == .idle && follow.dragging {
-                    follow.move(y: context.geometry.contentOffset.y,
-                                limit: max(0, height - viewport.size.height))
-                    follow.endDrag()
-                    align()
-                }
-            }
-            .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y } action: { _, y in
-                if follow.dragging { follow.move(y: y, limit: max(0, height - viewport.size.height)) }
-            }
-            .onScrollGeometryChange(for: CGSize.self) {
-                CGSize(width: $0.containerSize.height, height: $0.contentSize.height)
-            } action: { _, _ in align() }
-            .onChange(of: replayRequest) { _, _ in follow.requestReplay() }
-            .onChange(of: playback, initial: true) { _, state in
-                follow.playback(state)
+        ScrollView {
+            content()
+                .coordinateSpace(name: "transcript")
+                .onPreferenceChange(TranscriptOffsets.self) { offsets = $0 }
+        }
+        .scrollIndicators(.hidden)
+        .defaultScrollAnchor(.bottom, for: .initialOffset)
+        .defaultScrollAnchor(.top, for: .sizeChanges)
+        .scrollPosition($position)
+        .onScrollPhaseChange { _, phase, context in
+            if phase == .interacting {
+                follow.startDrag(y: context.geometry.contentOffset.y)
+            } else if phase == .idle && follow.dragging {
+                follow.move(y: context.geometry.contentOffset.y,
+                            limit: limit)
+                follow.endDrag()
                 align()
             }
-            .onChange(of: target) { _, _ in align() }
-            .overlay(alignment: .topTrailing) {
-                if follow.manual {
-                    Button {
-                        follow.bottom()
-                        align()
-                    } label: {
-                        Image(systemName: "arrow.down")
-                            .font(.headline.bold())
-                            .frame(width: 44, height: 44)
-                            .background(.thinMaterial, in: Circle())
-                    }
-                    .accessibilityLabel("Scroll to bottom")
-                    .padding(.top, 42).padding(.trailing, 12)
+        }
+        .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y } action: { _, y in
+            if follow.dragging { follow.move(y: y, limit: limit) }
+        }
+        .onScrollGeometryChange(for: CGSize.self) {
+            CGSize(width: $0.containerSize.height, height: $0.contentSize.height)
+        } action: { _, sizes in
+            limit = max(0, sizes.height - sizes.width)
+            align()
+        }
+        .onChange(of: replayRequest) { _, _ in follow.requestReplay() }
+        .onChange(of: playback, initial: true) { _, state in
+            follow.playback(state)
+            align()
+        }
+        .onChange(of: target) { _, _ in align() }
+        .overlay(alignment: .topTrailing) {
+            if follow.manual {
+                Button {
+                    follow.bottom()
+                    align()
+                } label: {
+                    Image(systemName: "arrow.down")
+                        .font(.headline.bold())
+                        .frame(width: 44, height: 44)
+                        .background(.thinMaterial, in: Circle())
                 }
+                .accessibilityLabel("Scroll to bottom")
+                .padding(.top, 42).padding(.trailing, 12)
             }
         }
     }
