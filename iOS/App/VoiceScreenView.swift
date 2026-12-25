@@ -67,8 +67,6 @@ struct VoiceScreenView: View {
     @State private var showConnection = false
     @GestureState private var stopDrag: CGFloat?
     @State private var stopFired = false
-    @State private var stopHint: String?
-    @State private var hintTask: Task<Void, Never>?
     @State private var isPanelLive = false
     @State private var activeEnrollmentConfirmation: MobileEnrollInput?
 
@@ -274,6 +272,7 @@ struct VoiceScreenView: View {
                 }
             }
         }
+        .coordinateSpace(name: "voice-screen")
         .task(id: appState.alertOpen.openedAt) {
             guard let openedAt = appState.alertOpen.openedAt else { return }
             guard !alertObscured else {
@@ -450,8 +449,8 @@ struct VoiceScreenView: View {
 
     private var plusKey: some View {
         let stale = appState.healthSyncManager.isConfigured && appState.healthSyncManager.isStale
-        let actions: [(String, Panel)] = [("Camera", .camera), ("Photo Library", .library),
-                                         ("What can I say?", .guide), ("Settings", .settings)]
+        let actions: [(String, Panel)] = [("Settings", .settings), ("What can I say?", .guide),
+                                         ("Photo Library", .library), ("Camera", .camera)]
         return Image(systemName: "plus")
             .font(.title3.weight(.semibold))
             .frame(width: Keys.middle, height: 56)
@@ -491,7 +490,7 @@ struct VoiceScreenView: View {
             .opacity(stopDrag == nil ? 1 : 0)
             if appState.isVoiceSessionActive {
                 let available = !isTimerPaused
-                Label(stopHint ?? "Stop", systemImage: "stop.fill")
+                Label("Stop", systemImage: "stop.fill")
                     .font(Keys.primary)
                     .lineLimit(1).minimumScaleFactor(0.75)
                     .foregroundStyle(.white)
@@ -510,9 +509,9 @@ struct VoiceScreenView: View {
                         Button("Cancel", role: .cancel) {}
                     }
                     .onChange(of: available) { _, active in
-                        if !active { clearStopFeedback() }
+                        if !active { confirmStop = false }
                     }
-                    .onDisappear { clearStopFeedback() }
+                    .onDisappear { confirmStop = false }
             } else {
                 Button {
                     guard !agentTouches.blocked else { return }
@@ -579,13 +578,6 @@ struct VoiceScreenView: View {
                 guard !agentTouches.blocked else { return }
                 // A quick flick can cross the threshold in the final sample.
                 checkStopSwipe(value.translation)
-                guard !stopFired else { return }
-                hintTask?.cancel()
-                stopHint = "Swipe left"
-                hintTask = Task {
-                    try? await Task.sleep(for: .seconds(1.2))
-                    if !Task.isCancelled { stopHint = nil }
-                }
             }
     }
 
@@ -594,12 +586,6 @@ struct VoiceScreenView: View {
               abs(translation.height) < stopDistance / 2 else { return }
         stopFired = true
         fireStop()
-    }
-
-    private func clearStopFeedback() {
-        confirmStop = false
-        hintTask?.cancel()
-        stopHint = nil
     }
 
     private func fireStop() {
@@ -1535,7 +1521,14 @@ private struct SlideMenu: ViewModifier {
     let trailing: Bool
     let choose: (Int) -> Void
     @GestureState private var drag: CGPoint?
+    @State private var top: CGFloat?
     @State private var accessibleMenu = false
+
+    private var rowHeight: CGFloat {
+        let ideal: CGFloat = trailing ? 56 : 48
+        guard let top, !rows.isEmpty else { return ideal }
+        return min(ideal, max(1, floor((top - 8) / CGFloat(rows.count))))
+    }
 
     // Rows are listed top to bottom. The menu opens 8 points above its key.
     private func index(_ point: CGPoint) -> Int? {
@@ -1543,13 +1536,14 @@ private struct SlideMenu: ViewModifier {
         // Keep an edge press selectable when the thumb slides straight up.
         let right: CGFloat = trailing ? Keys.middle + 12 : 224
         guard (left...right).contains(point.x) else { return nil }
-        let row = rows.count - 1 - Int(floor((-point.y - 8) / 44))
+        let row = rows.count - 1 - Int(floor((-point.y - 8) / rowHeight))
         return rows.indices.contains(row) ? row : nil
     }
 
     func body(content: Content) -> some View {
         let hovered = drag.flatMap(index)
         content
+            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named("voice-screen")).minY } action: { top = $0 }
             .overlay {
                 if drag != nil {
                     Keys.shape.fill(.white.opacity(0.16))
@@ -1570,12 +1564,12 @@ private struct SlideMenu: ViewModifier {
                                 Text(rows[i]).lineLimit(1).minimumScaleFactor(0.75)
                                 Spacer()
                                 if rows[i] == selected { Image(systemName: "checkmark") }
-                            }.padding(.horizontal, 14).frame(height: 44)
+                            }.padding(.horizontal, 14).frame(height: rowHeight)
                                 .background(hovered == i ? Color.blue : .clear, in: RoundedRectangle(cornerRadius: 12))
                         }
                     }
                     .frame(width: 224).fixedSize().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
-                    .offset(x: trailing ? -12 : 0, y: -8 - 44 * CGFloat(rows.count))
+                    .offset(x: trailing ? -12 : 0, y: -8 - rowHeight * CGFloat(rows.count))
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
                 }
