@@ -85,10 +85,13 @@ precondition((try? PhotoAttachment.library(url)) == nil)
 print("Verified camera and library orientations, crops, metadata removal, dimensions, invalid data and JPEG size (noise: \(noisy.count) bytes)")
 
 // The caller returns before encoding and can change chats without retargeting the work.
-var bot = "first", route = "original"
+var bot = "first", route = "original", scope = "server|installation"
+let captured = PhotoAttachment.Destination(scope: scope, botID: bot, routeID: route)
 var enqueued = 0, completions = 0
-let pending = selected.handoff(botID: bot, routeID: route) { data, id, destination in
-    precondition(bot == "other" && id == "first" && destination == "original")
+let pending = selected.handoff(to: captured) { data, destination in
+    precondition(bot == "other" && destination.botID == "first" && destination.routeID == "original")
+    precondition(scope != destination.scope && destination.scope == "server|installation")
+    precondition(completions == 0)
     precondition(decode(data).width == 1152)
     enqueued += 1
 } finished: { message in
@@ -98,17 +101,18 @@ let pending = selected.handoff(botID: bot, routeID: route) { data, id, destinati
 precondition(enqueued == 0 && completions == 0)
 bot = "other"
 route = "replacement"
+scope = "replacement|installation"
 await pending.value
 precondition(enqueued == 1 && completions == 1)
 let invalid = PhotoAttachment.Selection.library(original, crop: .zero)
-await invalid.handoff(botID: bot, routeID: nil) { _, _, _ in
+await invalid.handoff(to: captured) { _, _ in
     fatalError("Invalid selection reached the outbox")
 } finished: { message in
     precondition(message != nil)
     completions += 1
 }.value
-await PhotoAttachment.Selection.camera(original, orientation: .up).handoff(botID: bot, routeID: nil) { _, _, destination in
-    precondition(destination == nil)
+await PhotoAttachment.Selection.camera(original, orientation: .up).handoff(to: captured) { _, destination in
+    precondition(destination == captured)
     throw CocoaError(.fileWriteUnknown)
 } finished: { message in
     precondition(message != nil)
@@ -116,3 +120,12 @@ await PhotoAttachment.Selection.camera(original, orientation: .up).handoff(botID
 }.value
 precondition(completions == 3)
 print("Verified asynchronous handoff, frozen recipient, preparation failure and enqueue failure")
+
+let thumb = decode(PhotoAttachment.thumbnail(try camera.jpeg())!)
+precondition(thumb.width == 135 && thumb.height == 180 && corners(thumb) == expected[5])
+precondition(PhotoAttachment.thumbnail(Data("invalid".utf8)) == nil)
+let canceled = Task { @MainActor in PhotoAttachment.thumbnail(noisy) }
+canceled.cancel()
+let value = await canceled.value
+precondition(value == nil)
+print("Verified thumbnail orientation, metadata, dimensions, corrupt input and cancellation")

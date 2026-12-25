@@ -11,13 +11,19 @@ enum PhotoAttachment {
     static let byteLimit = 4 * 1024 * 1024
     static let full = CGRect(x: 0, y: 0, width: 1, height: 1)
 
+    struct Destination: Sendable, Equatable {
+        let scope: String
+        let botID: String
+        let routeID: String
+    }
+
     enum Selection: Sendable {
         case camera(CGImage, orientation: CGImagePropertyOrientation)
         case library(CGImage, crop: CGRect)
 
         @MainActor @discardableResult
-        func handoff(botID: String, routeID: String?,
-                     enqueue: @escaping @MainActor (Data, String, String?) async throws -> Void,
+        func handoff(to recipient: Destination,
+                     enqueue: @escaping @MainActor (Data, Destination) async throws -> Void,
                      finished: @escaping @MainActor (String?) -> Void) -> Task<Void, Never> {
             Task {
                 let data: Data
@@ -28,10 +34,10 @@ enum PhotoAttachment {
                     return
                 }
                 do {
-                    try await enqueue(data, botID, routeID)
+                    try await enqueue(data, recipient)
                     finished(nil)
                 } catch {
-                    finished("Couldn’t queue the photo. Please try again.")
+                    finished("Couldn’t save this photo for the original chat. Check storage and the chat connection, then try again.")
                 }
             }
         }
@@ -45,6 +51,19 @@ enum PhotoAttachment {
                 return try PhotoAttachment.jpeg(image, crop: crop)
             }
         }
+    }
+
+    // Only materialize the small preview. Keep the full JPEG in the outbox.
+    static func thumbnail(_ jpeg: Data) -> Data? {
+        guard !Task.isCancelled, !jpeg.isEmpty, jpeg.count <= byteLimit,
+              let source = CGImageSourceCreateWithData(jpeg as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let pixels = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                  kCGImageSourceCreateThumbnailFromImageAlways: true,
+                  kCGImageSourceCreateThumbnailWithTransform: true,
+                  kCGImageSourceThumbnailMaxPixelSize: 180,
+                  kCGImageSourceShouldCacheImmediately: true
+              ] as CFDictionary), !Task.isCancelled else { return nil }
+        return try? self.jpeg(pixels, crop: full)
     }
 
     static func library(_ url: URL) throws -> CGImage {

@@ -15,24 +15,45 @@ struct PhotoComposer: View {
     @State private var image: CGImage?
     @State private var crop = PhotoAttachment.full
     @State private var editing = false
-    @State private var submitted = false
+    @State private var scope: String?
+    @State private var pending: PhotoAttachment.Selection?
+    @State private var saveError: String?
     @State private var error: String?
 
     init(appState: AppState, camera: Bool) {
         self.appState = appState
         self.camera = camera
         _recipient = State(initialValue: appState.selectedBot)
+        _scope = State(initialValue: appState.photoScope)
     }
 
     var body: some View {
-        if !ready {
-            Color.clear.task { await prepare() }
-        } else if camera {
-            SystemCamera(cancel: { dismiss() }, confirm: submit)
-                .ignoresSafeArea()
-                .interactiveDismissDisabled()
-        } else {
-            library
+        Group {
+            if !ready {
+                Color.clear.task { await prepare() }
+            } else if camera {
+                SystemCamera(cancel: { if pending == nil { dismiss() } }, confirm: submit)
+                    .ignoresSafeArea()
+            } else {
+                library
+            }
+        }
+        .disabled(pending != nil)
+        .overlay {
+            if pending != nil && saveError == nil {
+                PhotoSaveProgress()
+            }
+        }
+        .onDisappear { endPreparation() }
+        .interactiveDismissDisabled(camera || pending != nil)
+        .alert("Photo not saved", isPresented: Binding(
+            get: { saveError != nil },
+            set: { if !$0 { saveError = nil } }
+        )) {
+            Button("Retry Save") { save() }
+            Button("Discard Photo", role: .destructive) { endPreparation(); dismiss() }
+        } message: {
+            Text(saveError ?? "")
         }
     }
 
@@ -56,7 +77,8 @@ struct PhotoComposer: View {
             dismiss()
             return
         }
-        guard let selected = appState.selectedBot, selected.id == original.id,
+        guard let scope, scope == appState.photoScope,
+              let selected = appState.selectedBot, selected.id == original.id,
               original.routeId?.isEmpty != false || original.routeId == selected.routeId else {
             fail("The selected chat changed. Open the photo picker again.")
             return
@@ -97,7 +119,6 @@ struct PhotoComposer: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
-                        .disabled(submitted)
                     }
                 } else if let error {
                     Text(error).foregroundStyle(.secondary).multilineTextAlignment(.center)
@@ -142,25 +163,75 @@ struct PhotoComposer: View {
     }
 
     private func submit(_ selection: PhotoAttachment.Selection?) {
-        guard !submitted, let recipient else { return }
-        submitted = true
+        guard pending == nil, let recipient else { return }
         guard let selection else { fail("Couldn’t read the camera photo. Try again."); return }
-        appState.acceptPhoto(selection, botID: recipient.id, routeID: recipient.routeId)
-        dismiss()
+        pending = selection
+        // Protect the picker from programmatic dismissal through a failed save and any retries.
+        appState.beginPhotoPreparation(botID: recipient.id)
+        save()
+    }
+
+    private func endPreparation() {
+        guard pending != nil, let recipient else { return }
+        pending = nil
+        appState.endPhotoPreparation(botID: recipient.id)
+    }
+
+    private func save() {
+        guard let pending, let scope, let recipient, let routeID = recipient.routeId else { return }
+        saveError = nil
+        let destination = PhotoAttachment.Destination(scope: scope, botID: recipient.id, routeID: routeID)
+        appState.acceptPhoto(pending, to: destination) { message in
+            if let message { saveError = message }
+            else { endPreparation(); dismiss() }
+        }
     }
 }
 
-private extension AppState {
-    // The app owns the work after confirmation. Dismissing the picker must not cancel it.
-    func acceptPhoto(_ selection: PhotoAttachment.Selection, botID: String, routeID: String?) {
+private struct PhotoSaveProgress: View {
+    @State private var visible = false
+
+    var body: some View {
+        ZStack {
+            if visible {
+                ProgressView("Saving photo…")
+                    .padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+            }
+        }
+        .task {
+            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+            visible = true
+        }
+    }
+}
+
+extension AppState {
+    // The picker closes only after the local insert. No network work on the critical path.
+    fileprivate func acceptPhoto(_ selection: PhotoAttachment.Selection, to destination: PhotoAttachment.Destination,
+                                 finished: @escaping @MainActor (String?) -> Void) {
         let background = PhotoPreparationTime()
-        selection.handoff(botID: botID, routeID: routeID) { [self] jpeg, botID, routeID in
-            try await sendPhoto(jpeg: jpeg, botID: botID, routeID: routeID)
-        } finished: { [self] message in
-            if let message { reportPhotoError(message) }
+        selection.handoff(to: destination) { [self] jpeg, target in
+            try await sendPhoto(jpeg: jpeg, botID: target.botID, routeID: target.routeID, scope: target.scope)
+        } finished: { message in
+            finished(message)
             background.end()
         }
     }
+
+    func photoThumbnail(id: String) async -> Data? {
+        guard !Task.isCancelled, let scope = photoScope, let bot = selectedBot,
+              voiceState.pendingPhotoIDs.contains(id), let jpeg = await photoJPEG(id: id),
+              !Task.isCancelled else { return nil }
+        let thumbnail = await PhotoThumbnailer.shared.make(jpeg)
+        guard !Task.isCancelled, scope == photoScope, bot.id == selectedBot?.id,
+              bot.routeId == selectedBot?.routeId, voiceState.pendingPhotoIDs.contains(id) else { return nil }
+        return thumbnail
+    }
+}
+
+private actor PhotoThumbnailer {
+    static let shared = PhotoThumbnailer()
+    func make(_ jpeg: Data) -> Data? { PhotoAttachment.thumbnail(jpeg) }
 }
 
 /// Give encoding and the local write time to finish if the phone locks after Use Photo.

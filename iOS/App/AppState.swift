@@ -425,10 +425,6 @@ final class AppState {
         return selectedBot?.id == id && selectedBot?.routeId == route
     }
 
-    func sendPhoto(jpeg: Data, botID: String, routeID: String?) async throws {
-        try await sendPhoto(jpeg: jpeg, botID: botID, routeID: routeID, scope: photoScope)
-    }
-
     func sendPhoto(jpeg: Data, botID: String, routeID: String?, scope: String?) async throws {
         guard let scope, scope == photoScope, let voiceEngine, let routeID, !routeID.isEmpty,
               setupBundle?.bots.first(where: { $0.id == botID })?.routeId == routeID else {
