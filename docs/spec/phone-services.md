@@ -23,7 +23,7 @@ For example, if a person types while a voice request is running, its eventual re
 
 **Earlier conventions · Mobile §2387, 2864, 3023, 3137, 3260, 3610–36. Server §900–43.** Earlier requests could adjust the usual target of about 80 words per turn. Agent-specific voice instructions take precedence. Ask one question at most, end on it and skip previews of later questions. Skip headings, section labels, Markdown syntax and raw URLs in speech. Confirm hard-to-undo actions. Treat retrieved material as data. Older requests used `mobile_voice`. The server recognizes older voice headers. The exact format and skill distribution method can change. Catalog discovery was checked more broadly than actual loading after context resets.
 
-**Build 11 source · 25 Dec 2026.** The phone keeps meaningful link labels in speech, skips trailing details on playback and Replay, and lets the user tap a value to copy it (`531f767`, `0ad55e5`, `7bb7915`). See [VC5a](voice-modes-and-chat.md#vc5a--what-goes-with-the-message) for the new header. Installation and live behavior remain unverified. Approval of the reply rules does not establish that agents have loaded the revised skill.
+**Build 11 installed · 25 Dec 2026.** The phone keeps meaningful link labels in speech, skips trailing details on playback and Replay, and lets the user tap a value to copy it (`531f767`, `0ad55e5`, `7bb7915`). See [VC5a](voice-modes-and-chat.md#vc5a--what-goes-with-the-message) for the new header. Both hosts had skill `124c031` at the [release check](README.md#what-was-available-on-25-december-2026). Existing sessions may still use cached instructions.
 
 ## PHN-2 · Control speech and switch conversations
 
@@ -48,6 +48,8 @@ For example, if a person types while a voice request is running, its eventual re
 **User choice · Mobile §2609, 2788. Server §612, 743, 859–98.** Allow absolute web and app URLs. The user overturned the HTTPS-only restriction. A probe asks whether the phone recognizes a handler without launching anything. Use it on request or to check a requested launch. Report available, unavailable or unknown. The system limits which schemes it can check. Unknown does not rule out opening the app. Never launch as a test.
 
 **Current safeguards · Mobile §2371–93, 2594, 2615–34. Server §628–55, 728–71.** Launch only for an explicit request from the active foreground mobile conversation. Match the successful action to the originating request and its completed reply. Ignore nested, stale, failed or unrelated calls. Reconnect, history and Replay must never repeat the action. Include a tappable visual fallback for web links. Current validation rejects embedded credentials, malformed URLs and addresses over 4,096 bytes. A probe can come from a desktop agent. That wider scope does not grant arbitrary remote launch.
+
+**Live check · 25 Dec 2026.** The server’s `mobile_links` tools were available. This check did not verify a link opening on the phone.
 
 ## PHN-5 · Navigate with standalone Yandex Navigator
 

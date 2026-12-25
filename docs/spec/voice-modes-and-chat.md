@@ -78,7 +78,7 @@ Keep reusable voice instructions in one shared guide. The phone supplies local t
 
 **Approved user decision via relay · 25 Dec 2026.** The latest human message sets the [agent’s reply style](phone-services.md#phn-1--answer-for-someone-who-cannot-look-at-the-screen), even for earlier work. Voice style lasts until a human message changes it. It never expires on a timer. Automated wake-ups and quoted voice markers leave it alone. This skill convention governs wording. Listening, Play and Stopped govern what the phone does.
 
-**Build 11 source · 25 Dec 2026.** The phone puts `$mobile-voice-message` and its local timestamp with UTC offset on one line, then a blank line and the user’s words. The longer header and per-turn word target are gone (`cd7b808`). Queued replies play continuously (`96a57a3`). The server recognizes the shorter header and preserves the user’s text in history (`a02c7c1`, `e789932`). These changes in source do not confirm phone installation, server deployment or skill activation.
+**Build 11 installed · 25 Dec 2026.** The phone puts `$mobile-voice-message` and its local timestamp with UTC offset on one line, then a blank line and the user’s words. The longer header and per-turn word target are gone (`cd7b808`). Queued replies play continuously (`96a57a3`). The server recognizes the shorter header and preserves the user’s text in history (`a02c7c1`, `e789932`). The [release check](README.md#what-was-available-on-25-december-2026) confirmed live server compatibility. A full voice exchange on the phone remains untested.
 
 *User Mobile §108, §2821, §2970, §2979. Relay §2227. Current §2835–2864, §3137, §3213 and Server §900–943. Whether every agent reloads the guide after a reset remains unverified.*
 

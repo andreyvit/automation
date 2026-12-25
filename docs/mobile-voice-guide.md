@@ -10,7 +10,7 @@ While the app is in front, only the selected chat updates live. You can start a 
 
 ## Links and copyable values
 
-**Pending rollout.** The phone will read a link’s name when it’s part of a sentence and skip the address. Links and codes grouped at the end of a reply will stay silent, even in a list or on Replay. Tap a link to open it or a value like `AB123` to copy it.
+**Build 11.** The phone reads a link’s name when it’s part of a sentence and skips the address. Links and codes grouped at the end of a reply stay silent, even in a list or on Replay. Tap a link to open it or a value like `AB123` to copy it.
 
 ## What the big button does
 
