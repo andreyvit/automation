@@ -54,11 +54,11 @@ class ImportTest(unittest.TestCase):
         self.assertIn(result.stderr, (b"", b"Health import failed. Check snapshot, paths and ownership state.\n"))
 
     def snapshot(self):
-        return {p: p.read_bytes() for root in (self.logs, self.state) for p in root.glob("*") if p.is_file()}
+        return {p: p.read_bytes() for root in (self.repo, self.state) for p in root.rglob("*") if p.is_file()}
 
     def test_swift_wire_fixture_matches_lifebase_rounding(self):
         fixture = Path(__file__).resolve().parents[1] / "server/testdata/mobile/health-day-2026-06-15.json"
-        _, line = imp.summary(fixture, dt.date(2026, 6, 15), PIN)
+        _, _, _, line = imp.snapshot(fixture, dt.date(2026, 6, 15), PIN)
         self.assertEqual(line, "- 2026-06-15 23:59 Mon - steps 43, stand 2 h, weight 79.6 kg, "
                                "exercise 1 min, active energy 18 kcal")
 
@@ -92,6 +92,7 @@ class ImportTest(unittest.TestCase):
         self.cli()
         self.assertEqual(self.dec.read_text(), "- 2026-12-19 23:59 Sat - steps 11, stand 2 h, weight 49.9 kg, exercise 3 min, active energy 11 kcal\n")
         self.assertEqual(len(self.jan.read_text().splitlines()), 1)
+        self.assertEqual(set(self.repo.rglob("*.json")), {self.archive("2026-12-19"), self.archive("2027-01-01")})
         self.assertFalse((self.state / "owned.json").exists())
         self.cli(True)
         self.export("2026-12-17")
@@ -165,6 +166,162 @@ class ImportTest(unittest.TestCase):
         self.dec.symlink_to(path)
         self.cli(status=1)
         self.assertTrue(self.dec.is_symlink())
+
+    def archive(self, day="2026-12-17"):
+        return self.repo / "Archive" / "Health" / day[:4] / f"HealthAutoExport-{day}.json"
+
+    def test_archive_upgrades_row_only_ownership_and_ignores_metadata(self):
+        path = self.export("2026-12-17")
+        self.cli()
+        # Confirm a pre-upgrade plan, then simulate old state with only log hashes.
+        pending = self.state / "pending.json"
+        plan = json.loads(pending.read_bytes())
+        del plan["archives"]
+        pending.write_text(json.dumps(plan))
+        self.archive().unlink()
+        self.cli(True)
+        owned = self.state / "owned.json"
+        state = json.loads(owned.read_bytes())
+        del state["archives"]
+        owned.write_text(json.dumps(state))
+        log = self.dec.read_bytes()
+        self.cli()
+        self.assertEqual(self.archive().read_bytes(), path.read_bytes())
+        self.assertEqual(self.dec.read_bytes(), log)
+        self.cli(True)
+        before = self.archive().read_bytes(), owned.read_bytes()
+        self.export("2026-12-17", version=2, queriedThrough="2026-12-18T00:00:01Z")
+        self.cli()
+        self.cli(True)
+        self.assertEqual((self.archive().read_bytes(), owned.read_bytes()), before)
+
+    def test_archive_only_day_and_same_log_correction(self):
+        path = self.export("2026-12-17")
+        doc = json.loads(path.read_bytes())
+        name = "flights_climbed"
+        doc["data"]["metrics"] = [dict(name=name, units="count", data=[
+            dict(date="2026-12-17 12:00:00 +0000", qty=4)])]
+        doc["metricLastSampleAt"] = {name: doc["queriedThrough"]}
+        path.write_text(json.dumps(doc, indent=2) + "\n")
+        self.cli()
+        self.assertFalse(self.dec.exists())
+        self.assertEqual(self.archive().read_bytes(), path.read_bytes())
+        self.cli(True)
+        doc["data"]["metrics"][0]["data"][0]["qty"] = 7
+        doc["exportedAt"] = "2026-12-18T00:00:02Z"
+        path.write_text(json.dumps(doc))
+        self.cli()
+        self.cli(True)
+        self.assertEqual(self.archive().read_bytes(), path.read_bytes())
+        self.assertFalse(self.dec.exists())
+
+    def test_future_metric_and_correction_without_log_change(self):
+        path = self.export("2026-12-17")
+        doc = json.loads(path.read_bytes())
+        point = dict(date="2026-12-17 10:00:00 +0000", systolic=120, diastolic=80)
+        doc["data"]["metrics"].append(dict(name="blood_pressure", units="mmHg", data=[point]))
+        doc["metricLastSampleAt"]["blood_pressure"] = doc["queriedThrough"]
+        path.write_text(json.dumps(doc))
+        self.cli()
+        self.cli(True)
+        row = self.dec.read_bytes()
+        point["systolic"] += 1
+        doc["exportedAt"] = "2026-12-18T00:00:02Z"
+        path.write_text(json.dumps(doc))
+        self.cli()
+        self.cli(True)
+        self.assertEqual(self.archive().read_bytes(), path.read_bytes())
+        self.assertEqual(self.dec.read_bytes(), row)
+        point["date"] = "2026-12-16 10:00:00 +0000"
+        path.write_text(json.dumps(doc))
+        self.cli(status=1)
+
+    def test_no_legacy_or_duplicate_key_fallback(self):
+        path = self.export("2026-12-17")
+        original = path.read_bytes()
+        for invalid in [b'{"data":{"metrics":[]}}', b'{"dayComplete":false,' + original[1:]]:
+            path.write_bytes(invalid)
+            self.cli(status=1)
+            self.assertFalse(self.snapshot())
+
+    def test_owned_archive_conflict_and_confirm_checks_exact_bytes(self):
+        self.export("2026-12-17")
+        self.cli()
+        raw = self.archive().read_bytes()
+        self.archive().write_bytes(raw + b" ")
+        self.cli(True, status=1)
+        self.assertFalse((self.state / "owned.json").exists())
+        self.archive().write_bytes(raw)
+        self.cli(True)
+        self.export("2026-12-17", 100, 2)
+        self.export("2027-01-01")
+        for edit in (b"personal edit", None):
+            if edit:
+                self.archive().write_bytes(edit)
+            else:
+                self.archive().unlink()
+            before = self.snapshot()
+            self.cli(status=3)
+            self.assertEqual(self.snapshot(), before)
+
+    def test_unowned_archive_can_only_adopt_identical_bytes(self):
+        path = self.export("2026-12-17")
+        self.archive().parent.mkdir(parents=True)
+        self.archive().write_bytes(b"unowned")
+        before = self.snapshot()
+        self.cli(status=3)
+        self.assertEqual(self.snapshot(), before)
+        self.archive().write_bytes(path.read_bytes())
+        self.cli()
+        self.cli(True)
+        self.assertIn("2026-12-17", json.loads((self.state / "owned.json").read_bytes())["archives"])
+
+    def test_no_metric_loss_or_stale_correction(self):
+        path = self.export("2026-12-17", version=2)
+        self.cli()
+        self.cli(True)
+        old = self.dec.read_bytes(), self.archive().read_bytes()
+        self.export("2026-12-17", 45, 1)
+        self.cli()
+        self.cli(True)
+        self.assertEqual(old, (self.dec.read_bytes(), self.archive().read_bytes()))
+        self.export("2026-12-17", 45, 3)
+        doc = json.loads(path.read_bytes())
+        del doc["metricLastSampleAt"][doc["data"]["metrics"].pop()["name"]]
+        path.write_text(json.dumps(doc))
+        self.cli()
+        self.cli(True)
+        self.assertEqual(old, (self.dec.read_bytes(), self.archive().read_bytes()))
+        self.export("2026-12-17", 45, 4)
+        self.cli()
+        self.cli(True)
+        self.assertIn("steps 46,", self.dec.read_text())
+        self.assertEqual(path.read_bytes(), self.archive().read_bytes())
+
+    def test_archive_component_symlinks(self):
+        self.export("2026-12-17")
+        outside = self.repo.parent / "elsewhere"
+        outside.mkdir()
+        for path in [self.repo / "Archive", self.repo / "Archive/Health", self.archive().parent, self.archive()]:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.symlink_to(outside)
+            self.cli(status=1)
+            self.assertFalse(list(outside.iterdir()))
+            self.assertFalse(self.dec.exists())
+            path.unlink()
+
+    def test_corrupt_state_cannot_authorize_changes(self):
+        self.export("2026-12-17")
+        self.cli()
+        self.cli(True)
+        self.export("2026-12-17", 42, 3)
+        owned = self.state / "owned.json"
+        state = json.loads(owned.read_bytes())
+        for damaged in (None, [], {"../../escape": {}}, {"2026-12-17": {"hash": "", "revision": "bad"}}):
+            owned.write_text(json.dumps(dict(state, archives=damaged)))
+            before = self.snapshot()
+            self.cli(status=1)
+            self.assertEqual(self.snapshot(), before)
 
     def test_rollback_after_write_failure(self):
         self.export("2026-12-31")
