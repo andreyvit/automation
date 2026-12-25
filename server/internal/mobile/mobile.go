@@ -37,6 +37,7 @@ type Bundle struct {
 }
 
 type BotProfile struct {
+	RouteID    string `json:"routeId,omitempty"`
 	ID         string `json:"id"`
 	Name       string `json:"name"`
 	VoiceID    string `json:"voiceId"`
@@ -46,6 +47,7 @@ type BotProfile struct {
 }
 
 type API struct {
+	routeKey          [32]byte
 	pageEventsChanged chan struct{}
 
 	wakeChanged     chan struct{}
@@ -82,7 +84,12 @@ func New(db *bolt.DB, b Bundle, routes map[string]string, client bridge.Client) 
 		}
 		allowed[bot.ID], threads[thread] = thread, true
 	}
+	key, err := routeKey(db)
+	if err != nil {
+		return nil, err
+	}
 	return &API{
+		routeKey:          key,
 		healthReceipts:    newHealthJournal(filepath.Join(filepath.Dir(db.Path()), "health-receipts")),
 		pageEventsChanged: make(chan struct{}, 1), wakeChanged: make(chan struct{}, 1),
 		db: db, routes: allowed, client: client, bundle: b, now: time.Now,
@@ -249,8 +256,14 @@ func (a *API) config(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	bundle := a.bundle
+	bundle.Bots = append([]BotProfile(nil), bundle.Bots...)
+	for i := range bundle.Bots {
+		bot := &bundle.Bots[i]
+		bot.RouteID = a.routeID(bot.ID, a.routes[bot.ID])
+	}
 	reply(w, 200, struct {
 		Bundle
 		Token string `json:"skirosToken"`
-	}{a.bundle, token})
+	}{bundle, token})
 }

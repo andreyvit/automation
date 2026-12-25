@@ -71,12 +71,18 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request) {
 	}
 	var input struct {
 		CommandID, MessageID, Text string
+		RouteID                    routePin    `json:"routeId"`
 		Image                      messageJPEG `json:"imageJPEGBase64"`
 	}
 	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxMessageBody))
 	d.DisallowUnknownFields()
 	if d.Decode(&input) != nil || d.Decode(new(any)) != io.EOF || strings.TrimSpace(input.CommandID) == "" || len(input.CommandID) > 256 || strings.TrimSpace(input.MessageID) == "" || len(input.MessageID) > 256 || strings.TrimSpace(input.Text) == "" || len(utf16.Encode([]rune(input.Text))) > 120000 {
 		fail(w, 422, "invalid_request")
+		return
+	}
+	// Check even on the first attempt, before binding the command to a thread.
+	if input.RouteID != "" && string(input.RouteID) != a.routeID(bot, thread) {
+		fail(w, 409, "route_changed")
 		return
 	}
 	// Reserve before dispatch so an ambiguous send can only be retried with the

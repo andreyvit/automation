@@ -69,6 +69,8 @@ Distinguish submission, acceptance, progress and final outcome. A failed request
 
 **Direct photos · Owner via Mobile, 25 Dec 2026 at 16:33. Server live, phone delivery unverified.** After the user confirms a camera or library photo, send it to the selected agent as part of the message. Steer an active turn as usual. A retry must include the same image so it cannot silently replace the original. Keep attachment bytes and metadata out of server diagnostics. T3 and its provider may retain the photo. Synthetic checks covered attachment delivery and recovery after a lost acknowledgement.
 
+**Delayed photos · Mobile outbox request, 25 Dec 2026. Server live, phone verification pending.** A bot can move to another conversation while a confirmed photo waits offline. The phone saves the opaque route ID at confirmation. The server rejects a changed destination even on the first send, before reserving the command or uploading the image. Ask for confirmation again before sending to a different destination. Older clients that omit the ID retain their previous behavior.
+
 ### SRV-07 · Refresh history without replaying it
 
 **Owner** (Mobile §1373, §3023, §3835, §3915) wants recent messages on relaunch, clean conversation text and fresh replies from other sources. **Current** (Server §836–857, §1046–1128, §1158–1261, Mobile §3855–4145).
