@@ -20,7 +20,9 @@ The agent can be working while the phone listens. Look at the small key in the t
 | Needs you in T3 | The agent needs input or approval. | Open the thread in T3 | — |
 | Offline or Request failed | Keeps unsent text. | Retry the connection and any pending send | — |
 
-**Sending…** means the app is waiting for confirmation. **✓ Sent** means the server accepted the message. The send beep also follows acceptance. While the agent is working, a soft tick every five seconds lets you know the app is still waiting. It stops during approval waits. A tick does not confirm network connectivity.
+The **send beep** means the app has started sending. You can start your next message. **Sending…** means the app is waiting for confirmation. Only **✓ Sent** means the server accepted the message. If sending fails, you hear an error and the app keeps your draft. Retrying skips the send beep.
+
+You hear a soft tick five seconds after the beep and every five seconds after that, even if confirmation takes longer. Ticks stop when you start your next message or the agent needs approval. A tick does not confirm network connectivity.
 
 A dash means no separate hold action. When listening, inactivity pauses the mic after 45 seconds without a draft or five minutes with one. If the app says **Tap to review**, the first tap reveals uncertain speech for review.
 

@@ -1631,9 +1631,17 @@ final class VoiceSessionEngineTests: XCTestCase {
             let event: T3RunEvent = i == 2
                 ? .completed(threadId: thread, runId: "real", userMessageId: id, answerText: text)
                 : .commentary(threadId: thread, runId: "real", userMessageId: id, messageId: String(i), text: text)
+            if i == 0 { await h.tts.delayFirstPCM() }
             await h.transport.emit(event)
             await h.transport.emit(event)
-            await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+            if i == 0 {
+                await h.clock.waitUntil { await h.tts.waitingForFirstPCM }
+                await h.clock.advance(by: 6)
+                XCTAssertFalse(h.recorder.snapshot().contains { $0.kind == "softTick" })
+                await h.tts.releaseFirstPCM()
+            } else {
+                await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+            }
             await h.clock.advance(by: 1)
             await h.clock.waitUntil {
                 let state = await h.engine.currentState()
@@ -1641,6 +1649,14 @@ final class VoiceSessionEngineTests: XCTestCase {
             }
             let state = await h.engine.currentState()
             XCTAssertEqual(state.isBusy, i < 2)
+            if i == 0 {
+                await h.clock.waitUntil {
+                    if case .working = await h.engine.currentState().phase { return true }
+                    return false
+                }
+                await h.clock.advance(by: 5)
+                await h.clock.waitUntil { h.recorder.snapshot().contains { $0.kind == "softTick" } }
+            }
             XCTAssertEqual(state.currentSessionTurns.filter { $0.fullText == text }.count, 1)
         }
         XCTAssertEqual(h.recorder.snapshot().filter { $0.kind == "ttsPlay:start" }.count, 3)
@@ -1924,9 +1940,10 @@ final class VoiceSessionEngineTests: XCTestCase {
         await h.engine.longPressOrb()
         await h.clock.advance(by: 6)
         XCTAssertFalse(h.recorder.snapshot().contains { $0.kind == "ttsPlay:start" })
-        await h.engine.tapOrb()
         XCTAssertEqual(h.recorder.snapshot().filter { $0.kind == "earcon:preSpeechBeep" }.count, 1)
-        await h.clock.settleTasks()
+        await h.engine.tapOrb()
+        await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+        XCTAssertEqual(h.recorder.snapshot().filter { $0.kind == "earcon:preSpeechBeep" }.count, 2)
         await h.clock.advance(by: 0.2)
         await h.clock.waitUntil { h.recorder.snapshot().contains { $0.kind == "ttsPlay:end" } }
         XCTAssertEqual(h.recorder.snapshot().filter { $0.kind == "ttsPlay:start" }.count, 1)
@@ -2044,6 +2061,133 @@ final class VoiceSessionEngineTests: XCTestCase {
         XCTAssertFalse(h.audioIO.isCapturing)
     }
 
+    func testRetractionDuringFinalCommitSignalsFailureWithoutSending() async throws {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.tapOrb()
+        let scribe = try XCTUnwrap(h.scribeFactory.latestSession)
+        await scribe.setEmitCommitAutomatically(false)
+        await scribe.emit(.partial("Never mind"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Never mind" }
+        let send = Task { await h.engine.tapOrb() }
+        await h.clock.waitUntil { await scribe.commitCount == 1 }
+        await scribe.emit(.partial(""))
+        await scribe.emit(.committed(""))
+        await send.value
+        await h.clock.advance(by: 6)
+        let attempts = await h.transport.attemptedDispatches
+        XCTAssertTrue(attempts.isEmpty)
+        let state = await h.engine.currentState()
+        XCTAssertNil(state.lastAcceptedMessageID)
+        XCTAssertEqual(state.phase, .listening(hasDraft: false))
+        XCTAssertTrue(h.recorder.snapshot().contains { $0.kind == "earcon:error" })
+        XCTAssertFalse(h.recorder.snapshot().contains { $0.kind == "softTick" })
+    }
+
+    func testRetractedFollowUpResumesTicksDuringSlowAck() async throws {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.tapOrb()
+        await h.scribeFactory.latestSession?.emit(.partial("Question"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Question" }
+        await h.transport.setSuspendDispatch(true)
+        let send = Task { await h.engine.tapOrb() }
+        await h.clock.waitUntil { await h.transport.isDispatchSuspended }
+        let next = try XCTUnwrap(h.scribeFactory.latestSession)
+        await next.emit(.partial("Uh"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Uh" }
+        await next.emit(.partial(""))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText.isEmpty }
+        await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 5) }
+        XCTAssertFalse(h.clock.hasSleeper(dueIn: 45))
+        await h.clock.advance(by: 5)
+        await h.clock.waitUntil { h.recorder.snapshot().contains { $0.kind == "softTick" } }
+        await h.transport.releaseSuspendedDispatch()
+        await send.value
+    }
+
+    func testOlderRunCannotSilenceOrStopPendingOneShot() async throws {
+        for failed in [true, false] {
+            let h = await EngineHarness.make()
+            defer { Task { await h.engine.shutdown() } }
+            let thread = EngineHarness.chiefBot.threadId
+            await h.engine.tapOrb()
+            await h.scribeFactory.latestSession?.emit(.partial("First"))
+            await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "First" }
+            await h.engine.tapOrb()
+            let first = await h.transport.dispatched.first?.messageId
+            await h.transport.emit(.working(threadId: thread, runId: "old", userMessageId: first))
+            await h.clock.waitUntil {
+                if case .working("old", _) = await h.engine.currentState().phase { return true }
+                return false
+            }
+            await h.scribeFactory.latestSession?.emit(.partial("Second"))
+            await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Second" }
+            await h.transport.setSuspendDispatch(true)
+            let send = Task { await h.engine.sendAndStop() }
+            await h.clock.waitUntil { await h.transport.isDispatchSuspended }
+            await h.transport.emit(.queued(threadId: thread, runId: "old", userMessageId: nil, position: 1, held: true))
+            await h.transport.emit(.waitingForApproval(threadId: thread, runId: "old", userMessageId: nil))
+            if failed {
+                await h.transport.emit(.failed(threadId: thread, runId: "old", userMessageId: nil, reason: "Old failure"))
+            } else {
+                await h.transport.emit(.completed(threadId: thread, runId: "old", userMessageId: nil, answerText: "Old reply"))
+            }
+            await h.clock.waitUntil { await !h.engine.currentState().isBusy }
+            await h.clock.advance(by: 5)
+            await h.clock.waitUntil { h.recorder.snapshot().contains { $0.kind == "softTick" } }
+            XCTAssertFalse(h.recorder.snapshot().contains { $0.kind == "earcon:error" })
+            await h.transport.releaseSuspendedDispatch()
+            await send.value
+            let state = await h.engine.currentState()
+            XCTAssertTrue(state.isBusy)
+            XCTAssertFalse(state.isCapturing)
+            XCTAssertTrue(state.phase.isSessionActive)
+        }
+    }
+
+    func testSendTicksSpanSlowAckAndStopAtFailure() async throws {
+        for failed in [false, true] {
+            let h = await EngineHarness.make()
+            defer { Task { await h.engine.shutdown() } }
+            await h.engine.tapOrb()
+            let scribe = try XCTUnwrap(h.scribeFactory.latestSession)
+            await scribe.setEmitCommitAutomatically(false)
+            await scribe.emit(.partial("Question"))
+            await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Question" }
+            await h.transport.setSuspendDispatch(true)
+            let send = Task { await h.engine.tapOrb() }
+            await h.clock.waitUntil { await scribe.commitCount == 1 }
+            await h.clock.waitUntil { h.recorder.snapshot().contains { $0.kind == "earcon:sent" } }
+            await h.clock.advance(by: 0.25)
+            await scribe.emit(.committed("Question"))
+            await h.clock.waitUntil { await h.transport.isDispatchSuspended }
+            let pending = await h.engine.currentState()
+            let id = try XCTUnwrap(pending.sendingMessageID)
+            XCTAssertNil(pending.lastAcceptedMessageID)
+            await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 4.75) }
+            await h.clock.advance(by: 4.75)
+            await h.clock.waitUntil { h.recorder.snapshot().contains { $0.kind == "softTick" } }
+            await h.clock.advance(by: 2)
+            if failed {
+                await h.transport.emit(.failed(threadId: EngineHarness.chiefBot.threadId,
+                    runId: "failed", userMessageId: id, reason: "Request failed"))
+                await h.clock.waitUntil { h.recorder.snapshot().contains { $0.kind == "earcon:error" } }
+            }
+            await h.transport.releaseSuspendedDispatch()
+            await send.value
+            let accepted = await h.engine.currentState()
+            XCTAssertEqual(accepted.lastAcceptedMessageID, id)
+            await h.clock.advance(by: 3)
+            let events = h.recorder.snapshot()
+            XCTAssertEqual(events.filter { $0.kind == "earcon:sent" }.map(\.time), [0])
+            XCTAssertEqual(events.filter { $0.kind == "softTick" }.map(\.time), failed ? [5] : [5, 10])
+            await h.engine.stopSession()
+            await h.clock.advance(by: 6)
+            XCTAssertFalse(h.recorder.snapshot().dropFirst(events.count).contains { $0.kind == "softTick" })
+        }
+    }
+
     func testContinuousCaptureDuringCommitAndAck() async throws {
         let h = await EngineHarness.make()
         defer { Task { await h.engine.shutdown() } }
@@ -2056,6 +2200,7 @@ final class VoiceSessionEngineTests: XCTestCase {
         let baseline = h.recorder.snapshot().count
         let send = Task { await h.engine.tapOrb() }
         await h.clock.waitUntil { await scribe.commitCount == 1 }
+        await h.clock.waitUntil { h.recorder.snapshot().contains { $0.kind == "earcon:sent" } }
         XCTAssertTrue(h.audioIO.isCapturing)
         await h.engine.handleLocalSpeechOnset()
         h.audioIO.emitPCM(Data([1, 2]))
@@ -2728,6 +2873,9 @@ final class VoiceSessionEngineTests: XCTestCase {
         XCTAssertEqual(offlineState.liveDraftText, "Retry idempotently")
         XCTAssertEqual(offlineState.liveDraftPreview, "Retry idempotently")
         XCTAssertTrue(offlineState.currentSessionTurns.isEmpty)
+        XCTAssertTrue(h2.recorder.snapshot().contains { $0.kind == "earcon:error" })
+        await h2.clock.advance(by: 6)
+        XCTAssertFalse(h2.recorder.snapshot().contains { $0.kind == "softTick" })
 
         // Come back online and tap Retry -> must reuse the EXACT same (commandId, messageId)!
         h2.reachability.setStatus(.online)
@@ -2735,6 +2883,7 @@ final class VoiceSessionEngineTests: XCTestCase {
         await h2.engine.tapOrb()
         await h2.clock.settleTasks()
 
+        XCTAssertEqual(h2.recorder.snapshot().filter { $0.kind == "earcon:sent" }.count, 1)
         let attempts = seenIDs.snapshot()
         let retried = await h2.engine.currentState()
         XCTAssertEqual(retried.currentSessionTurns.map(\.id), [attempts[0].messageId])
@@ -3028,7 +3177,9 @@ final class VoiceSessionEngineTests: XCTestCase {
         if case .working = state.phase {
             XCTFail("Late ACK from Chief must not overwrite Reflect's foreground phase")
         }
+        await h.clock.advance(by: 6)
         let addedEvents = Array(h.recorder.snapshot().dropFirst(baselineCount))
+        XCTAssertFalse(addedEvents.contains { $0.kind == "softTick" })
         XCTAssertFalse(addedEvents.contains(where: { $0.kind == "earcon:sent" }))
         let chiefPill = try XCTUnwrap(state.bots.first(where: { $0.id == EngineHarness.chiefBot.id }))
         XCTAssertTrue(chiefPill.isBusy, "Chief's background state should still track the dispatched run")

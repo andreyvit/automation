@@ -524,7 +524,12 @@ public actor VoiceSessionEngine {
         var undoDiscardedDraft: String?
         var undoDiscardDeadline: Date?
         var pendingDispatch: PendingDispatch?
-        var isCommittingOrDispatching: Bool = false
+        var dispatchingMessageID: String?
+        var isCommittingOrDispatching: Bool { dispatchingMessageID != nil }
+        func isOtherDispatch(_ owner: String?) -> Bool {
+            if let dispatchingMessageID { return dispatchingMessageID != owner }
+            return false
+        }
         var lastSpokenTurnID: String?
         var lastBotSentence: String?
 
@@ -534,22 +539,22 @@ public actor VoiceSessionEngine {
 
         /// Priority order for displaying an active run: approval > working > queued.
         var primaryActiveRun: BotRunState? {
-            for key in activeRunOrder {
+            for key in activeRunOrder where !obsoleteIDs.contains(key) {
                 if case .waitingForApproval = activeRuns[key] {
                     return activeRuns[key]
                 }
             }
-            for key in activeRunOrder {
+            for key in activeRunOrder where !obsoleteIDs.contains(key) {
                 if case .working = activeRuns[key] {
                     return activeRuns[key]
                 }
             }
-            for key in activeRunOrder {
+            for key in activeRunOrder where !obsoleteIDs.contains(key) {
                 if let run = activeRuns[key] {
                     return run
                 }
             }
-            return activeRuns.values.first
+            return nil
         }
 
         mutating func upsertRun(_ run: BotRunState) {
@@ -3105,7 +3110,11 @@ public actor VoiceSessionEngine {
                     echoCandidate = nil
                     echoEligible = false
                     botStates[bot.id]?.mixedSpeech = false
-                    if let run = botStates[bot.id]?.primaryActiveRun {
+                    if let pending = botStates[bot.id]?.pendingDispatch, pending.inFlight {
+                        cancelIdleCutoffTimer()
+                        phase = .listening(hasDraft: false)
+                        startSlowWaitCues(for: bot, runKey: pending.messageId)
+                    } else if let run = botStates[bot.id]?.primaryActiveRun {
                         cancelIdleCutoffTimer()
                         restorePhaseForActiveRun(run, bot: bot)
                     } else {
@@ -3215,11 +3224,20 @@ public actor VoiceSessionEngine {
               botStates[bot.id]?.pendingDispatch?.inFlight != true else {
             return
         }
-        botStates[bot.id]?.isCommittingOrDispatching = true
+        guard let draft = botStates[bot.id]?.draft, !draft.isEmpty else { return }
+        let retry = botStates[bot.id]?.pendingDispatch
+        let messageId = retry?.messageId ?? "msg-\(UUID().uuidString.lowercased())"
+        botStates[bot.id]?.dispatchingMessageID = messageId
+        startSlowWaitCues(for: bot, runKey: messageId)
+        if retry == nil {
+            // Audio playback must never delay the capture handoff or dispatch.
+            Task { [audioCues] in await audioCues.playEarcon(.sent) }
+        }
         var reservationMessageId: String?
         var dispatchAccepted = false
         defer {
-            botStates[bot.id]?.isCommittingOrDispatching = false
+            botStates[bot.id]?.dispatchingMessageID = nil
+            if !dispatchAccepted, slowWaitRunKey == messageId { cancelSlowWaitTimer() }
             if !dispatchAccepted,
                let msgId = reservationMessageId,
                botStates[bot.id]?.pendingDispatch?.messageId == msgId {
@@ -3262,9 +3280,12 @@ public actor VoiceSessionEngine {
         guard let currentState = botStates[bot.id] else { return }
         let draftText = currentState.draft.fullText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !draftText.isEmpty else {
+            cancelSlowWaitTimer()
             phase = .listening(hasDraft: false)
+            statusBanner = "Nothing to send. Listening."
             scheduleIdleCutoff(for: bot)
             publishState()
+            await audioCues.playEarcon(.error)
             return
         }
 
@@ -3286,7 +3307,7 @@ public actor VoiceSessionEngine {
             let prefix = context.isEmpty ? "" : "<voice_context>\(context.joined(separator: " "))</voice_context>\n"
             reservation = PendingDispatch(
                 commandId: "cmd-\(UUID().uuidString.lowercased())",
-                messageId: "msg-\(UUID().uuidString.lowercased())",
+                messageId: messageId,
                 text: draftText,
                 wrappedText: VoicePromptBuilder.wrapUserMessage(prefix + draftText, maxWords: config.maxWords),
                 expectedRevision: currentState.draft.revision,
@@ -3362,9 +3383,10 @@ public actor VoiceSessionEngine {
             // even though the dispatch ACK was lost. Do NOT leave the draft stuck or enter offline!
             if botStates[bot.id]?.acceptedUserMessageIds.contains(reservation.messageId) == true {
                 dispatchAccepted = true
-                if stopAfterReply, sessionGeneration == dispatchSessionGeneration, activeBotId == bot.id,
-                   !isCurrentlySpeaking, let run = botStates[bot.id]?.primaryActiveRun {
-                    statusBanner = "Mic off. Will play one reply."
+                if sessionGeneration == dispatchSessionGeneration, activeBotId == bot.id,
+                   !followUpStarted, !isPausedPhase, !isCurrentlySpeaking, phase.isSessionActive,
+                   let run = botStates[bot.id]?.primaryActiveRun {
+                    if stopAfterReply { statusBanner = "Mic off. Will play one reply." }
                     restorePhaseForActiveRun(run, bot: bot)
                 }
                 publishState()
@@ -3372,6 +3394,7 @@ public actor VoiceSessionEngine {
             }
 
             // Preserve draft and exact reservation IDs on genuine dispatch failure.
+            if slowWaitRunKey == messageId { cancelSlowWaitTimer() }
             botStates[bot.id]?.pendingDispatch?.inFlight = false
             guard sessionGeneration == dispatchSessionGeneration,
                   activeBotId == bot.id,
@@ -3464,18 +3487,9 @@ public actor VoiceSessionEngine {
         }
         publishState()
 
-        await audioCues.playEarcon(.sent)
-
-        guard sessionGeneration == dispatchSessionGeneration,
-              activeBotId == bot.id,
-              phase.isSessionActive else {
-            return
-        }
-
-        guard !followUpStarted, !isCurrentlySpeaking, !isPausedPhase else { return }
         playPendingIfReady(for: bot)
-        if case .working(let runId, _) = phase {
-            startSlowWaitCues(for: bot, runKey: runId)
+        if case .working = phase, slowWaitTask == nil {
+            startSlowWaitCues(for: bot, runKey: messageId)
         }
     }
 
@@ -3483,8 +3497,9 @@ public actor VoiceSessionEngine {
 
     private func handleT3Event(_ event: T3RunEvent) async {
         switch event {
-        case .queued(let threadId, let runId, let userMessageId, let position, _):
+        case .queued(let threadId, let runId, let eventMessageId, let position, _):
             guard let bot = bot(forThreadId: threadId) else { return }
+            let userMessageId = eventMessageId ?? botStates[bot.id]?.activeRuns[runId]?.userMessageId
             let startedAt = clock.now
             var state = botStates[bot.id] ?? PerBotState()
             guard !state.settledRunIDs.contains(runId),
@@ -3498,7 +3513,7 @@ public actor VoiceSessionEngine {
             ))
 
             if bot.id == activeBotId {
-                if let primary = state.primaryActiveRun, case .queued(let primaryId, _, let pos, let start) = primary {
+                if !state.isOtherDispatch(userMessageId), let primary = state.primaryActiveRun, case .queued(let primaryId, _, let pos, let start) = primary {
                     cancelSlowWaitTimer()
                     if (activeScribe != nil || stopAfterReply) && !audioSuspendedByDisconnect && !phase.isListeningLike && !isCurrentlySpeaking {
                         phase = .queued(runId: primaryId, position: pos, startedAt: start)
@@ -3511,8 +3526,9 @@ public actor VoiceSessionEngine {
                 publishState()
             }
 
-        case .working(let threadId, let runId, let userMessageId):
+        case .working(let threadId, let runId, let eventMessageId):
             guard let bot = bot(forThreadId: threadId) else { return }
+            let userMessageId = eventMessageId ?? botStates[bot.id]?.activeRuns[runId]?.userMessageId
             var state = botStates[bot.id] ?? PerBotState()
             guard !state.settledRunIDs.contains(runId),
                   userMessageId.map(state.settledUserMessageIds.contains) != true else { return }
@@ -3547,7 +3563,7 @@ public actor VoiceSessionEngine {
                     phase = .working(runId: activeId, startedAt: start)
                     publishState()
                     if !alreadyTimingSameWork || slowWaitTask == nil {
-                        startSlowWaitCues(for: bot, runKey: activeId)
+                        startSlowWaitCues(for: bot, runKey: primary.userMessageId ?? activeId)
                     }
                 } else {
                     publishState()
@@ -3556,8 +3572,9 @@ public actor VoiceSessionEngine {
                 publishState()
             }
 
-        case .waitingForApproval(let threadId, let runId, let userMessageId):
+        case .waitingForApproval(let threadId, let runId, let eventMessageId):
             guard let bot = bot(forThreadId: threadId) else { return }
+            let userMessageId = eventMessageId ?? botStates[bot.id]?.activeRuns[runId]?.userMessageId
             var state = botStates[bot.id] ?? PerBotState()
             guard !state.settledRunIDs.contains(runId),
                   userMessageId.map(state.settledUserMessageIds.contains) != true else { return }
@@ -3569,6 +3586,10 @@ public actor VoiceSessionEngine {
             botStates[bot.id] = state
 
             if bot.id == activeBotId {
+                if state.isOtherDispatch(userMessageId) || state.obsoleteIDs.contains(runId) {
+                    publishState()
+                    return
+                }
                 // Stop slow-wait ticks immediately on approval wait!
                 cancelSlowWaitTimer()
                 if (activeScribe != nil || stopAfterReply) && !audioSuspendedByDisconnect && !phase.isListeningLike && !isCurrentlySpeaking {
@@ -3604,8 +3625,9 @@ public actor VoiceSessionEngine {
             pendingUpdates.append(turn)
             playPendingIfReady(for: bot)
 
-        case .completed(let threadId, let runId, let userMessageId, let answerText, let openURL, let navigation):
+        case .completed(let threadId, let runId, let eventMessageId, let answerText, let openURL, let navigation):
             guard let bot = bot(forThreadId: threadId) else { return }
+            let userMessageId = eventMessageId ?? botStates[bot.id]?.activeRuns[runId]?.userMessageId
             VoiceDiagnostics.record("reply", "\(bot.id) \(runId) \(userMessageId ?? "-") \(answerText)")
             let split = VoiceTextSplitter.split(answerText)
             let turn = VoiceTurn(
@@ -3656,6 +3678,7 @@ public actor VoiceSessionEngine {
                 guard request.generation == sessionGeneration, bot.id == activeBotId else { return }
             }
             if bot.id == activeBotId {
+                if botStates[bot.id]?.isOtherDispatch(userMessageId) == true { return }
                 cancelSlowWaitTimer()
                 if (activeScribe != nil || stopAfterReply), !audioSuspendedByDisconnect, !isPausedPhase,
                    !state.visibleDraft.isEmpty, state.pendingDispatch == nil {
@@ -3667,9 +3690,10 @@ public actor VoiceSessionEngine {
                 await audioCues.playSoftTick()
             }
 
-        case .failed(let threadId, let runId, let userMessageId, let reason):
+        case .failed(let threadId, let runId, let eventMessageId, let reason):
             VoiceDiagnostics.record("run.failed", runId)
             guard let bot = bot(forThreadId: threadId) else { return }
+            let userMessageId = eventMessageId ?? botStates[bot.id]?.activeRuns[runId]?.userMessageId
             var state = botStates[bot.id] ?? PerBotState()
             guard !state.settledRunIDs.contains(runId),
                   userMessageId.map(state.settledUserMessageIds.contains) != true else { return }
@@ -3685,8 +3709,12 @@ public actor VoiceSessionEngine {
             botStates[bot.id] = state
 
             if bot.id == activeBotId {
+                if obsolete || state.isOtherDispatch(userMessageId) {
+                    publishState()
+                    return
+                }
                 cancelSlowWaitTimer()
-                if stopAfterReply, !obsolete, !isCurrentlySpeaking {
+                if stopAfterReply, !isCurrentlySpeaking {
                     await stopSession()
                     activeError = reason
                     publishState()
@@ -3698,7 +3726,10 @@ public actor VoiceSessionEngine {
                     publishState()
                     return
                 }
-                if (activeScribe != nil || stopAfterReply), !isCurrentlySpeaking, !phase.isListeningLike {
+                if activeScribe != nil, phase.isListeningLike {
+                    publishState()
+                    await audioCues.playEarcon(.error)
+                } else if (activeScribe != nil || stopAfterReply), !isCurrentlySpeaking, !phase.isListeningLike {
                     if let remainingRun = state.primaryActiveRun {
                         restorePhaseForActiveRun(remainingRun, bot: bot)
                     } else {
@@ -3746,7 +3777,7 @@ public actor VoiceSessionEngine {
                         publishState()
                     }
                 } else if case .working(let runId, _) = phase, slowWaitTask == nil {
-                    startSlowWaitCues(for: bot, runKey: runId)
+                    startSlowWaitCues(for: bot, runKey: botStates[bot.id]?.activeRuns[runId]?.userMessageId ?? runId)
                 }
             }
 
@@ -3922,6 +3953,7 @@ public actor VoiceSessionEngine {
         speakingTask?.cancel()
         cancelPostSpeechTask()
 
+        cancelSlowWaitTimer()
         phase = .speaking(replyId: turn.id)
         activeError = nil
         statusBanner = nil
@@ -4210,6 +4242,7 @@ public actor VoiceSessionEngine {
     // MARK: - Timers (Slow Wait, Idle Cutoff, Patient Holding, Undo)
 
     private func startSlowWaitCues(for bot: BotProfile, runKey: String) {
+        guard slowWaitRunKey != runKey else { return }
         cancelSlowWaitTimer()
         slowWaitRunKey = runKey
 
@@ -4237,10 +4270,13 @@ public actor VoiceSessionEngine {
     }
 
     private func isSlowWaitStillActive(botId: String, runKey: String) -> Bool {
-        guard !Task.isCancelled, activeBotId == botId, slowWaitRunKey == runKey else { return false }
-        if case .working = phase {
-            return true
+        // A cancelled task may wake after its replacement starts for the same message.
+        guard !Task.isCancelled, slowWaitRunKey == runKey else { return false }
+        if activeBotId == botId {
+            if case .working = phase { return true }
+            if phase.isListeningLike, !followUpStarted, botStates[botId]?.dispatchingMessageID == runKey { return true }
         }
+        cancelSlowWaitTimer()
         return false
     }
 
@@ -4410,7 +4446,7 @@ public actor VoiceSessionEngine {
         case .working(let runId, _, let startedAt):
             phase = .working(runId: runId, startedAt: startedAt)
             publishState()
-            startSlowWaitCues(for: bot, runKey: runId)
+            startSlowWaitCues(for: bot, runKey: run.userMessageId ?? runId)
         case .queued(let runId, _, let position, let startedAt):
             phase = .queued(runId: runId, position: position, startedAt: startedAt)
             publishState()
@@ -4625,6 +4661,7 @@ public actor VoiceSessionEngine {
         let myGen = speechGeneration
         speakingTask?.cancel()
 
+        cancelSlowWaitTimer()
         phase = .speaking(replyId: "urgent-alert:\(alertId)")
         activeError = nil
         statusBanner = nil
