@@ -182,10 +182,6 @@ struct VoiceScreenView: View {
         return voiceState.bots.filter { !ids.contains($0.id) }
     }
 
-    private var latestBotTurnId: String? {
-        voiceState.currentSessionTurns.last(where: { $0.role == .assistant })?.id
-    }
-
     private var orbShouldAnimate: Bool {
         switch voiceState.phase {
         case .listening, .holding, .grace, .working, .queued, .waitingForApproval, .speaking:
@@ -490,7 +486,7 @@ struct VoiceScreenView: View {
         HStack(spacing: Keys.gap) {
             ReplayKey(replay: voiceState.replayID, previous: voiceState.previousID, next: voiceState.nextID) { id in
                 guard !agentTouches.blocked else { return }
-                appState.replayTurn(id: id)
+                replayTranscript(id)
             }
             .opacity(stopDrag == nil ? 1 : 0)
             if appState.isVoiceSessionActive {
@@ -845,13 +841,23 @@ struct VoiceScreenView: View {
 
     // MARK: - Scrollable Current-Session Transcript
 
-    @State private var transcriptPosition = ScrollPosition(edge: .bottom)
+    @State private var replayRequest: UUID?
+
+    private func replayTranscript(_ id: String) {
+        replayRequest = UUID()
+        appState.replayTurn(id: id)
+    }
+
+    private var transcriptPlayback: TranscriptScroll.Playback {
+        guard case .speaking(let id) = voiceState.phase else { return .idle }
+        return voiceState.playingTurnID == id ? .playing(id) : .preparing
+    }
 
     @State private var copyConfirmation: UUID?
 
     private var transcriptArea: some View {
         Group {
-            ScrollView {
+            TranscriptScrollView(playback: transcriptPlayback, replayRequest: replayRequest) {
                 VStack(alignment: .leading, spacing: 18) {
                     if voiceState.currentSessionTurns.isEmpty && voiceState.liveDraftPreview.isEmpty {
                         emptyTranscriptView
@@ -866,6 +872,7 @@ struct VoiceScreenView: View {
                                 .id(turn.id)
                         } else {
                             botReplyRow(turn)
+                                .transcriptRow(turn.id)
                                 .id(turn.id)
                         }
                     }
@@ -881,6 +888,7 @@ struct VoiceScreenView: View {
                 .padding(.top, 44)
                 .padding(.bottom, 20)
             }
+            .id(voiceState.activeBot?.id)
             .overlay(alignment: .top) {
                 if let confirmation = copyConfirmation {
                     Label("Copied", systemImage: "checkmark")
@@ -896,20 +904,6 @@ struct VoiceScreenView: View {
                             if !Task.isCancelled { copyConfirmation = nil }
                         }
                 }
-            }
-            .scrollIndicators(.hidden)
-            .defaultScrollAnchor(.bottom, for: .initialOffset)
-            .onScrollGeometryChange(for: CGSize.self) { geometry in
-                CGSize(width: geometry.containerSize.height, height: geometry.contentSize.height)
-            } action: { _, _ in
-                transcriptPosition.scrollTo(edge: .bottom)
-            }
-            .scrollPosition($transcriptPosition)
-            .onChange(of: voiceState.activeBot?.id) { _, _ in
-                transcriptPosition.scrollTo(edge: .bottom)
-            }
-            .onChange(of: voiceState.currentSessionTurns.last?.id) { _, _ in
-                transcriptPosition.scrollTo(edge: .bottom)
             }
         }
     }
@@ -949,41 +943,26 @@ struct VoiceScreenView: View {
 
     private func botReplyRow(_ turn: VoiceTurn) -> some View {
         let speaking = isSpeakingTurn(turn.id)
-        let isLatestBotTurn = (turn.id == latestBotTurnId)
-        let isApproval = {
-            if case .waitingForApproval = voiceState.phase { return true }
-            return false
-        }()
-
         return VStack(alignment: .leading, spacing: 6) {
             AssistantReplyText(source: turn.fullText) { copyConfirmation = UUID() }
                 .font(.system(size: replyFontSize))
                 .lineSpacing(5)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            if !speaking || isLatestBotTurn || isApproval {
-                HStack(spacing: 12) {
-                    if !speaking {
-                        Button {
-                            appState.replayTurn(id: turn.id)
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "play.circle")
-                                    .font(.system(size: 13, weight: .semibold))
-                                Text("Tap to replay")
-                                    .font(.caption.weight(.medium))
-                            }
-                            .foregroundStyle(Color.white.opacity(0.46))
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(TactileButtonStyle(shape: Capsule()))
-                    }
-
-
-                    Spacer(minLength: 0)
-                }
+            // Keep every reply the same height while playback moves through history.
+            Button {
+                replayTranscript(turn.id)
+            } label: {
+                Label("Tap to replay", systemImage: "play.circle")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Color.white.opacity(0.46))
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(TactileButtonStyle(shape: Capsule()))
+            .opacity(speaking ? 0 : 1)
+            .disabled(speaking)
+            .accessibilityHidden(speaking)
         }
     }
 
