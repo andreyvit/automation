@@ -45,7 +45,9 @@ Reuse equivalent links. On rename or removal, update only links the app owns, ev
 
 **Reported working · Mobile §3051–3059, 3100, 3118, 3135–3137.** Upload and private Mac staging were observed. The existing LifeBase writer still supplies the daily log. **A staged day is not a logged day.**
 
-**Current staging design · 25 Dec 2026.** A separate helper checks at login and hourly while logged in. Read only the explicitly paired installation. A replacement installation gets a separate destination. Accept complete days only. Recheck dates against phone midnight and refresh after a Mac time-zone change. Preserve newer local copies and unrelated files. Missing remote data must not erase local days. Skip unchanged days and replace valid changed days as a whole. Keep measurements and device identifiers out of logs.
+**Current staging design · 25 Dec 2026.** A separate helper checks at login and hourly while logged in. Read only the explicitly paired installation. A replacement installation gets a separate destination. Accept complete days only in the staging inbox. Recheck dates against phone midnight and refresh after a Mac time-zone change. Preserve newer local copies and unrelated files. Missing remote data must not erase local days. Skip unchanged days and replace valid changed days as a whole. Keep measurements and device identifiers out of logs.
+
+**Source only · 25 Dec 2026.** The [Mac helper](../mac-health-pull.md) keeps today’s partial snapshot for Chief outside the complete-day inbox. Use the phone’s date and check freshness before answering. A missing phone or a bad day fails the check. Other readable days can still arrive. A private status file records the last attempt, last success and error categories without measurements or phone identifiers. This change has not been installed.
 
 **Open.** Before changing writers, compare historical coverage, stop competing writes and decide how to reprocess late Watch corrections. LifeBase can skip a day it already logged. A successful check may have found nothing to transfer.
 

@@ -1,6 +1,6 @@
 # Mac Health pull
 
-The Mac stages finalized Automation Mobile snapshots privately. LifeBase still reads
+The Mac stages completed days privately and keeps a separate preview for Chief. LifeBase still reads
 the existing Health Auto Export writer's iCloud folder. This agent never writes
 there or edits LifeBase config. Staging alone does **not** update HealthLog.
 Before a separate cutover, check historical coverage and stop competing writers.
@@ -17,9 +17,12 @@ discovers devices by scanning uploads. A new pin gets a separate directory.
 - Mac — `~/Library/Application Support/Automation/HealthPull/<uuid>/`
 - Both use `HealthAutoExport-YYYY-MM-DD.json`.
 
-The SSH reader runs in memory and reads only the pinned directory. A missing
-directory or no complete days is a successful no-op. The agent does not delete
-local days when server files disappear. It skips unchanged files using the
+The SSH reader runs in memory and reads only the pinned directory. If the
+directory is missing or contains no matching exports, the pull reports
+`no_matching_phone`. Check the pin and the first phone upload. Never select
+another phone automatically. A partial day alone can establish a match.
+The agent does not delete local completed days when server files disappear.
+It skips unchanged completed files using the
 server inode, mtime and size, assuming atomic server replacement. A change of
 Mac time zone triggers a refresh.
 
@@ -28,7 +31,36 @@ server's metric merge. It preserves JSON bytes, sets the file mtime to the lates
 of queriedThrough and both next midnights, then atomically renames the synced
 0600 temp file. A source marker in an extended attribute identifies files the
 bridge owns. Unmarked exports, invalid snapshots and stale revisions fail closed.
-A failure can defer later days until the next successful run.
+A bad day fails the check but does not block later days. The next run retries
+failed days. A broken connection can still interrupt the rest of a transfer.
+
+## Today's preview for Chief
+
+Only the pinned phone's incomplete snapshot for its current local date goes
+to `HealthPull/Chief/<uuid>/today.json`. It is private, outside the completed
+inbox, and never a LifeBase input. The next pull drops an expired preview.
+Sleep or a failed pull can leave the file behind. Never rely on its name alone.
+
+Use `health_pull.read_today(folder, device, now)` with the pinned device,
+its complete-day folder and the current time with UTC offset. It returns the
+original JSON bytes or no result after phone midnight or when a completed
+file exists. Check `queriedThrough` before answering and identify the snapshot
+as partial. A missing or stale preview does not mean zero activity.
+
+## Status
+
+`HealthPull/status.json` is a private report for the job. It contains only UTC
+`lastAttempt`, `lastSuccess` (null until the first successful check), and
+`errors`. A failed check retains the previous success. The times describe
+the pull, not how current the measurements are. If the report stops updating,
+check the job and directory permissions.
+
+- `configuration` — check the pin, local directory and time zone.
+- `transfer` — check SSH access and the server reader.
+- `no_matching_phone` — no matching exports under the pinned installation.
+- `remote_day` — a server file could not be read or decoded.
+- `invalid_or_unwritable_day` — a snapshot failed validation or safe publication.
+- `preview` — the helper could not safely check or retire the preview.
 
 ## Operation
 
@@ -43,7 +75,8 @@ noninteractive SSH with a known host key. From the repo root, run
 The installer pulls once, copies the script outside the repo, and registers a
 per-user LaunchAgent at login and hourly while logged in. It refuses to replace
 an existing installation. No snapshot contents or device IDs go to logs.
-A zero exit code confirms a successful check, not that uploads exist.
+A zero exit code can mean every completed file was already current.
+Updating the checkout does not update an installed copy.
 
 ```sh
 job="gui/$(id -u)/com.andreyvit.automation.health-pull"
