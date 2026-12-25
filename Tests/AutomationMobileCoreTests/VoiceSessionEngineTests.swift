@@ -645,6 +645,7 @@ private actor FakeTTSClient: TTSStreamClient {
     }
     private var hold = false
     func holdPlayback() { hold = true }
+    func resumePlayback() { hold = false }
 
     func synthesizeStream(text: String, voiceId: String) async throws -> AsyncThrowingStream<Data, Error> {
         calls.append(Call(text: text, voiceId: voiceId))
@@ -842,6 +843,114 @@ final class VoiceSessionEngineTests: XCTestCase {
             return false
         }
         return id
+    }
+
+    func testAcceptedUpdateSurvivesSteerWithoutReplayingOldEventsOrFinals() async throws {
+        for order in ["draft", "preparing", "historyFirst", "lostAck"] {
+            let h = await EngineHarness.make()
+            defer { Task { await h.engine.shutdown() } }
+            let old = try await sendQuestion(h, play: false)
+            let thread = EngineHarness.chiefBot.threadId
+            let scribe = try XCTUnwrap(h.scribeFactory.latestSession)
+            let row = historyRow("abc", "Important progress")
+            let progress = T3RunEvent.commentary(threadId: thread, runId: "run", userMessageId: old,
+                                                messageId: "abc", text: row.fullText)
+            if order == "preparing" {
+                await h.transport.emit(progress)
+                await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+            }
+            await scribe.emit(.partial("One more thing"))
+            await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "One more thing" }
+            if order == "historyFirst" { await h.transport.snapshot([row], fresh: ["abc"]) }
+            if order != "preparing" { await h.transport.emit(progress) }
+            // The next callback is a barrier even if history already showed the first row.
+            await h.transport.emit(.commentary(threadId: thread, runId: "run", userMessageId: old,
+                                               messageId: "marked", text: "▶ Disposable"))
+            await h.clock.waitUntil { await h.engine.currentState().currentSessionTurns.last?.canonicalMessageId == "marked" }
+
+            // Phone trace: an update arrived during dictation, 11.800 s before
+            // acceptance of a steer. Its final followed 3.877 s after acceptance.
+            await h.clock.advance(by: 11.800)
+            XCTAssertFalse(h.recorder.snapshot().contains { $0.kind == "ttsPlay:start" })
+            await h.transport.setReceiptRun("run")
+            if order == "lostAck" {
+                await h.transport.setShouldFailDispatch(true)
+                await h.transport.setPreAckHook { msg in
+                    await h.transport.emit(.working(threadId: thread, runId: "run", userMessageId: msg.messageId))
+                    await h.clock.waitUntil { await h.engine.currentState().lastAcceptedMessageID == msg.messageId }
+                }
+            }
+            await h.engine.tapOrb()
+            let sent = await h.transport.attemptedDispatches
+            let new = try XCTUnwrap(sent.last?.messageId)
+            XCTAssertEqual(sent.count, 2)
+            XCTAssertTrue(sent.last?.text.contains("has not heard") == true)
+            await h.transport.emit(.working(threadId: thread, runId: "run", userMessageId: new))
+            await h.transport.emit(.commentary(threadId: thread, runId: "run", userMessageId: new,
+                                               messageId: "abc", text: row.fullText))
+            await h.transport.emit(.commentary(threadId: thread, runId: "run", userMessageId: old,
+                                               messageId: "stale", text: "Old callback"))
+            await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+            await h.clock.advance(by: 0.12)
+            await h.clock.waitUntil { h.recorder.snapshot().contains { $0.kind == "ttsPlay:end" } }
+            let played = await h.engine.currentState()
+            XCTAssertEqual(played.lastSpokenTurnID, played.currentSessionTurns.first { $0.canonicalMessageId == "abc" }?.id, order)
+            XCTAssertFalse(played.currentSessionTurns.contains { $0.canonicalMessageId == "stale" })
+            await h.clock.advance(by: 3.757)
+            let final = T3RunEvent.completed(threadId: thread, runId: "run", userMessageId: new,
+                                             answerText: "Final", messageId: "fin")
+            await h.transport.emit(final)
+            await h.transport.emit(final)
+            await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+            await h.clock.advance(by: 0.12)
+            await h.clock.waitUntil { h.recorder.snapshot().filter { $0.kind == "ttsPlay:end" }.count == 2 }
+            let calls = await h.tts.calls
+            XCTAssertEqual(calls.suffix(2).map(\.text), [row.fullText, "Final"], order)
+            XCTAssertEqual(h.recorder.snapshot().filter { $0.kind == "ttsPlay:start" }.count, 2)
+        }
+    }
+
+    func testUnstartedUpdateResumesOnlyAfterRouteLossInSameChat() async throws {
+        for action in ["route", "stop", "switch", "tap"] {
+            let h = await EngineHarness.make()
+            defer { Task { await h.engine.shutdown() } }
+            let owner = try await sendQuestion(h, play: false)
+            await h.tts.holdPlayback()
+            h.audioIO.deferNextStart()
+            await h.transport.emit(.commentary(threadId: EngineHarness.chiefBot.threadId, runId: "run",
+                                               userMessageId: owner, messageId: "p", text: "Important progress"))
+            await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+            await h.clock.advance(by: 0.12)
+            await h.clock.waitUntil { h.recorder.snapshot().contains { $0.kind == "ttsPlay:start" } }
+            let staleStart = try XCTUnwrap(h.audioIO.takeStart())
+            await h.tts.resumePlayback()
+            switch action {
+            case "route":
+                await h.engine.handleAudioRouteDisconnected()
+                await h.engine.tapOrb()
+            case "stop":
+                await h.engine.stopSession()
+                await h.engine.tapOrb()
+            case "switch":
+                await h.engine.selectBot(id: EngineHarness.patientBot.id)
+                await h.engine.selectBot(id: EngineHarness.chiefBot.id)
+            default:
+                await h.engine.tapOrb()
+            }
+            await staleStart()
+            let state = await h.engine.currentState()
+            XCTAssertNil(state.playingTurnID)
+            XCTAssertNil(state.lastSpokenTurnID)
+            if action == "route" {
+                await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+                await h.clock.advance(by: 0.12)
+                await h.clock.waitUntil { await h.engine.currentState().lastSpokenTurnID != nil }
+            } else {
+                await h.clock.advance(by: 1)
+            }
+            let calls = await h.tts.calls
+            XCTAssertEqual(calls.filter { $0.text == "Important progress" }.count, action == "route" ? 2 : 1, action)
+        }
     }
 
     func testMarkedProgressDuringDictationStaysSilentAcrossHistoryAndReplaysCleanly() async throws {
@@ -1079,7 +1188,7 @@ final class VoiceSessionEngineTests: XCTestCase {
         XCTAssertEqual(calls.map(\.text), ["First", "Second"])
     }
 
-    func testFollowUpSupersedesHeldProgressAndFinal() async throws {
+    func testFollowUpPreservesUnmarkedUpdateButSupersedesHeldFinal() async throws {
         let h = await EngineHarness.make()
         defer { Task { await h.engine.shutdown() } }
         let owner = try await sendQuestion(h, play: false)
@@ -1092,9 +1201,10 @@ final class VoiceSessionEngineTests: XCTestCase {
                                            answerText: "Old answer", messageId: "f"))
         await h.clock.waitUntil { await !h.engine.currentState().isBusy }
         await h.engine.tapOrb()
+        await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
         await h.clock.advance(by: 1)
         let calls = await h.tts.calls
-        XCTAssertTrue(calls.isEmpty)
+        XCTAssertEqual(calls.map(\.text), ["Checking"])
         let state = await h.engine.currentState()
         XCTAssertEqual(state.currentSessionTurns.map(\.fullText), ["Check flights", "Checking", "Old answer", "Also hotels"])
     }

@@ -275,7 +275,8 @@ public struct VoiceTurn: Sendable, Equatable, Identifiable {
     public let canonicalMessageId: String?
     // Only the automatic queue marks its own copies. A result or explicit
     // replay remains essential even when its text starts with a triangle.
-    fileprivate var disposable = false
+    fileprivate enum QueueKind { case reply, acceptedUpdate, disposable }
+    fileprivate var queueKind = QueueKind.reply
 
     private static func markerBody(_ text: String) -> Substring? {
         guard let first = text.first, first == "▶" || first == "▶︎" || first == "▶️" else { return nil }
@@ -767,14 +768,15 @@ public actor VoiceSessionEngine {
             }
             guard let pending = pendingDispatch, pending.messageId == userMessageId else { return }
             // A transport event naming the message proves acceptance even if its ACK was lost.
-            // Only now may older replies lose automatic playback eligibility.
+            // Supersede older answers and reject subsequent stale callbacks.
+            // An update already admitted to speech survives a change of owner.
             for run in activeRuns.values where run.userMessageId != userMessageId {
                 obsoleteIDs.insert(run.runId)
                 if let id = run.userMessageId { obsoleteIDs.insert(id) }
             }
             let held = Set(pendingRepliesToSpeak.map(\.id))
             queue.removeAll { turn in
-                turn.botId == botId && turn.userMessageId != userMessageId &&
+                turn.queueKind != .acceptedUpdate && turn.botId == botId && turn.userMessageId != userMessageId &&
                     (turn.userMessageId != nil || held.contains(turn.id))
             }
             pendingRepliesToSpeak.removeAll { $0.userMessageId != userMessageId }
@@ -2143,7 +2145,13 @@ public actor VoiceSessionEngine {
         }
     }
 
+    private func skipInterruptedUpdate() {
+        guard let turn = deliveryTurn, turn.queueKind == .acceptedUpdate else { return }
+        pendingUpdates.removeAll { $0.id == turn.id }
+    }
+
     private func acceptInterruption(bot: BotProfile, bufferedPCM: [Data]) async {
+        skipInterruptedUpdate()
         let expectedSessionGen = sessionGeneration
         activeBargeInToken = nil
         afterBargeIn = true
@@ -2219,8 +2227,11 @@ public actor VoiceSessionEngine {
     /// reopen the mic, send a draft, or auto-play TTS until the user explicitly resumes.
     public func handleAudioRouteDisconnected() async {
         VoiceDiagnostics.record("handleAudioRouteDisconnected")
-        // Synchronously invalidate all in-flight session transitions BEFORE any `await`.
+        // A route failure can occur between accepting an update and scheduling
+        // its first PCM buffer. Only explicit resume in this same chat may play it.
+        let waiting = pendingUpdates.filter { $0.queueKind == .acceptedUpdate }
         sessionGeneration &+= 1
+        pendingUpdates = waiting
         speechEpoch &+= 1
         activeBargeInToken = nil
         audioSuspendedByDisconnect = true
@@ -3870,6 +3881,12 @@ public actor VoiceSessionEngine {
                 botStates[bot.id]?.pendingDispatch?.inFlight = false
             }
             releaseBufferedHistory(for: bot)
+            // A working event can confirm the send before a lost ACK or an
+            // early terminal callback. Those paths bypass the normal ACK drain.
+            if dispatchAccepted, sessionGeneration == dispatchSessionGeneration,
+               pendingUpdates.contains(where: { $0.queueKind == .acceptedUpdate }) {
+                playPendingIfReady(for: bot)
+            }
         }
 
         speechEpoch &+= 1
@@ -4407,7 +4424,9 @@ public actor VoiceSessionEngine {
                 state.settledUserMessageIds.insert(userMessageId)
             }
             supersedeProgress(botID: bot.id, runID: runId)
-            if !isPlayMode { pendingUpdates.removeAll { $0.botId == bot.id && $0.runId == runId } }
+            if !isPlayMode {
+                pendingUpdates.removeAll { $0.botId == bot.id && $0.runId == runId && $0.queueKind != .acceptedUpdate }
+            }
             state.removeRun(runId: runId, userMessageId: userMessageId)
             state.unresolvedRuns.insert(runId)
             let obsolete = state.obsoleteIDs.remove(runId) != nil || userMessageId.map(state.obsoleteIDs.contains) == true
@@ -4644,7 +4663,9 @@ public actor VoiceSessionEngine {
         var update = turn
         if turn.markedProgress {
             guard canQueueProgress(state) else { return }
-            update.disposable = true
+            update.queueKind = .disposable
+        } else {
+            update.queueKind = .acceptedUpdate
         }
         pendingUpdates.append(update)
     }
@@ -4655,8 +4676,8 @@ public actor VoiceSessionEngine {
     }
 
     private func discardProgress(where matches: (VoiceTurn) -> Bool) {
-        pendingUpdates.removeAll { $0.disposable && matches($0) }
-        guard let turn = preparingReply, turn.disposable, matches(turn),
+        pendingUpdates.removeAll { $0.queueKind == .disposable && matches($0) }
+        guard let turn = preparingReply, turn.queueKind == .disposable, matches(turn),
               let bot = activeBotProfile(), bot.id == turn.botId else { return }
         // Cancel only synthesis and the lead-in. Once committed, preparingReply
         // is nil and the current audio must finish. Keep the monitor token.
@@ -4674,7 +4695,8 @@ public actor VoiceSessionEngine {
               let state = botStates[bot.id] else { return false }
         pendingUpdates.removeAll { update in
             guard update.hasSpeech else { return true }
-            guard let run = update.runId, let owner = update.userMessageId else { return false }
+            guard update.queueKind != .acceptedUpdate, let run = update.runId,
+                  let owner = update.userMessageId else { return false }
             return state.obsoleteIDs.contains(run) || state.obsoleteIDs.contains(owner)
                 || (state.activeRuns[run].map { $0.userMessageId != owner } ?? false)
         }
@@ -4782,6 +4804,9 @@ public actor VoiceSessionEngine {
     private func didStartPlayback(_ id: String, token: UUID) {
         guard playbackToken == token, phase == .speaking(replyId: id) else { return }
         playingTurnID = id
+        playbackStarted = true
+        if let botID = activeBotId { botStates[botID]?.lastSpokenTurnID = id }
+        pendingUpdates.removeAll { $0.id == id && $0.queueKind == .acceptedUpdate }
         publishState()
     }
 
@@ -4836,11 +4861,11 @@ public actor VoiceSessionEngine {
             guard !Task.isCancelled, speechGeneration == generation else { return }
         }
 
-        // Commit playback only once audio is ready. Speech/onset can cancel preparation
-        // until this actor turn, and the queue retains the reply until this point.
+        // Keep an accepted update reserved through audio setup. didStartPlayback
+        // consumes it once the first buffer is scheduled or the narrator starts.
         if preparingReply != nil {
             preparingReply = nil
-            pendingUpdates.removeAll { $0.id == turn.id }
+            pendingUpdates.removeAll { $0.id == turn.id && $0.queueKind != .acceptedUpdate }
             botStates[bot.id]?.pendingRepliesToSpeak.removeAll { $0.id == turn.id }
             if !candidate.isEmpty, autoListenAfter {
                 candidate.preserveProvisionalOnDisconnect()
@@ -4866,9 +4891,6 @@ public actor VoiceSessionEngine {
                 guard !Task.isCancelled, speechGeneration == generation else { return }
             }
             VoiceDiagnostics.record("play.start", "\(turn.id) \(preparationStart.duration(to: .now))")
-            playbackStarted = true
-            botStates[bot.id]?.lastSpokenTurnID = turn.id
-            publishState()
             do {
                 try await audioIO.playPCM24kStream(audio, onStart: playbackStartHandler(for: turn.id))
             } catch is CancellationError {
@@ -4904,9 +4926,6 @@ public actor VoiceSessionEngine {
             guard !Task.isCancelled, speechGeneration == generation else { return }
         }
         if fallback && !spoken.isEmpty {
-            playbackStarted = true
-            botStates[bot.id]?.lastSpokenTurnID = turn.id
-            publishState()
             await audioCues.speakNarrator(spoken, onStart: playbackStartHandler(for: turn.id))
             guard !Task.isCancelled, speechGeneration == generation else { return }
             clearPlayingTurn()
@@ -4947,7 +4966,11 @@ public actor VoiceSessionEngine {
             replyPlayedAt[bot.id] = clock.now
         }
         playbackStarted = false
-        if deliveryTurn != nil { botStates[bot.id]?.unheard = nil }
+        if let turn = deliveryTurn {
+            // A short utterance can finish before its delegate callback.
+            pendingUpdates.removeAll { $0.id == turn.id }
+            botStates[bot.id]?.unheard = nil
+        }
         deliveryTurn = nil
     }
 
@@ -5008,6 +5031,7 @@ public actor VoiceSessionEngine {
     }
 
     private func interruptSpeakingAndListen(for bot: BotProfile) async {
+        skipInterruptedUpdate()
         if preparingReply != nil, !isPlayMode, activeScribe != nil {
             reserveListening(for: bot)
             await audioCues.playEarcon(.ready)

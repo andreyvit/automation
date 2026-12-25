@@ -92,6 +92,8 @@ Scrolling back to read takes control. During playback, scrolling farther down a 
 
 **Disposable progress · Andrey via Mobile, 25 Dec 2026 at 15:59. Implemented in source. Phone release pending.** To avoid hearing stale updates after dictation, an agent can start a progress message with `▶ ` (U+25B6, optional text or emoji variation selector, then whitespace and a body). Keep the marker in chat. Omit it from speech, including explicit replay. While dictation or a listening hold blocks speech, skip automatic playback and its cue for marked updates. A newer update or result from the same run replaces only marked progress that has not started playing. Let audible speech finish. Keep unmarked messages, confirmed results and explicit replay. Never infer a shared run when the ID is missing. Leave user text, standalone triangles and triangles inside prose alone.
 
+**Updates during dictation · Andrey via Mobile, 25 Dec 2026, 17:09. Phone release pending.** A follow-up caused the phone to skip an unmarked update it had already received. Read that update once when dictation clears, even if the follow-up steers the same run. Keep rejecting late events from an obsolete turn and superseded final answers. If the audio route fails before playback starts, keep the update for a manual resume in that chat. Honor deliberate interruption, Stop and chat switches.
+
 ### VC5a · What goes with the message
 
 Keep reusable voice instructions in one shared guide. The phone supplies local time because the server may be in another time zone. Keep instructions and playback notes out of chat bubbles. The user wants short, natural replies. A rigid paragraph limit was never settled.
