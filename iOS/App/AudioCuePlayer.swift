@@ -69,6 +69,10 @@ final class AudioCuePlayer: AudioCueSink, @unchecked Sendable {
         await narrator.speak(text)
     }
 
+    func speakNarrator(_ text: String, onStart: @escaping @Sendable () async -> Void) async {
+        await narrator.speak(text, onStart: onStart)
+    }
+
     func stopNarrator() async {
         await narrator.stop()
     }
@@ -180,6 +184,7 @@ final class AudioCuePlayer: AudioCueSink, @unchecked Sendable {
 @MainActor
 final class OnDeviceNarrator: NSObject, AVSpeechSynthesizerDelegate {
     private let synthesizer = AVSpeechSynthesizer()
+    private var starts: [ObjectIdentifier: @Sendable () async -> Void] = [:]
     private var continuationsByUtterance: [ObjectIdentifier: CheckedContinuation<Void, Never>] = [:]
 
     override init() {
@@ -187,7 +192,7 @@ final class OnDeviceNarrator: NSObject, AVSpeechSynthesizerDelegate {
         synthesizer.delegate = self
     }
 
-    func speak(_ text: String) async {
+    func speak(_ text: String, onStart: (@Sendable () async -> Void)? = nil) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !Task.isCancelled else { return }
 
@@ -205,6 +210,7 @@ final class OnDeviceNarrator: NSObject, AVSpeechSynthesizerDelegate {
                     return
                 }
                 continuationsByUtterance[utteranceID] = continuation
+                starts[utteranceID] = onStart
                 synthesizer.speak(utterance)
             }
         } onCancel: {
@@ -219,6 +225,7 @@ final class OnDeviceNarrator: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     private func cancelUtterance(id: ObjectIdentifier) {
+        starts[id] = nil
         if let cont = continuationsByUtterance.removeValue(forKey: id) {
             if synthesizer.isSpeaking {
                 synthesizer.stopSpeaking(at: .immediate)
@@ -231,6 +238,7 @@ final class OnDeviceNarrator: NSObject, AVSpeechSynthesizerDelegate {
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
+        starts.removeAll()
         let pending = continuationsByUtterance
         continuationsByUtterance.removeAll()
         for cont in pending.values {
@@ -239,8 +247,17 @@ final class OnDeviceNarrator: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     private func finishUtterance(id: ObjectIdentifier) {
+        starts[id] = nil
         if let cont = continuationsByUtterance.removeValue(forKey: id) {
             cont.resume()
+        }
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
+        let id = ObjectIdentifier(utterance)
+        Task { @MainActor [weak self] in
+            let callback = self?.starts.removeValue(forKey: id)
+            await callback?()
         }
     }
 

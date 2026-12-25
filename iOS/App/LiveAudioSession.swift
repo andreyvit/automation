@@ -1098,6 +1098,11 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
     // MARK: - 24 kHz PCM Streaming TTS Playback
 
     func playPCM24kStream(_ stream: AsyncThrowingStream<Data, Error>) async throws {
+        try await playPCM24kStream(stream, onStart: {})
+    }
+
+    func playPCM24kStream(_ stream: AsyncThrowingStream<Data, Error>, onStart: @escaping @Sendable () async -> Void) async throws {
+        var started = false
         let tracker = BufferDrainTracker()
         let myGen: UInt64 = try await withCheckedThrowingContinuation { continuation in
             queue.async { [self] in
@@ -1154,6 +1159,10 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                 let scheduled = await scheduleTTSBuffer(buffer, generation: myGen, tracker: tracker)
                 if !scheduled {
                     throw CancellationError()
+                }
+                if !started {
+                    started = true
+                    await onStart()
                 }
             }
 

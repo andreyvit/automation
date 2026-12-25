@@ -35,7 +35,15 @@ public protocol AudioCueSink: Sendable {
     func playEarcon(_ earcon: AudioEarcon) async
     func playSoftTick() async
     func speakNarrator(_ text: String) async
+    func speakNarrator(_ text: String, onStart: @escaping @Sendable () async -> Void) async
     func stopNarrator() async
+}
+
+public extension AudioCueSink {
+    func speakNarrator(_ text: String, onStart: @escaping @Sendable () async -> Void) async {
+        await onStart()
+        await speakNarrator(text)
+    }
 }
 
 public protocol VoiceAudioIO: Sendable {
@@ -48,6 +56,7 @@ public protocol VoiceAudioIO: Sendable {
     ) async throws
     func stopCapture() async
     func playPCM24kStream(_ stream: AsyncThrowingStream<Data, Error>) async throws
+    func playPCM24kStream(_ stream: AsyncThrowingStream<Data, Error>, onStart: @escaping @Sendable () async -> Void) async throws
     func renderedSpeechSeconds() -> Double?
     func stopPlayback() async
     func deactivateSession() async
@@ -64,6 +73,10 @@ public protocol VoiceAudioIO: Sendable {
 }
 
 public extension VoiceAudioIO {
+    func playPCM24kStream(_ stream: AsyncThrowingStream<Data, Error>, onStart: @escaping @Sendable () async -> Void) async throws {
+        await onStart()
+        try await playPCM24kStream(stream)
+    }
     func pendingInterruptionAudio() async -> [Data] { [] }
     var needsEchoProtection: Bool { true }
     func renderedSpeechSeconds() -> Double? { nil }
@@ -346,6 +359,8 @@ public struct VoiceUIState: Sendable, Equatable {
     public let bots: [BotPillState]
     public let phase: VoicePhase
     public let orbLabel: String
+    /// First PCM buffer scheduled or narrator started, excluding preparation and cues.
+    public let playingTurnID: String?
     public let lastSpokenTurnID: String?
     public let sendingMessageID: String?
     public let lastAcceptedMessageID: String?
@@ -383,7 +398,8 @@ public struct VoiceUIState: Sendable, Equatable {
         canTurnMicOn: Bool = false,
         isCapturing: Bool = false,
         isPlayMode: Bool = false,
-        replayCursorID: String? = nil
+        replayCursorID: String? = nil,
+        playingTurnID: String? = nil
     ) {
         let playable = currentSessionTurns.filter { $0.role == .assistant && $0.hasSpeech }.map(\.id)
         let cursor = replayCursorID.flatMap { playable.firstIndex(of: $0) } ?? (playable.count - 1)
@@ -395,6 +411,7 @@ public struct VoiceUIState: Sendable, Equatable {
         self.bots = bots
         self.phase = phase
         self.orbLabel = orbLabel
+        self.playingTurnID = playingTurnID
         self.lastSpokenTurnID = lastSpokenTurnID
         self.sendingMessageID = sendingMessageID
         self.lastAcceptedMessageID = lastAcceptedMessageID
@@ -965,6 +982,8 @@ public actor VoiceSessionEngine {
     private var echoCandidate: String?
     private var echoEligible = false
     private var followUpStarted = false
+    private var playingTurnID: String?
+    private var playbackToken: UUID?
     private var playbackStarted = false
     private var replyTiming: SpeechTiming?
     private let onCommand: (@Sendable (VoiceCommand) async -> Void)?
@@ -1136,7 +1155,8 @@ public actor VoiceSessionEngine {
             canTurnMicOn: canTurnMicOn,
             isCapturing: activeScribe != nil,
             isPlayMode: isPlayMode,
-            replayCursorID: activeState.replayCursorID ?? (playbackStarted ? activeState.lastSpokenTurnID : nil)
+            replayCursorID: activeState.replayCursorID ?? (playbackStarted ? activeState.lastSpokenTurnID : nil),
+            playingTurnID: playingTurnID
         )
     }
 
@@ -1895,6 +1915,8 @@ public actor VoiceSessionEngine {
         cancelGraceTimer()
         cancelPatientHoldingTimer()
         cancelIdleCutoffTimer()
+        playbackToken = nil
+        playingTurnID = nil
         phase = .speaking(replyId: turnId)
         publishState()
 
@@ -4496,6 +4518,26 @@ public actor VoiceSessionEngine {
         }
     }
 
+    // A delayed narrator callback can arrive after cancellation or a replay of the same row.
+    private func playbackStartHandler(for id: String) -> @Sendable () async -> Void {
+        let token = UUID()
+        playbackToken = token
+        return { [weak self] in await self?.didStartPlayback(id, token: token) }
+    }
+
+    private func didStartPlayback(_ id: String, token: UUID) {
+        guard playbackToken == token, phase == .speaking(replyId: id) else { return }
+        playingTurnID = id
+        publishState()
+    }
+
+    private func clearPlayingTurn() {
+        playbackToken = nil
+        guard playingTurnID != nil else { return }
+        playingTurnID = nil
+        publishState()
+    }
+
     private func runSpeakingPipeline(
         turn: VoiceTurn,
         bot: BotProfile,
@@ -4574,7 +4616,7 @@ public actor VoiceSessionEngine {
             botStates[bot.id]?.lastSpokenTurnID = turn.id
             publishState()
             do {
-                try await audioIO.playPCM24kStream(audio)
+                try await audioIO.playPCM24kStream(audio, onStart: playbackStartHandler(for: turn.id))
             } catch is CancellationError {
                 // The audio device can refuse playback before the route-loss
                 // callback reaches this actor. Never advance to the next cue.
@@ -4586,6 +4628,7 @@ public actor VoiceSessionEngine {
                 VoiceDiagnostics.record("play.error", String((error as NSError).code))
             }
             guard !Task.isCancelled, speechGeneration == generation else { return }
+            clearPlayingTurn()
             // A candidate may be in flight as the last PCM buffer drains.
             if let probe = intentTask { await probe.value }
             guard !Task.isCancelled, speechGeneration == generation else { return }
@@ -4610,8 +4653,9 @@ public actor VoiceSessionEngine {
             playbackStarted = true
             botStates[bot.id]?.lastSpokenTurnID = turn.id
             publishState()
-            await audioCues.speakNarrator(spoken)
+            await audioCues.speakNarrator(spoken, onStart: playbackStartHandler(for: turn.id))
             guard !Task.isCancelled, speechGeneration == generation else { return }
+            clearPlayingTurn()
             recentPlayback = audioIO.needsEchoProtection ? (bot.id, String(spoken.suffix(160)), clock.now) : nil
             finishSpokenTurn(bot: bot, spoken: spoken)
             if advanceReplay(for: bot) { return }
@@ -4748,6 +4792,7 @@ public actor VoiceSessionEngine {
         }
         deliveryTurn = nil
         playbackStarted = false
+        clearPlayingTurn()
         replyTiming = nil
         speechGeneration &+= 1
         activeBargeInToken = nil

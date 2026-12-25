@@ -276,6 +276,28 @@ private final class FakeVoiceAudioIO: VoiceAudioIO, @unchecked Sendable {
         }
     }
 
+    private var deferStart = false
+    private var deferredStart: (@Sendable () async -> Void)?
+
+    func deferNextStart() { lock.withLock { deferStart = true } }
+    func takeStart() -> (@Sendable () async -> Void)? {
+        lock.withLock {
+            defer { deferredStart = nil }
+            return deferredStart
+        }
+    }
+
+    func playPCM24kStream(_ stream: AsyncThrowingStream<Data, Error>, onStart: @escaping @Sendable () async -> Void) async throws {
+        let deferred = lock.withLock {
+            guard deferStart else { return false }
+            deferStart = false
+            deferredStart = onStart
+            return true
+        }
+        if !deferred { await onStart() }
+        try await playPCM24kStream(stream)
+    }
+
     func playPCM24kStream(_ stream: AsyncThrowingStream<Data, Error>) async throws {
         recorder.record("ttsPlay:start")
         for try await _ in stream {
@@ -4705,6 +4727,57 @@ private final class LockedIDRecorder: @unchecked Sendable {
 }
 
 extension VoiceSessionEngineTests {
+    func testPlayingTurnWaitsForPCMAndRejectsOldStartAfterReplay() async throws {
+        let h = await EngineHarness.make(historyCount: 2)
+        defer { Task { await h.engine.shutdown() } }
+        await h.tts.holdPlayback()
+        h.audioIO.deferNextStart()
+        await h.engine.replayTurn(id: "bot-chief-0")
+        await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+        await h.clock.advance(by: 0.12)
+        await h.clock.waitUntil { h.recorder.snapshot().contains { $0.kind == "ttsPlay:start" } }
+        let start = try XCTUnwrap(h.audioIO.takeStart())
+        let preparing = await h.engine.currentState()
+        XCTAssertEqual(preparing.phase, .speaking(replyId: "bot-chief-0"))
+        XCTAssertNil(preparing.playingTurnID)
+        await start()
+        let playing = await h.engine.currentState()
+        XCTAssertEqual(playing.playingTurnID, "bot-chief-0")
+        await h.engine.replayTurn(id: "bot-chief-0")
+        await start()
+        let restarted = await h.engine.currentState()
+        XCTAssertNil(restarted.playingTurnID)
+        await h.engine.stopSession()
+        let stopped = await h.engine.currentState()
+        XCTAssertNil(stopped.playingTurnID)
+    }
+
+    func testPlayingTurnNarratorClearsBetweenQueuedReplies() async throws {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        let a = historyRow("a", "First")
+        let b = historyRow("b", "Second")
+        await h.transport.snapshot([a, b])
+        await h.tts.setShouldFail(true)
+        await h.engine.replayTurn(id: a.id)
+        for row in [a, b] {
+            await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+            let cue = await h.engine.currentState()
+            XCTAssertNil(cue.playingTurnID)
+            XCTAssertEqual(cue.phase, .speaking(replyId: row.id))
+            h.audioCues.suspendNextNarrator(matching: row.fullText)
+            await h.clock.advance(by: 0.12)
+            await h.clock.waitUntil { h.audioCues.isNarratorSuspended }
+            let playing = await h.engine.currentState()
+            XCTAssertEqual(playing.playingTurnID, row.id)
+            h.audioCues.releaseSuspendedNarrator()
+        }
+        await h.clock.waitUntil { await h.engine.currentState().phase == .idle }
+        let finished = await h.engine.currentState()
+        XCTAssertNil(finished.playingTurnID)
+        XCTAssertEqual(finished.lastSpokenTurnID, b.id)
+    }
+
     func testReplayNavigationWalksBothWaysAndContinuesThroughLatest() async throws {
         for mode in ["stopped", "play", "listening", "paused"] {
             let h = await EngineHarness.make()
