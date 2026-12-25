@@ -4704,6 +4704,170 @@ private final class LockedIDRecorder: @unchecked Sendable {
     }
 }
 
+extension VoiceSessionEngineTests {
+    func testReplayNavigationWalksBothWaysAndContinuesThroughLatest() async throws {
+        for mode in ["stopped", "play", "listening", "paused"] {
+            let h = await EngineHarness.make()
+            defer { Task { await h.engine.shutdown() } }
+            let a = historyRow("a", "First")
+            let b = historyRow("b", "▶ Second")
+            let c = historyRow("c", "Third")
+            let user = VoiceTurn(role: .user, botId: a.botId, fullText: "Question",
+                                 spokenText: "Question", createdAt: .distantPast)
+            let silent = VoiceTurn(role: .assistant, botId: a.botId, fullText: "Details",
+                                   spokenText: "  ", createdAt: .distantPast)
+            await h.transport.snapshot([a, user, b, silent, c, user, silent])
+            if mode == "play" { await h.engine.startPlayMode() }
+            if mode == "listening" || mode == "paused" { await h.engine.tapOrb() }
+            if mode == "paused" { await h.engine.longPressOrb() }
+            let initial = await h.engine.currentState()
+            XCTAssertEqual(initial.replayID, c.id)
+            XCTAssertNil(initial.nextID)
+            for id in [b.id, a.id, b.id] {
+                let state = await h.engine.currentState()
+                let target = state.replayID == a.id ? state.nextID : state.previousID
+                XCTAssertEqual(target, id)
+                await h.engine.replayTurn(id: try XCTUnwrap(target))
+                let selected = await h.engine.currentState()
+                XCTAssertEqual(selected.replayID, id)
+                XCTAssertEqual(selected.previousID, id == a.id ? nil : a.id)
+                XCTAssertEqual(selected.nextID, id == a.id ? b.id : c.id)
+            }
+            let start = h.recorder.snapshot().count
+            for id in [b.id, c.id] {
+                await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+                let current = await h.engine.currentState()
+                XCTAssertEqual(current.replayID, id)
+                XCTAssertFalse(current.isCapturing)
+                await h.clock.advance(by: 0.12)
+            }
+            await h.clock.waitUntil { await h.engine.currentState().phase == initial.phase }
+            let final = await h.engine.currentState()
+            XCTAssertEqual(final.isPlayMode, mode == "play")
+            XCTAssertEqual(final.isCapturing, mode == "listening")
+            XCTAssertEqual(final.replayID, c.id)
+            let events = h.recorder.snapshot().dropFirst(start).map(\.kind)
+            XCTAssertEqual(events.filter { $0 == "ttsPlay:start" }.count, 2)
+            XCTAssertEqual(events.filter { $0 == "mic:start" }.count, mode == "listening" ? 1 : 0)
+            let calls = await h.tts.calls
+            XCTAssertEqual(calls.suffix(2).map(\.text), ["Second", "Third"])
+        }
+    }
+
+    func testReplayNavigationNewerFlickWinsDuringAudioTeardown() async throws {
+        let h = await EngineHarness.make(historyCount: 4)
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.startPlayMode()
+        h.audioIO.onNextMonitorStop {
+            let during = await h.engine.currentState()
+            XCTAssertEqual(during.replayID, "bot-chief-2")
+            if let earlier = during.previousID { await h.engine.replayTurn(id: earlier) }
+        }
+        await h.engine.replayTurn(id: "bot-chief-2")
+        await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+        let selected = await h.engine.currentState()
+        XCTAssertEqual(selected.replayID, "bot-chief-1")
+        XCTAssertEqual(selected.nextID, "bot-chief-2")
+        let calls = await h.tts.calls
+        XCTAssertEqual(calls.map(\.text), ["Answer 1"])
+        await h.engine.stopSession()
+        await h.clock.advance(by: 1)
+        XCTAssertFalse(h.recorder.snapshot().contains { $0.kind == "ttsPlay:start" })
+    }
+
+    func testReplayNavigationReplacesQueuedSpeechThenDeliversLiveOnce() async throws {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        let a = historyRow("a", "First")
+        let b = historyRow("b", "Second")
+        let c = historyRow("c", "Third")
+        let d = historyRow("d", "Live")
+        await h.transport.snapshot([a, b])
+        await h.engine.startPlayMode()
+        await h.transport.snapshot([a, b, c], fresh: ["c"])
+        await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+        let start = h.recorder.snapshot().count
+        await h.engine.replayTurn(id: a.id)
+        await h.transport.snapshot([a, b, c, d], fresh: ["b", "c", "d"])
+        for id in [a.id, b.id, c.id, d.id] {
+            await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+            let state = await h.engine.currentState()
+            XCTAssertEqual(state.phase, .speaking(replyId: id))
+            await h.clock.advance(by: 0.12)
+        }
+        await h.clock.waitUntil { await h.engine.currentState().phase == .idle }
+        let events = h.recorder.snapshot().dropFirst(start).map(\.kind)
+        XCTAssertEqual(events.filter { $0 == "ttsPlay:start" }.count, 4)
+        XCTAssertEqual(events.filter { $0 == "earcon:preSpeechBeep" }.count, 4)
+        XCTAssertFalse(events.contains("mic:start"))
+    }
+
+    func testReplayNavigationKeepsInterruptedCursorPerBotAndDropsTail() async throws {
+        let h = await EngineHarness.make(historyCount: 3)
+        defer { Task { await h.engine.shutdown() } }
+        await h.tts.holdPlayback()
+        await h.engine.replayTurn(id: "bot-chief-0")
+        await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+        await h.clock.advance(by: 0.12)
+        await h.clock.waitUntil { h.recorder.snapshot().contains { $0.kind == "ttsPlay:start" } }
+        let during = await h.engine.currentState()
+        await h.engine.replayTurn(id: try XCTUnwrap(during.nextID))
+        await h.engine.selectBot(id: EngineHarness.patientBot.id)
+        await h.clock.waitUntil { await h.engine.currentState().replayID == "bot-reflect-2" }
+        await h.engine.selectBot(id: EngineHarness.chiefBot.id)
+        await h.clock.advance(by: 1)
+        let state = await h.engine.currentState()
+        XCTAssertEqual(state.replayID, "bot-chief-1")
+        XCTAssertEqual(state.nextID, "bot-chief-2")
+        XCTAssertEqual(state.phase, .idle)
+        XCTAssertFalse(state.isCapturing)
+        XCTAssertEqual(h.recorder.snapshot().filter { $0.kind == "ttsPlay:start" }.count, 1)
+    }
+
+    func testReplayNavigationHistoryAndLateRunCallbacksShareOnePlayback() async throws {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        let owner = try await sendQuestion(h, play: true)
+        let rows = [historyRow("progress", "Progress"), historyRow("final", "Result")]
+        await h.transport.snapshot(rows, fresh: ["progress", "final"])
+        await h.engine.replayTurn(id: rows[0].id)
+        let thread = EngineHarness.chiefBot.threadId
+        await h.transport.emit(.commentary(threadId: thread, runId: "run", userMessageId: owner,
+                                           messageId: "progress", text: "Progress"))
+        await h.transport.emit(.completed(threadId: thread, runId: "run", userMessageId: owner,
+                                         answerText: "Result", messageId: "final"))
+        await h.clock.waitUntil { await !h.engine.currentState().isBusy }
+        for _ in rows {
+            await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+            await h.clock.advance(by: 0.12)
+        }
+        await h.clock.waitUntil { await h.engine.currentState().phase == .idle }
+        let calls = await h.tts.calls
+        XCTAssertEqual(calls.map(\.text), ["Progress", "Result"])
+    }
+
+    func testReplayNavigationPreservesDraftAndStopsTailOnInterruption() async throws {
+        let h = await EngineHarness.make(historyCount: 3)
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.tapOrb()
+        await h.scribeFactory.latestSession?.emit(.partial("Keep this"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Keep this" }
+        await h.engine.replayTurn(id: "bot-chief-0")
+        await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+        await h.clock.advance(by: 0.12)
+        await h.clock.waitUntil { await h.engine.currentState().replayID == "bot-chief-1" }
+        await h.engine.tapOrb()
+        await h.clock.advance(by: 1)
+        let state = await h.engine.currentState()
+        XCTAssertTrue(state.isCapturing)
+        XCTAssertEqual(state.liveDraftText, "Keep this")
+        XCTAssertEqual(state.replayID, "bot-chief-1")
+        XCTAssertEqual(h.recorder.snapshot().filter { $0.kind == "ttsPlay:start" }.count, 1)
+        let sent = await h.transport.dispatched
+        XCTAssertTrue(sent.isEmpty)
+    }
+}
+
 private struct StubReachabilityHTTP: HTTPTransport {
     let handler: @Sendable (URL) async throws -> HTTPResponse
 

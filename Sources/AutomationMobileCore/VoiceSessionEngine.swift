@@ -350,8 +350,9 @@ public struct VoiceUIState: Sendable, Equatable {
     public let sendingMessageID: String?
     public let lastAcceptedMessageID: String?
     public let currentSessionTurns: [VoiceTurn]
-    public var replayID: String? { currentSessionTurns.replyID(previous: false) }
-    public var previousID: String? { currentSessionTurns.replyID(previous: true) }
+    public let replayID: String?
+    public let previousID: String?
+    public let nextID: String?
     public let liveDraftText: String
     public let liveDraftPreview: String
     public let canTurnMicOn: Bool
@@ -381,8 +382,14 @@ public struct VoiceUIState: Sendable, Equatable {
         lastSpokenTurnID: String? = nil,
         canTurnMicOn: Bool = false,
         isCapturing: Bool = false,
-        isPlayMode: Bool = false
+        isPlayMode: Bool = false,
+        replayCursorID: String? = nil
     ) {
+        let playable = currentSessionTurns.filter { $0.role == .assistant && $0.hasSpeech }.map(\.id)
+        let cursor = replayCursorID.flatMap { playable.firstIndex(of: $0) } ?? (playable.count - 1)
+        replayID = playable.isEmpty ? nil : playable[cursor]
+        previousID = cursor > 0 ? playable[cursor - 1] : nil
+        nextID = cursor + 1 < playable.count ? playable[cursor + 1] : nil
         self.isPlayMode = isPlayMode
         self.activeBot = activeBot
         self.bots = bots
@@ -636,6 +643,8 @@ public actor VoiceSessionEngine {
             return false
         }
         var lastSpokenTurnID: String?
+        var replayCursorID: String?
+        var replayedHistoryIDs = Set<String>()
         var lastBotSentence: String?
 
         var isBusy: Bool {
@@ -987,13 +996,20 @@ public actor VoiceSessionEngine {
 
     private var linkRequest: (message: String, generation: UInt64)?
     private let openLink: @MainActor @Sendable (URL) -> Void
+    private struct ReplayBatch {
+        let id = UUID()
+        let autoListen: Bool
+        let returnToPause: Bool
+        var remaining: ArraySlice<String>
+    }
+    private var replayBatch: ReplayBatch?
     private var micOffReplay = false
     private var isPlayMode = false
     // The selected chat plays messages in arrival order. Listening also parks
     // finals per bot so switching away never loses an unheard answer.
     private var pendingUpdates: [VoiceTurn] = []
     private var sessionGeneration: UInt64 = 0 {
-        didSet { isPlayMode = false; pendingUpdates.removeAll() }
+        didSet { isPlayMode = false; pendingUpdates.removeAll(); replayBatch = nil }
     }
     private var speechEpoch: UInt64 = 0
     private var scribeGeneration: UInt64 = 0
@@ -1119,7 +1135,8 @@ public actor VoiceSessionEngine {
             lastSpokenTurnID: activeState.lastSpokenTurnID,
             canTurnMicOn: canTurnMicOn,
             isCapturing: activeScribe != nil,
-            isPlayMode: isPlayMode
+            isPlayMode: isPlayMode,
+            replayCursorID: activeState.replayCursorID ?? (playbackStarted ? activeState.lastSpokenTurnID : nil)
         )
     }
 
@@ -1844,47 +1861,67 @@ public actor VoiceSessionEngine {
         }
     }
 
-    /// Replays a prior assistant turn on tap (beep >=120 ms -> spoken text TTS, never resending to T3).
+    /// Reserve the cursor before the first suspension. A newer flick replaces
+    /// this batch even in Play, where the session generation stays unchanged.
     public func replayTurn(id turnId: String) async {
         VoiceDiagnostics.record("replayTurn", turnId)
-        guard foreground, let bot = activeBotProfile(),
-              var state = botStates[bot.id],
-              let turn = state.turns.first(where: { $0.id == turnId && $0.role == .assistant }), turn.hasSpeech else {
-            return
-        }
+        guard foreground, let bot = activeBotProfile(), var state = botStates[bot.id] else { return }
+        let playable = state.turns.filter { $0.role == .assistant && $0.hasSpeech }
+        guard let index = playable.firstIndex(where: { $0.id == turnId }) else { return }
+        let batch = ReplayBatch(
+            autoListen: replayBatch?.autoListen ?? (!isPlayMode && phase.isSessionActive && !isPausedPhase && !micOffReplay),
+            returnToPause: replayBatch?.returnToPause ?? isPausedPhase,
+            remaining: playable[index...].map(\.id)[...]
+        )
         audioSuspendedByDisconnect = false
         clearAfterBargeIn()
-
         if !isPlayMode { sessionGeneration &+= 1 }
-        pendingUpdates.removeAll { $0.id == turnId }
-        let expected = sessionGeneration
-        // If this turn was sitting in unread pending replies, mark it read now.
-        state.pendingRepliesToSpeak.removeAll { $0.id == turnId }
+        replayBatch = batch
+        micOffReplay = !batch.autoListen
+        // Navigation replaces the selected chat's backlog. Only arrivals after
+        // this point belong in the automatic queue, after the explicit suffix.
+        pendingUpdates.removeAll()
+        state.pendingRepliesToSpeak.removeAll()
+        let known = playable.compactMap(\.canonicalMessageId)
+        state.replayedHistoryIDs.formUnion(state.bufferedIDs.intersection(known))
+        state.handledIDs.formUnion(known)
+        state.bufferedIDs.subtract(known)
+        state.replayCursorID = turnId
         botStates[bot.id] = state
-
-        let wasActive = phase.isSessionActive && !micOffReplay
-        let wasPaused = {
-            if case .paused = phase { return true }
-            return false
-        }()
-
+        speakingTask?.cancel()
         cancelGatekeeper()
         cancelPostSpeechTask()
-        await stopListeningPipeline(preserveProvisional: true)
-        guard sessionGeneration == expected else { return }
-        await cancelSpeakingPlayback()
-        guard sessionGeneration == expected else { return }
         cancelSlowWaitTimer()
         cancelGraceTimer()
         cancelPatientHoldingTimer()
         cancelIdleCutoffTimer()
+        phase = .speaking(replyId: turnId)
+        publishState()
 
-        startSpeaking(
-            turn: turn,
-            bot: bot,
-            autoListenAfter: !isPlayMode && wasActive && !wasPaused,
-            returnToPausedAfter: wasPaused, replay: true
-        )
+        await stopListeningPipeline(preserveProvisional: true)
+        guard replayBatch?.id == batch.id else { return }
+        await cancelSpeakingPlayback(navigating: true)
+        guard replayBatch?.id == batch.id, activeBotId == bot.id else { return }
+        // The selected turn was playable when tapped. Later items resolve
+        // against the latest snapshot so edits and removals are respected.
+        advanceReplay(for: bot, selected: playable[index])
+    }
+
+    @discardableResult
+    private func advanceReplay(for bot: BotProfile, selected: VoiceTurn? = nil) -> Bool {
+        guard var batch = replayBatch else { return false }
+        while let id = batch.remaining.popFirst() {
+            guard let turn = selected ?? botStates[bot.id]?.turns.first(where: { $0.id == id }),
+                  turn.role == .assistant, turn.hasSpeech else { continue }
+            replayBatch = batch
+            botStates[bot.id]?.replayCursorID = id
+            startSpeaking(turn: turn, bot: bot, autoListenAfter: batch.autoListen,
+                          returnToPausedAfter: batch.returnToPause, replay: true)
+            return true
+        }
+        replayBatch = nil
+        botStates[bot.id]?.replayCursorID = nil
+        return false
     }
 
     /// Stops all active audio and returns to `.idle`, deactivating the audio session.
@@ -2025,7 +2062,7 @@ public actor VoiceSessionEngine {
         case .interrupt:
             await acceptInterruption(bot: bot, bufferedPCM: pcm)
         case .repeatReply, .previousReply:
-            if let id = botStates[bot.id]?.turns.replyID(previous: decision == .previousReply) {
+            if let id = decision == .previousReply ? currentState().previousID : botStates[bot.id]?.turns.replyID(previous: false) {
                 await replayTurn(id: id)
             } else {
                 await resolveInterruption(.keepSpeaking, replyID: replyID, bot: bot, pcm: pcm, generation: generation, session: session)
@@ -2334,7 +2371,7 @@ public actor VoiceSessionEngine {
             botStates[bot.id]?.draft.replace(with: kept.joined(separator: " "))
             botStates[bot.id]?.caption.reset()
             followUpStarted = !kept.isEmpty
-            if let id = state.turns.replyID(previous: local == .previous) {
+            if let id = local == .previous ? currentState().previousID : state.turns.replyID(previous: false) {
                 await replayTurn(id: id)
             } else {
                 phase = .listening(hasDraft: !kept.isEmpty)
@@ -2420,7 +2457,7 @@ public actor VoiceSessionEngine {
         let interrupted = afterBargeIn && afterBargeInBotId == botId
         if PlaybackIntentProbe.asksToRepeat(phrase), !PlaybackIntentProbe.isQuoted(draft), latestState.pendingDispatch == nil,
            outcome != .echoOnly, !Self.matchesPlayedWords(normalized, in: played),
-           let last = latestState.turns.last(where: { $0.role == .assistant }) {
+           let last = latestState.turns.last(where: { $0.role == .assistant && $0.hasSpeech }) {
             botStates[bot.id]?.draft.clear()
             botStates[bot.id]?.caption.reset()
             botStates[bot.id]?.mixedSpeech = false
@@ -4003,6 +4040,8 @@ public actor VoiceSessionEngine {
                 state.settledUserMessageIds.insert(userMessageId)
             }
             if existing == nil { state.turns.append(turn) }
+            // History may have been replayed before the owned run finished.
+            let alreadyPlayed = messageId.flatMap { state.replayedHistoryIDs.remove($0) } != nil
             if let messageId {
                 state.terminalIDs[runId] = messageId
                 state.handledIDs.insert(messageId)
@@ -4027,13 +4066,13 @@ public actor VoiceSessionEngine {
             let stale = messageId.map(state.silentIDs.contains) == true || userMessageId.map(awaitingOwners.contains) == true
             if isPlayMode {
                 if canPlay, bot.id == activeBotId {
-                    if !stale, turn.hasSpeech {
+                    if !stale, !alreadyPlayed, turn.hasSpeech {
                         pendingUpdates.append(turn)
                     }
                     queueHistory(state: &state)
                 }
-            } else if !stale, phase.isSessionActive {
-                if turn.hasSpeech {
+            } else if !stale, phase.isSessionActive, !micOffReplay {
+                if !alreadyPlayed, turn.hasSpeech {
                     state.pendingRepliesToSpeak.append(turn)
                     if bot.id == activeBotId { pendingUpdates.append(turn) }
                 }
@@ -4059,7 +4098,7 @@ public actor VoiceSessionEngine {
                     if isPlayMode, !isCurrentlySpeaking { restorePlayPhase(bot); publishState() }
                     return
                 }
-                if !turn.hasSpeech, !isCurrentlySpeaking {
+                if (!turn.hasSpeech || alreadyPlayed), !isCurrentlySpeaking {
                     if isPlayMode {
                         restorePlayPhase(bot)
                     } else if activeScribe != nil, !phase.isListeningLike, !isPausedPhase, !audioSuspendedByDisconnect {
@@ -4400,6 +4439,7 @@ public actor VoiceSessionEngine {
         replay: Bool = false
     ) {
         cancelIntentProbe()
+        if !replay { botStates[bot.id]?.replayCursorID = nil }
         micOffReplay = replay && !autoListenAfter
         deliveryTurn = replay ? nil : turn
         // A continuing batch keeps its monitor and callback token across the cue.
@@ -4554,6 +4594,7 @@ public actor VoiceSessionEngine {
             replyTiming = nil
             if !fallback {
                 finishSpokenTurn(bot: bot, spoken: spoken)
+                if advanceReplay(for: bot) { return }
                 if activeBargeInToken != nil, autoListenAfter,
                    playPendingIfReady(for: bot, continuingSpeech: true) { return }
             }
@@ -4573,6 +4614,7 @@ public actor VoiceSessionEngine {
             guard !Task.isCancelled, speechGeneration == generation else { return }
             recentPlayback = audioIO.needsEchoProtection ? (bot.id, String(spoken.suffix(160)), clock.now) : nil
             finishSpokenTurn(bot: bot, spoken: spoken)
+            if advanceReplay(for: bot) { return }
         }
         speakingTask = nil
         micOffReplay = false
@@ -4686,8 +4728,11 @@ public actor VoiceSessionEngine {
         await beginListening(for: bot, playReadyEarcon: true)
     }
 
-    private func cancelSpeakingPlayback(preserveBargeInHandoff: Bool = false) async {
-        micOffReplay = false
+    private func cancelSpeakingPlayback(preserveBargeInHandoff: Bool = false, navigating: Bool = false) async {
+        if !navigating {
+            replayBatch = nil
+            micOffReplay = false
+        }
         cancelIntentProbe()
         cancelPreparation()
         let seconds = replyTiming == nil ? nil : audioIO.renderedSpeechSeconds()
