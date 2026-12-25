@@ -60,9 +60,9 @@ Current mic order is USB, wired headset, phone, then wireless. Output order is w
 | Stop progress and stopped | Distinguish the gesture in progress from a completed stop. The old timed hold is gone. |
 | Device change | A short, distinctive mic-like sound during a session only. Try the previous output first. It may already be gone. |
 
-**USB mic warning · Mobile §4776, 25 Dec 2026, 15:52.** A wireless mic can stop sending sound while its USB receiver stays connected. During Listening, play the device change sound once if the active USB mic disappears or its signal seems lost. Keep private output private. A suspected loss alone must not switch mics or imply a dead battery.
+**USB mic warning · Mobile §4776, 25 Dec 2026, 15:52. Updated by Andrey at 17:25. Implemented, pending device verification.** While listening, play the device change sound once if the active USB mic disconnects and the same output remains available. Keep private output private.
 
-**Implementation · pending device verification.** After one second of changing samples, warn on two seconds of digitally flat input or missing audio callbacks. Even tiny changes count as sound. One second of changing samples arms the warning again. A noise gate can mimic signal loss. A receiver that keeps sending noise can hide it.
+Andrey heard a false alarm two seconds into an ordinary pause. A noise gate can turn silence into flat samples. The app no longer checks for flat samples or missing audio callbacks. If a wireless transmitter stops while its USB receiver stays connected, there is no warning. Any future signal warning must use a sound distinct from the device change cue.
 
 **Relayed decision · 25 Dec 2026.** An update followed immediately by an answer gets two pre-speech cues. A long answer split into several audio chunks gets one. A screen-only message gets none. Keep playback continuous, without a mic restart or Ready sound between queued messages. See [what happens after the last message](voice-modes-and-chat.md#vc5--what-happened-to-my-request). Device verification is pending.
 

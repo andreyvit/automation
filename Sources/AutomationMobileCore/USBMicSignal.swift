@@ -10,7 +10,13 @@ public struct USBMicSignal: Sendable {
     private var lossTime: TimeInterval?
     private var lastChunk: TimeInterval?
 
-    public init() {}
+    // USB noise gates turn ordinary pauses into digital silence. Keep the
+    // heuristic dormant. Any future warning needs its own tone, never the route cue.
+    public let monitorsSignal: Bool
+
+    public init() { monitorsSignal = false }
+
+    init(monitorsSignal: Bool) { self.monitorsSignal = monitorsSignal }
 
     public static func varies(_ pcm16: Data) -> Bool {
         pcm16.withUnsafeBytes { bytes in
@@ -26,6 +32,7 @@ public struct USBMicSignal: Sendable {
     /// Returns time from timeout to sustained recovery once per loss.
     @discardableResult
     public mutating func observe(changing: Bool, now: TimeInterval) -> TimeInterval? {
+        guard monitorsSignal else { return nil }
         if let lastChunk, now - lastChunk > 0.3 { changingChunks = 0 }
         lastChunk = now
         guard changing else {

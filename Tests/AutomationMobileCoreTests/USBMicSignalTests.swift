@@ -2,7 +2,21 @@ import XCTest
 @testable import AutomationMobileCore
 
 final class USBMicSignalTests: XCTestCase {
-    private var signal = USBMicSignal()
+    private var signal = USBMicSignal(monitorsSignal: true)
+
+    func testLiveCaptureIgnoresSilenceAndMissingCallbacksButWarnsOnceOnRemoval() {
+        signal = USBMicSignal()
+        XCTAssertFalse(signal.monitorsSignal)
+        healthy()
+        XCTAssertNil(signal.deadline)
+        for i in 10...40 { signal.observe(changing: false, now: Double(i) / 10) }
+        XCTAssertNil(signal.checkLoss(now: 4))
+        healthy(from: 5)
+        XCTAssertNil(signal.deadline)
+        XCTAssertNil(signal.checkLoss(now: 10))
+        XCTAssertTrue(signal.disconnect())
+        XCTAssertFalse(signal.disconnect())
+    }
 
     private func healthy(from start: Double = 0, chunks: Int = 10) {
         for i in 0..<chunks { signal.observe(changing: true, now: start + Double(i) / 10) }

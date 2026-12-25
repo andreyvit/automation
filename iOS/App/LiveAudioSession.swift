@@ -649,6 +649,8 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
             resetUSBMonitorLocked()
             monitoredUSB = mic.uid
         }
+        // Track physical removal above even when the capture sink needs no wrapper.
+        guard usbSignal.monitorsSignal else { return sink }
         let generation = usbGeneration
         return { [weak self] chunk in
             let changing = USBMicSignal.varies(chunk)
@@ -678,7 +680,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                   route.mic?.uid == self.monitoredUSB,
                   self.observedRoute?.output.matchesOutput(route.output) == true else { return }
             if let loss = self.usbSignal.checkLoss(now: ProcessInfo.processInfo.systemUptime) {
-                self.playRouteCueLocked(loss == .flatSamples ? .usbFlatSamples : .usbNoCallbacks)
+                VoiceDiagnostics.record("audio.usbSignalLoss", loss == .flatSamples ? "flatSamples" : "noCallbacks")
             } else {
                 self.scheduleUSBTimeoutLocked()
             }
@@ -1723,7 +1725,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
     }
 
     private enum RouteCueCause: String {
-        case manual, automatic, observed, usbRemoved, usbFlatSamples, usbNoCallbacks
+        case manual, automatic, observed, usbRemoved
     }
 
     @discardableResult
