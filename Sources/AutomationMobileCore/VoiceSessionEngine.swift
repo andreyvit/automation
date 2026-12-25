@@ -376,6 +376,7 @@ public struct VoiceUIState: Sendable, Equatable {
     public let replayID: String?
     public let previousID: String?
     public let nextID: String?
+    public let latestID: String?
     public let liveDraftText: String
     public let liveDraftPreview: String
     public let canTurnMicOn: Bool
@@ -415,6 +416,7 @@ public struct VoiceUIState: Sendable, Equatable {
     ) {
         let playable = currentSessionTurns.filter { $0.role == .assistant && $0.hasSpeech }.map(\.id)
         let cursor = replayCursorID.flatMap { playable.firstIndex(of: $0) } ?? (playable.count - 1)
+        latestID = playable.last
         replayID = playable.isEmpty ? nil : playable[cursor]
         previousID = cursor > 0 ? playable[cursor - 1] : nil
         nextID = cursor + 1 < playable.count ? playable[cursor + 1] : nil

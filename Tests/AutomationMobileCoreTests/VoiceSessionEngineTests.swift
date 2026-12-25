@@ -4815,6 +4815,40 @@ extension VoiceSessionEngineTests {
         XCTAssertEqual(finished.lastSpokenTurnID, b.id)
     }
 
+    func testReplayNavigationLatestFollowsNewRepliesDuringPlayback() async throws {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        let first = historyRow("a", "First")
+        let second = historyRow("b", "Second")
+        let live = historyRow("c", "Latest")
+        let user = VoiceTurn(role: .user, botId: first.botId, fullText: "Question",
+                             spokenText: "Question", createdAt: .distantPast)
+        let silent = historyRow("silent", "  ")
+        await h.transport.snapshot([user, silent])
+        let unplayable = await h.engine.currentState()
+        XCTAssertNil(unplayable.latestID)
+
+        await h.transport.snapshot([first, second, user, silent])
+        let history = await h.engine.currentState()
+        XCTAssertEqual(history.latestID, second.id)
+        await h.tts.holdPlayback()
+        await h.engine.replayTurn(id: first.id)
+        await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+        await h.clock.advance(by: 0.12)
+        await h.clock.waitUntil { await h.engine.currentState().playingTurnID == first.id }
+
+        await h.transport.snapshot([first, second, live, user, silent], fresh: ["c"])
+        let playing = await h.engine.currentState()
+        XCTAssertEqual(playing.replayID, first.id)
+        XCTAssertEqual(playing.nextID, second.id)
+        XCTAssertEqual(playing.latestID, live.id)
+        await h.engine.replayTurn(id: try XCTUnwrap(playing.latestID))
+        let selected = await h.engine.currentState()
+        XCTAssertEqual(selected.replayID, live.id)
+        XCTAssertNil(selected.nextID)
+        XCTAssertEqual(selected.previousID, second.id)
+    }
+
     func testReplayNavigationWalksBothWaysAndContinuesThroughLatest() async throws {
         for mode in ["stopped", "play", "listening", "paused"] {
             let h = await EngineHarness.make()
@@ -4924,10 +4958,13 @@ extension VoiceSessionEngineTests {
         await h.engine.replayTurn(id: try XCTUnwrap(during.nextID))
         await h.engine.selectBot(id: EngineHarness.patientBot.id)
         await h.clock.waitUntil { await h.engine.currentState().replayID == "bot-reflect-2" }
+        let other = await h.engine.currentState()
+        XCTAssertEqual(other.latestID, "bot-reflect-2")
         await h.engine.selectBot(id: EngineHarness.chiefBot.id)
         await h.clock.advance(by: 1)
         let state = await h.engine.currentState()
         XCTAssertEqual(state.replayID, "bot-chief-1")
+        XCTAssertEqual(state.latestID, "bot-chief-2")
         XCTAssertEqual(state.nextID, "bot-chief-2")
         XCTAssertEqual(state.phase, .idle)
         XCTAssertFalse(state.isCapturing)
