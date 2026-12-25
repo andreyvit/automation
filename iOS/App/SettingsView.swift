@@ -13,6 +13,8 @@ struct SettingsView: View {
     @State private var showReenrollSheet = false
     @State private var statusMessage: String?
     @State private var errorMessage: String?
+    @State private var requestingHealthAccess = false
+    @State private var healthAccessNote: String?
     @State private var isRefreshingPush = false
 
     var body: some View {
@@ -206,6 +208,23 @@ struct SettingsView: View {
                     if appState.healthSyncManager.pendingDayCount > 0 {
                         LabeledContent("Pending days", value: "\(appState.healthSyncManager.pendingDayCount)")
                     }
+
+                    Button("Request Health Access") {
+                        requestingHealthAccess = true
+                        Task {
+                            defer { requestingHealthAccess = false }
+                            do {
+                                try await appState.healthSyncManager.requestAuthorization()
+                                healthAccessNote = "Request complete. Review permissions in Health."
+                                _ = await appState.healthSyncManager.syncNow(reason: "manual_settings", allowRetryAfterPermanentError: true)
+                            } catch {
+                                healthAccessNote = "Couldn’t request Health access. Check Health permissions and try again."
+                            }
+                        }
+                    }
+                    .disabled(requestingHealthAccess || !appState.healthSyncManager.isConfigured)
+                    Text(healthAccessNote ?? "Allow running metrics and workouts to include average cadence. Routes stay private.")
+                        .font(.footnote).foregroundStyle(.secondary)
 
                     Button(appState.healthSyncManager.isSyncing ? "Syncing…" : "Sync Health Now") {
                         Task {

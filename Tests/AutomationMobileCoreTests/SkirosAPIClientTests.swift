@@ -166,6 +166,25 @@ final class SkirosAPIClientTests: XCTestCase {
         }
     }
 
+    func testOversizedHealthDayStaysLocalWithoutPermanentFailure() async throws {
+        let transport = MockSkirosTransport { _ in throw URLError(.notConnectedToInternet) }
+        let client = try SkirosAPIClient(baseURL: baseURL, bearerToken: token, http: transport)
+        let sample = sampleDocument()
+        let oversized = HealthDayDocument(schemaVersion: 1, day: sample.day, timeZone: sample.timeZone,
+            exportedAt: sample.exportedAt, queriedThrough: sample.queriedThrough, dayComplete: true,
+            metricLastSampleAt: ["running_speed": sample.queriedThrough], data: .init(metrics: [
+                .init(name: "running_speed", units: "mi/hr", data: .quantity([
+                    .init(date: "2026-06-15 12:00:00 +0000", qty: 6, source: String(repeating: "x", count: 16 << 20))
+                ]))
+            ]))
+        do {
+            _ = try await client.uploadHealthDay(day: sample.day, payload: oversized)
+            XCTFail("Oversized upload succeeded")
+        } catch is HealthDayTooLarge {}
+        let sent = await transport.requests
+        XCTAssertTrue(sent.isEmpty)
+    }
+
     func testHealthSyncContextOnlyChangesHeaders() async throws {
         let transport = MockSkirosTransport { _ in
             throw URLError(.notConnectedToInternet)

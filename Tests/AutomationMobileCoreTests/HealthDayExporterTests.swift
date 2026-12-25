@@ -21,10 +21,10 @@ final class HealthDayExporterTests: XCTestCase {
         return cal.date(from: comps)!
     }
 
-    // MARK: - All 21 Metrics & Exact Wire Units
+    // MARK: - All 27 Metrics & Exact Wire Units
 
-    func testAll21MetricsExportExactNamesUnitsAndShapes() throws {
-        XCTAssertEqual(HealthMetricName.allCases.count, 21)
+    func testAll27MetricsExportExactNamesUnitsAndShapes() throws {
+        XCTAssertEqual(HealthMetricName.allCases.count, 27)
 
         let day = HealthCalendarDay(year: 2026, month: 6, day: 15)
         let t0800 = makeDate(2026, 6, 15, 8, 0, 0)
@@ -94,6 +94,11 @@ final class HealthDayExporterTests: XCTestCase {
             HealthScalarSample(date: t0815, value: 28.4, source: "Synthetic Phone"),
         ]
 
+        for metric: HealthMetricName in [.runningStrideLength, .runningGroundContactTime,
+            .runningVerticalOscillation, .runningSpeed, .runningPower, .runningCadence] {
+            scalars[metric] = [HealthScalarSample(date: t0815, value: 12.75, source: "Synthetic Watch")]
+        }
+
         let hrSamples = [
             HealthHeartRateSample(date: t0815, bpm: 64, source: "Synthetic Watch"),
             HealthHeartRateSample(date: t081530, bpm: 74, source: "Synthetic Watch"),
@@ -135,8 +140,8 @@ final class HealthDayExporterTests: XCTestCase {
         XCTAssertEqual(doc.schemaVersion, 1)
         XCTAssertEqual(doc.day, "2026-06-15")
         XCTAssertEqual(doc.dayComplete, true)
-        XCTAssertEqual(doc.data.metrics.count, 21)
-        XCTAssertEqual(doc.metricLastSampleAt.count, 21)
+        XCTAssertEqual(doc.data.metrics.count, 27)
+        XCTAssertEqual(doc.metricLastSampleAt.count, 27)
 
         let jsonData = try HealthDayExporter.encodeJSON(doc)
         let root = try XCTUnwrap(try JSONSerialization.jsonObject(with: jsonData) as? [String: Any])
@@ -145,7 +150,7 @@ final class HealthDayExporterTests: XCTestCase {
 
         let dataObj = try XCTUnwrap(root["data"] as? [String: Any])
         let metrics = try XCTUnwrap(dataObj["metrics"] as? [[String: Any]])
-        XCTAssertEqual(metrics.count, 21)
+        XCTAssertEqual(metrics.count, 27)
 
         var byName: [String: [String: Any]] = [:]
         for m in metrics {
@@ -175,8 +180,14 @@ final class HealthDayExporterTests: XCTestCase {
             "walking_running_distance": "mi",
             "walking_speed": "mi/hr",
             "walking_step_length": "in",
+            "running_stride_length": "m",
+            "running_ground_contact_time": "ms",
+            "running_vertical_oscillation": "cm",
+            "running_speed": "mi/hr",
+            "running_power": "W",
+            "running_cadence": "count/min",
         ]
-        XCTAssertEqual(expectedUnits.count, 21)
+        XCTAssertEqual(expectedUnits.count, 27)
 
         for (metricName, expectedUnit) in expectedUnits {
             let entry = try XCTUnwrap(byName[metricName], "Missing metric \(metricName)")
@@ -206,6 +217,43 @@ final class HealthDayExporterTests: XCTestCase {
 
         let decoded = try JSONDecoder().decode(HealthDayDocument.self, from: jsonData)
         XCTAssertEqual(decoded, doc)
+    }
+
+    func testRunningPermissionsAndCorrectionsPreservePriorMetrics() throws {
+        let start = makeDate(2026, 6, 15, 9, 0)
+        let end = makeDate(2026, 6, 16, 1, 0)
+        var input = HealthDayInput(day: HealthCalendarDay(date: start, timeZone: gmtPlus4TZ),
+                                   timeZone: gmtPlus4TZ, exportedAt: end, queriedThrough: end)
+        input.scalarSamples[.stepCount] = [.init(date: start, value: 100, source: nil)]
+        let denied = HealthDayExporter.buildDocument(from: input)
+        XCTAssertEqual(denied.populatedMetricNames, ["step_count"])
+        input.scalarSamples[.runningCadence] = [.init(date: start, value: 160, source: "Watch")]
+        input.scalarSamples[.runningSpeed] = [.init(date: start, value: 7, source: "Watch")]
+        let previous = HealthDayExporter.buildDocument(from: input)
+        input.scalarSamples[.runningSpeed] = []
+        input.scalarSamples[.runningCadence] = [.init(date: start.addingTimeInterval(10), value: 165, source: "Watch")]
+        let fresh = HealthDayExporter.buildDocument(from: input)
+        let merged = HealthDayExporter.mergePreservingPreviousMetrics(incoming: fresh, previousDocument: previous)
+        XCTAssertEqual(merged.preservedMetricNames, ["running_speed"])
+        XCTAssertEqual(merged.document.metric(named: .runningSpeed), previous.metric(named: .runningSpeed))
+        XCTAssertEqual(merged.document.metric(named: .runningCadence), fresh.metric(named: .runningCadence))
+        XCTAssertEqual(merged.document.metricLastSampleAt["running_cadence"], "2026-06-15T09:00:10+04:00")
+    }
+
+    func testFull25HourRunningDayFitsUploadLimit() throws {
+        let start = makeDate(2026, 11, 1, 0, 0, timeZone: newYorkTZ)
+        let end = makeDate(2026, 11, 2, 0, 0, timeZone: newYorkTZ)
+        let rows = (0..<1500).map { HealthScalarSample(date: start.addingTimeInterval(Double($0 * 60)),
+                                                        value: 123.456, source: "Synthetic Watch") }
+        var input = HealthDayInput(day: HealthCalendarDay(date: start, timeZone: newYorkTZ),
+                                   timeZone: newYorkTZ, exportedAt: end, queriedThrough: end)
+        for metric: HealthMetricName in [.runningStrideLength, .runningGroundContactTime,
+            .runningVerticalOscillation, .runningSpeed, .runningPower] {
+            input.scalarSamples[metric] = rows
+        }
+        let doc = HealthDayExporter.buildDocument(from: input)
+        XCTAssertEqual(doc.data.metrics.map { $0.data.count }, Array(repeating: 1500, count: 5))
+        XCTAssertLessThan(try HealthDayExporter.encodeJSON(doc).count, 16 << 20)
     }
 
     // MARK: - Heart Rate Minute Bucketing & Pre-Aggregated Series Buckets

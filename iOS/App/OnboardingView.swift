@@ -472,7 +472,7 @@ struct OnboardingView: View {
                 permissionRow(
                     icon: "heart.fill",
                     title: "Apple Health",
-                    subtitle: "Daily health export to Automation Server",
+                    subtitle: "Daily Health export including runs and workout cadence",
                     status: healthStatusText,
                     granted: healthRequested
                 ) {
@@ -691,7 +691,7 @@ struct OnboardingView: View {
         do {
             try await appState.healthSyncManager.requestAuthorization()
             healthRequested = true
-            healthStatusText = "Requested (21)"
+            healthStatusText = "Requested"
         } catch {
             healthStatusText = "Needs HealthKit cap"
         }

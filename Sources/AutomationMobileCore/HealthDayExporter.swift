@@ -110,7 +110,7 @@ public struct HealthCalendarDay: Hashable, Comparable, Codable, Sendable, Custom
     }
 }
 
-// MARK: - Supported 21 Exported Metrics
+// MARK: - Supported Exported Metrics
 
 public enum HealthMetricName: String, CaseIterable, Codable, Sendable, Hashable {
     case stepCount = "step_count"
@@ -134,6 +134,12 @@ public enum HealthMetricName: String, CaseIterable, Codable, Sendable, Hashable 
     case walkingRunningDistance = "walking_running_distance"
     case walkingSpeed = "walking_speed"
     case walkingStepLength = "walking_step_length"
+    case runningStrideLength = "running_stride_length"
+    case runningGroundContactTime = "running_ground_contact_time"
+    case runningVerticalOscillation = "running_vertical_oscillation"
+    case runningSpeed = "running_speed"
+    case runningPower = "running_power"
+    case runningCadence = "running_cadence"
 
     /// Exact `HealthAutoExport` wire unit string expected by LifeBase & downstream readers.
     public var wireUnit: String {
@@ -159,6 +165,12 @@ public enum HealthMetricName: String, CaseIterable, Codable, Sendable, Hashable 
         case .walkingRunningDistance: return "mi"
         case .walkingSpeed: return "mi/hr"
         case .walkingStepLength: return "in"
+        case .runningStrideLength: return "m"
+        case .runningGroundContactTime: return "ms"
+        case .runningVerticalOscillation: return "cm"
+        case .runningSpeed: return "mi/hr"
+        case .runningPower: return "W"
+        case .runningCadence: return "count/min"
         }
     }
 
@@ -852,7 +864,7 @@ public enum HealthSleepMerger {
 // MARK: - Exporter
 
 public enum HealthDayExporter {
-    /// Builds a `HealthDayDocument` covering all populated metrics among the 21 supported metrics.
+    /// Builds a `HealthDayDocument` covering all populated metrics among the supported metrics.
     public static func buildDocument(from input: HealthDayInput) -> HealthDayDocument {
         let timeZone = input.timeZone
         let dayStart = input.day.startOfDay(in: timeZone)

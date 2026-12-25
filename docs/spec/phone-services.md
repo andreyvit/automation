@@ -71,10 +71,14 @@ The phone and server paths were implemented. Physical navigation and the full ra
 
 **Current behavior · Mobile §3034–59, 3100, 3118, 3135–37. Server §471–84, 502, 530.**
 
-- With permission, group data by local day. Include sleep windows and stages, steps, active energy, exercise minutes, stand hours, resting heart rate, heart rate variability and weight. The current export supports 21 metrics. Account for overlapping sleep sources and attribute sleep to the wake day.
+- With permission, group data by local day. Include sleep windows and stages, steps, active energy, exercise minutes, stand hours, resting heart rate, heart rate variability and weight. Build 13 supports 21 metrics. Account for overlapping sleep sources and attribute sleep to the wake day.
 - Refresh on changes, manual sync and available background time. Retry after unlock. Revisit recent days for corrections and work through older gaps. The current rolling window is three days. A partial read must not erase previously known data.
 - Keep each phone's snapshots separate and private. Repeating an upload should be safe. Reject stale replacements and protect completed days from partial regressions. A later valid correction can update a complete day.
 - Stage only complete days from the explicitly selected phone on the Mac. Preserve unrelated files. The current bridge checks at login and hourly. Phone uploads and completed days reaching the Mac were observed.
+
+**Running metrics · Andrey via Mobile, 25 Dec 2026. Implemented in source. Phone release and device verification pending.** To replace the previous exporter for runs, add minute averages for stride length, ground contact time, vertical oscillation, speed and power. For each running activity, divide its associated steps by active minutes, excluding pauses. Date the average cadence at the local start of that activity. Skip missing or ambiguous counts and overlapping runs. Never substitute day totals. The resulting 27 metrics use the [daily upload contract](../mobile-server-contract.md#supported-metrics--wire-units-27-v1-metrics).
+
+New installs request read access during onboarding. On existing installs, use **Settings → Apple Health → Request Health Access** to include workouts and running metrics. Completing the request starts a sync. It does not prove access to every type. Keep the original reads until then. Request no routes and keep the existing correction window. Upgrade the server first.
 
 **Background reliability · Mobile request, 25 Dec 2026 at 15:45. Included in build 13, installed 25 Dec 2026. Background delivery unverified.** Short background runs can end before today uploads. Try today first, then keep the same correction days and rotate through older gaps. Install all Health observers during launch before waiting for iOS to enable delivery. Keep the existing refresh request so frequent changes cannot keep pushing it back. Retry a locked read if the phone unlocked while the read was still running. iOS decides when background time is available.
 

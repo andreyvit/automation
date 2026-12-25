@@ -71,6 +71,48 @@ extension HealthSyncPlan {
     }
 }
 
+// This records that iOS processed a request, never that the user granted it.
+// Upgrades with only the original 21 permissions keep the old query set.
+struct RunningHealthAccess {
+    private static let key = "mobile.health.requestedRunningReads.v1"
+    let defaults: UserDefaults
+    var requested: Bool { defaults.bool(forKey: Self.key) }
+
+    @MainActor
+    func request(_ authorize: () async throws -> Void) async rethrows {
+        try await authorize()
+        defaults.set(true, forKey: Self.key)
+    }
+}
+
+struct RunningSegment {
+    let start: Date
+    let end: Date
+    let activeSeconds: TimeInterval
+    let steps: Double?
+    let source: String
+
+    static func averages(_ segments: [Self], day: Range<Date>) -> [HealthScalarSample] {
+        let ordered = segments.sorted { $0.start < $1.start }
+        var previousEnd = Date.distantPast
+        var rows: [HealthScalarSample] = []
+        for (index, segment) in ordered.enumerated() {
+            defer { previousEnd = max(previousEnd, segment.end) }
+            // Overlapping recordings are ambiguous. Exclude both, even if
+            // one has no step count. Adjacent multisport legs are fine.
+            guard day.contains(segment.start), segment.start >= previousEnd,
+                  index + 1 == ordered.count || ordered[index + 1].start >= segment.end,
+                  let steps = segment.steps, steps.isFinite, steps > 0,
+                  segment.activeSeconds > 0, segment.activeSeconds <= segment.end.timeIntervalSince(segment.start)
+            else { continue }
+            let cadence = 60 * steps / segment.activeSeconds
+            guard cadence.isFinite else { continue }
+            rows.append(HealthScalarSample(date: segment.start, value: cadence, source: segment.source))
+        }
+        return rows
+    }
+}
+
 #if canImport(HealthKit) && canImport(UIKit)
 import BackgroundTasks
 import HealthKit
@@ -143,7 +185,7 @@ final class HealthSyncManager {
     private(set) var lastError: String?
     private(set) var isSyncing: Bool = false
     private(set) var pendingDayCount: Int = 0
-    private(set) var authorizationRequested: Bool = false
+    private let runningAccess: RunningHealthAccess
     private(set) var hasPermanentError: Bool = false
 
     var isStale: Bool {
@@ -195,6 +237,7 @@ final class HealthSyncManager {
     init(healthStore: HKHealthStore = HKHealthStore(), defaults: UserDefaults = .standard) {
         self.healthStore = healthStore
         self.defaults = defaults
+        self.runningAccess = RunningHealthAccess(defaults: defaults)
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         self.cacheDirectoryURL = appSupport.appendingPathComponent("HealthSyncCache", isDirectory: true)
@@ -204,7 +247,17 @@ final class HealthSyncManager {
         installProtectedDataObserver()
     }
 
-    // MARK: - All 21 HealthKit Read Types
+    // MARK: - HealthKit Read Types
+
+    private static var runningQuantities: [(HealthMetricName, HKQuantityTypeIdentifier, HKUnit)] {
+        [
+            (.runningStrideLength, .runningStrideLength, .meter()),
+            (.runningGroundContactTime, .runningGroundContactTime, .secondUnit(with: .milli)),
+            (.runningVerticalOscillation, .runningVerticalOscillation, .meterUnit(with: .centi)),
+            (.runningSpeed, .runningSpeed, .mile().unitDivided(by: .hour())),
+            (.runningPower, .runningPower, .watt()),
+        ]
+    }
 
     static var allReadTypes: Set<HKObjectType> {
         let quantityIDs: [HKQuantityTypeIdentifier] = [
@@ -229,8 +282,8 @@ final class HealthSyncManager {
             .walkingStepLength,
         ]
 
-        var types = Set<HKObjectType>()
-        for id in quantityIDs {
+        var types: Set<HKObjectType> = [HKObjectType.workoutType()]
+        for id in quantityIDs + runningQuantities.map({ $0.1 }) {
             if let qType = HKObjectType.quantityType(forIdentifier: id) {
                 types.insert(qType)
             }
@@ -244,7 +297,7 @@ final class HealthSyncManager {
         return types
     }
 
-    private static var backgroundObservedTypes: [(HKSampleType, HKUpdateFrequency)] {
+    private var backgroundObservedTypes: [(HKSampleType, HKUpdateFrequency)] {
         var list: [(HKSampleType, HKUpdateFrequency)] = []
         let hourlyQuantities: [HKQuantityTypeIdentifier] = [
             .stepCount,
@@ -267,6 +320,7 @@ final class HealthSyncManager {
         if let sleep = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) {
             list.append((sleep, .immediate))
         }
+        if runningAccess.requested { list.append((HKObjectType.workoutType(), .immediate)) }
         return list
     }
 
@@ -328,13 +382,14 @@ final class HealthSyncManager {
         }
     }
 
-    /// Requests read authorization for all 21 HealthKit metrics and ensures background observers are active.
+    /// Completion means the request finished. HealthKit conceals individual read denials.
     func requestAuthorization() async throws {
         guard HKHealthStore.isHealthDataAvailable() else {
             throw HealthQueryFailure.queryFailed(metric: "healthkit", description: "Health data unavailable on this device.")
         }
-        try await healthStore.requestAuthorization(toShare: [], read: Self.allReadTypes)
-        authorizationRequested = true
+        try await runningAccess.request {
+            try await healthStore.requestAuthorization(toShare: [], read: Self.allReadTypes)
+        }
         await startBackgroundDeliveryIfNeeded()
     }
 
@@ -414,7 +469,7 @@ final class HealthSyncManager {
 
     // Install every query in the launch call stack, before any delivery enable can suspend.
     private func registerObservers() {
-        for (sampleType, _) in Self.backgroundObservedTypes {
+        for (sampleType, _) in backgroundObservedTypes {
             guard registeredObserverTypes.insert(sampleType.identifier).inserted else { continue }
             let query = Self.makeObserverQuery(sampleType: sampleType, manager: self)
             observerQueries.append(query)
@@ -425,7 +480,7 @@ final class HealthSyncManager {
     func startBackgroundDeliveryIfNeeded() async {
         guard HKHealthStore.isHealthDataAvailable() else { return }
         registerObservers()
-        for (sampleType, frequency) in Self.backgroundObservedTypes {
+        for (sampleType, frequency) in backgroundObservedTypes {
             let identifier = sampleType.identifier
             if !enabledBackgroundDeliveryTypes.contains(identifier) {
                 do {
@@ -913,7 +968,7 @@ final class HealthSyncManager {
         }
     }
 
-    // MARK: - HealthKit Queries (All 21 Metrics)
+    // MARK: - HealthKit Queries
 
     private func queryHealthDay(
         day: HealthCalendarDay,
@@ -942,7 +997,7 @@ final class HealthSyncManager {
         ]
         for (metric, identifier, unit) in cumulativeSpecs {
             try Task.checkCancellation()
-            let rows = try await queryCumulativeMinuteSums(
+            let rows = try await queryMinuteQuantities(
                 identifier: identifier,
                 unit: unit,
                 dayStart: dayStart,
@@ -1000,6 +1055,19 @@ final class HealthSyncManager {
         let sleepWindowEnd = nextDayStart.addingTimeInterval(18 * 3600)
         let sleepIntervals = try await querySleepIntervals(start: sleepWindowStart, end: sleepWindowEnd)
 
+        // Upgrades continue exporting the original types until a foreground
+        // authorization request has completed. Never prompt on a background wake.
+        if runningAccess.requested {
+            for (metric, identifier, unit) in Self.runningQuantities {
+                try Task.checkCancellation()
+                scalarSamples[metric] = try await queryMinuteQuantities(
+                    average: true, identifier: identifier, unit: unit, dayStart: dayStart, nextDayStart: nextDayStart
+                )
+            }
+            try Task.checkCancellation()
+            scalarSamples[.runningCadence] = try await queryRunningCadence(start: dayStart, end: nextDayStart)
+        }
+
         let exportedAt = HealthSyncPlanner.nextMonotonicExportedAt(
             now: max(Date(), batchStartedAt),
             previousExportedAt: previousExportedAt
@@ -1018,7 +1086,48 @@ final class HealthSyncManager {
         )
     }
 
-    private func queryCumulativeMinuteSums(
+    private func queryRunningCadence(start: Date, end: Date) async throws -> [HealthScalarSample] {
+        // Include workouts crossing midnight. Assign each running activity only
+        // to its local start day, even if the containing workout started earlier.
+        let predicate = HKQuery.predicateForSamples(withStart: start, end: end)
+        let query = HKSampleQueryDescriptor(predicates: [.workout(predicate)], sortDescriptors: [])
+        let workouts: [HKWorkout]
+        do {
+            workouts = try await query.result(for: healthStore)
+        } catch {
+            if Self.isDatabaseInaccessible(error) { throw HealthQueryFailure.databaseInaccessible }
+            if Self.isNoDataError(error) { return [] }
+            throw error
+        }
+
+        let steps = HKQuantityType(.stepCount)
+        var segments: [RunningSegment] = []
+        for workout in workouts {
+            try Task.checkCancellation()
+            let source = workout.sourceRevision.source.name
+            func add(_ from: Date, _ to: Date, _ duration: TimeInterval, _ statistics: HKStatistics?) {
+                // Only steps linked to this activity qualify. Never substitute
+                // all-day counts or sum competing phone and watch streams.
+                let count = statistics?.sumQuantity()?.doubleValue(for: .count())
+                segments.append(RunningSegment(start: from, end: to, activeSeconds: duration,
+                    steps: (statistics?.sources?.count ?? 0) > 1 ? nil : count, source: source))
+            }
+            if workout.workoutActivities.isEmpty {
+                if workout.workoutActivityType == .running {
+                    add(workout.startDate, workout.endDate, workout.duration, workout.statistics(for: steps))
+                }
+            } else {
+                for activity in workout.workoutActivities where activity.workoutConfiguration.activityType == .running {
+                    guard let finish = activity.endDate else { continue }
+                    add(activity.startDate, finish, activity.duration, activity.statistics(for: steps))
+                }
+            }
+        }
+        return RunningSegment.averages(segments, day: start..<end)
+    }
+
+    private func queryMinuteQuantities(
+        average: Bool = false,
         identifier: HKQuantityTypeIdentifier,
         unit: HKUnit,
         dayStart: Date,
@@ -1036,7 +1145,7 @@ final class HealthSyncManager {
             let query = HKStatisticsCollectionQuery(
                 quantityType: quantityType,
                 quantitySamplePredicate: predicate,
-                options: [.cumulativeSum, .separateBySource],
+                options: average ? [.discreteAverage, .separateBySource] : [.cumulativeSum, .separateBySource],
                 anchorDate: dayStart,
                 intervalComponents: interval
             )
@@ -1064,9 +1173,9 @@ final class HealthSyncManager {
                 }
                 var results: [HealthScalarSample] = []
                 collection.enumerateStatistics(from: dayStart, to: queryEnd) { statistics, _ in
-                    guard let sum = statistics.sumQuantity() else { return }
-                    let value = sum.doubleValue(for: unit)
-                    guard value.isFinite, value > 0 else { return }
+                    guard let quantity = average ? statistics.averageQuantity() : statistics.sumQuantity() else { return }
+                    let value = quantity.doubleValue(for: unit)
+                    guard value.isFinite, average ? value >= 0 : value > 0 else { return }
                     let sourceNames = (statistics.sources ?? [])
                         .map(\.name)
                         .filter { !$0.isEmpty }

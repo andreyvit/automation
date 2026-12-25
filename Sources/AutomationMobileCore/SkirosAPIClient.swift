@@ -205,6 +205,12 @@ private struct HealthUploadACK: Decodable {
     let stored: Bool?
 }
 
+// A single oversize day must stay pending without disabling all future syncs
+// through the server's permanent 422 path.
+struct HealthDayTooLarge: LocalizedError {
+    var errorDescription: String? { "Health export exceeds the 16 MiB daily limit." }
+}
+
 /// One ID covers all days and follow-up passes in a single sync invocation.
 public struct HealthUploadContext: Sendable {
     public enum Trigger: String, Codable, Sendable {
@@ -641,6 +647,7 @@ public struct SkirosAPIClient: Sendable {
 
         let url = try endpointURL(path: "/v1/health/days/\(validatedDay.isoString)")
         let body = try HealthDayExporter.encodeJSON(payload)
+        guard body.count <= 16 << 20 else { throw HealthDayTooLarge() }
 
         var headers = try authJSONHeaders()
         if let context, context.build > 0 {
