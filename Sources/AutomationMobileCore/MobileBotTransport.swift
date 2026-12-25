@@ -22,9 +22,42 @@ struct PhotoHTTPFailure: Error {
     }
 }
 
+// URLSession serializes delegate callbacks. Bound updates to ten per second
+// and leave the last five percent for a validated server receipt.
+final class PhotoTransferDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let report: @Sendable (Double) -> Void
+    private let expected: Int64
+    private var last: ContinuousClock.Instant?
+    private var sent: Int64 = 0
+
+    init(bytes: Int, report: @escaping @Sendable (Double) -> Void) {
+        expected = Int64(bytes)
+        self.report = report
+    }
+
+    func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
+        task.priority = URLSessionTask.lowPriority
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64,
+                    totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
+        guard expected > 0, totalBytesSent > sent, sent < expected else { return }
+        let now = ContinuousClock.now
+        if let last, totalBytesSent < expected, last.duration(to: now) < .milliseconds(100) { return }
+        last = now
+        sent = min(totalBytesSent, expected)
+        report(0.95 * Double(sent) / Double(expected))
+    }
+}
+
 protocol PhotoMessageTransport: Sendable {
     func dispatchPhoto(threadId: String, routeID: String, text: String, commandId: String, messageId: String,
-                       jpeg: Data) async throws -> T3DispatchResult
+                       jpeg: Data, progress: @escaping @Sendable (Double) -> Void) async throws -> T3DispatchResult
 }
 
 public enum PhotoSendError: LocalizedError {
@@ -87,6 +120,7 @@ public actor MobileBotTransport: T3VoiceTransport, BotLiveHistorySource, PhotoMe
     private let origin: URL
     private let token: String
     private let session: URLSession
+    private let photoSession: URLSession
     private var observers: [UUID: AsyncStream<T3RunEvent>.Continuation] = [:]
     private var streams: [String: Task<Void, Never>] = [:]
     private var historyStreams: [UUID: Task<Void, Never>] = [:]
@@ -107,10 +141,11 @@ public actor MobileBotTransport: T3VoiceTransport, BotLiveHistorySource, PhotoMe
         config.urlCache = nil
         config.httpShouldSetCookies = false
         config.urlCredentialStorage = nil
+        photoSession = URLSession(configuration: config, delegate: SkirosNoRedirectSessionDelegate(), delegateQueue: nil)
         session = URLSession(configuration: config, delegate: SkirosNoRedirectSessionDelegate(), delegateQueue: nil)
     }
 
-    deinit { session.invalidateAndCancel() }
+    deinit { session.invalidateAndCancel(); photoSession.invalidateAndCancel() }
 
     public func makeEventStream() -> AsyncStream<T3RunEvent> {
         let id = UUID()
@@ -169,12 +204,40 @@ public actor MobileBotTransport: T3VoiceTransport, BotLiveHistorySource, PhotoMe
     public func waitUntilSynchronized(threadId: String) {}
 
     public func dispatchUserMessage(threadId: String, text: String, commandId: String, messageId: String) async throws -> T3DispatchResult {
-        try await dispatch(threadId: threadId, text: text, commandId: commandId, messageId: messageId, jpeg: nil)
+        var post = try messageRequest(threadId)
+        post.networkServiceType = .responsiveData
+        post.httpBody = try Self.body(text, commandId, messageId)
+        let epoch = generation
+        let start = ContinuousClock.now
+        let (data, response) = try await session.data(for: post)
+        guard epoch == generation else { throw CancellationError() }
+        return try accept(data, response, threadId, commandId, messageId, start)
     }
 
     func dispatchPhoto(threadId: String, routeID: String, text: String, commandId: String, messageId: String,
-                       jpeg: Data) async throws -> T3DispatchResult {
+                       jpeg: Data, progress: @escaping @Sendable (Double) -> Void = { _ in }) async throws -> T3DispatchResult {
         guard !routeID.isEmpty else { throw PhotoSendError.unavailable }
+        let epoch = generation
+        var post = try messageRequest(threadId)
+        post.networkServiceType = .background
+        let encoding = Task.detached(priority: .utility) {
+            try Task.checkCancellation()
+            return try Self.photoBody(jpeg, routeID, text, commandId, messageId)
+        }
+        let bytes = try await withTaskCancellationHandler { try await encoding.value } onCancel: { encoding.cancel() }
+        try Task.checkCancellation()
+        guard epoch == generation else { throw CancellationError() }
+        post.httpBody = bytes
+        let delegate = PhotoTransferDelegate(bytes: bytes.count, report: progress)
+        let start = ContinuousClock.now
+        let (data, response) = try await photoSession.data(for: post, delegate: delegate)
+        guard epoch == generation else { throw CancellationError() }
+        if let http = response as? HTTPURLResponse, http.statusCode != 200 { throw PhotoHTTPFailure(http) }
+        return try accept(data, response, threadId, commandId, messageId, start)
+    }
+
+    private static func photoBody(_ jpeg: Data, _ routeID: String, _ text: String, _ commandId: String,
+                                  _ messageId: String) throws -> Data {
         guard jpeg.count <= 4 * 1024 * 1024,
               let source = CGImageSourceCreateWithData(jpeg as CFData, nil),
               CGImageSourceGetType(source) as String? == "public.jpeg",
@@ -182,25 +245,27 @@ public actor MobileBotTransport: T3VoiceTransport, BotLiveHistorySource, PhotoMe
               let width = info[kCGImagePropertyPixelWidth] as? Int,
               let height = info[kCGImagePropertyPixelHeight] as? Int,
               width > 0, height > 0, width <= 16_000_000 / height else { throw PhotoSendError.invalidImage }
-        return try await dispatch(threadId: threadId, text: text, commandId: commandId, messageId: messageId, jpeg: jpeg, routeID: routeID)
+        return try body(text, commandId, messageId, jpeg: jpeg, routeID: routeID)
     }
 
-    private func dispatch(threadId: String, text: String, commandId: String, messageId: String,
-                          jpeg: Data?, routeID: String? = nil) async throws -> T3DispatchResult {
-        let epoch = generation
+    private func messageRequest(_ threadId: String) throws -> URLRequest {
         var post = try request("v1", "mobile", "bots", threadId, "messages")
         post.httpMethod = "POST"
         post.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        return post
+    }
+
+    private static func body(_ text: String, _ commandId: String, _ messageId: String,
+                             jpeg: Data? = nil, routeID: String? = nil) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
-        post.httpBody = try encoder.encode(Message(commandId: commandId, messageId: messageId, text: text,
-                                                  imageJPEGBase64: jpeg?.base64EncodedString(), routeId: routeID))
-        let start = ContinuousClock.now
-        let (data, response) = try await session.data(for: post)
-        guard epoch == generation else { throw CancellationError() }
-        if jpeg != nil, let http = response as? HTTPURLResponse, http.statusCode != 200 {
-            throw PhotoHTTPFailure(http)
-        }
+        return try encoder.encode(Message(commandId: commandId, messageId: messageId, text: text,
+                                          imageJPEGBase64: jpeg?.base64EncodedString(), routeId: routeID))
+    }
+
+    private func accept(_ data: Data, _ response: URLResponse, _ threadId: String, _ commandId: String,
+                        _ messageId: String, _ start: ContinuousClock.Instant) throws -> T3DispatchResult {
+        let epoch = generation
         try validate(response)
         let receipt = try JSONDecoder().decode(Receipt.self, from: data)
         guard !receipt.runId.isEmpty else { throw URLError(.cannotParseResponse) }

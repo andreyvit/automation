@@ -367,6 +367,8 @@ public struct VoiceUIState: Sendable, Equatable {
     public let playingTurnID: String?
     public let lastSpokenTurnID: String?
     public let photoStatuses: [String: PhotoDeliveryStatus]
+    public let pendingPhotoIDs: [String]
+    public let photoProgress: [String: Double]
     public let uploadingPhoto: Bool
     public let sendingMessageID: String?
     public let lastAcceptedMessageID: String?
@@ -407,6 +409,8 @@ public struct VoiceUIState: Sendable, Equatable {
         replayCursorID: String? = nil,
         playingTurnID: String? = nil,
         photoStatuses: [String: PhotoDeliveryStatus] = [:],
+        pendingPhotoIDs: [String] = [],
+        photoProgress: [String: Double] = [:],
         uploadingPhoto: Bool = false
     ) {
         let playable = currentSessionTurns.filter { $0.role == .assistant && $0.hasSpeech }.map(\.id)
@@ -421,6 +425,8 @@ public struct VoiceUIState: Sendable, Equatable {
         self.orbLabel = orbLabel
         self.playingTurnID = playingTurnID
         self.photoStatuses = photoStatuses
+        self.pendingPhotoIDs = pendingPhotoIDs
+        self.photoProgress = photoProgress
         self.uploadingPhoto = uploadingPhoto
         self.lastSpokenTurnID = lastSpokenTurnID
         self.sendingMessageID = sendingMessageID
@@ -558,6 +564,15 @@ public actor VoiceSessionEngine {
     private struct PerBotState {
         var photos: [PhotoOutbox.Item] = []
         var sendingPhoto: String?
+        var uploadAttempt: UUID?
+        var uploadedFraction = 0.0
+        var photoProgress: [String: Double] {
+            var values = Dictionary(uniqueKeysWithValues: sentPhotos.map { ($0, 1.0) })
+            for photo in photos where !sentPhotos.contains(photo.messageID) {
+                values[photo.messageID] = photo.messageID == sendingPhoto ? uploadedFraction : 0
+            }
+            return values
+        }
         var sentPhotos = Set<String>()
         var photoStatuses: [String: PhotoDeliveryStatus] {
             var result = [String: PhotoDeliveryStatus]()
@@ -1168,6 +1183,8 @@ public actor VoiceSessionEngine {
             replayCursorID: activeState.replayCursorID ?? (playbackStarted ? activeState.lastSpokenTurnID : nil),
             playingTurnID: playingTurnID,
             photoStatuses: activeState.photoStatuses,
+            pendingPhotoIDs: activeState.photos.map(\.messageID).filter { !activeState.sentPhotos.contains($0) },
+            photoProgress: activeState.photoProgress,
             uploadingPhoto: botStates.values.contains { $0.sendingPhoto != nil }
         )
     }
@@ -3587,6 +3604,24 @@ public actor VoiceSessionEngine {
         resumePhotos()
     }
 
+    public func photoJPEG(id: String) async -> Data? {
+        guard let bot = activeBotProfile(), let state = botStates[bot.id],
+              let item = state.photos.first(where: { $0.messageID == id }),
+              item.scope == photoScope, item.threadID == bot.routeId, !state.sentPhotos.contains(id)
+        else { return nil }
+        let bytes = try? await photoOutbox.jpeg(for: item)
+        guard activeBotProfile() == bot, botStates[bot.id]?.photos.contains(item) == true,
+              botStates[bot.id]?.sentPhotos.contains(id) == false else { return nil }
+        return bytes
+    }
+
+    private func reportUpload(_ fraction: Double, botID: String, attempt: UUID) {
+        guard let state = botStates[botID], state.uploadAttempt == attempt, fraction.isFinite,
+              fraction > state.uploadedFraction else { return }
+        botStates[botID]?.uploadedFraction = min(0.95, fraction)
+        if botID == activeBotId { publishState() }
+    }
+
     public func retryPhoto(id: String) async { await editPhoto(id, discard: false) }
     public func discardPhoto(id: String) async { await editPhoto(id, discard: true) }
 
@@ -3699,17 +3734,21 @@ public actor VoiceSessionEngine {
                         wake = min(wake ?? deadline, deadline)
                         continue
                     } else {
+                        let attempt = UUID()
+                        botStates[bot.id]?.uploadAttempt = attempt
+                        botStates[bot.id]?.uploadedFraction = 0
                         botStates[bot.id]?.sendingPhoto = id
                         botStates[bot.id]?.phoneMessages.insert(id)
                         publishState()
                         defer {
                             if botStates[bot.id]?.sendingPhoto == id {
+                                botStates[bot.id]?.uploadAttempt = nil
                                 botStates[bot.id]?.sendingPhoto = nil
                                 releaseBufferedHistory(for: bot)
                                 publishState()
                             }
                         }
-                        try await uploadPhoto(item, bot: bot, sender: sender)
+                        try await uploadPhoto(item, bot: bot, sender: sender, attempt: attempt)
                     }
                     changed = true
                     break
@@ -3730,7 +3769,7 @@ public actor VoiceSessionEngine {
         }
     }
 
-    private func uploadPhoto(_ item: PhotoOutbox.Item, bot: BotProfile, sender: any PhotoMessageTransport) async throws {
+    private func uploadPhoto(_ item: PhotoOutbox.Item, bot: BotProfile, sender: any PhotoMessageTransport, attempt: UUID) async throws {
         let id = item.messageID
         do {
             let jpeg = try await photoOutbox.jpeg(for: item)
@@ -3738,7 +3777,9 @@ public actor VoiceSessionEngine {
             guard bots.contains(where: { $0.id == bot.id && $0.routeId == item.threadID }),
                   !photoAuthPaused else { return }
             let receipt = try await sender.dispatchPhoto(threadId: bot.threadId, routeID: item.threadID,
-                text: item.wrappedText, commandId: item.commandID, messageId: id, jpeg: jpeg)
+                text: item.wrappedText, commandId: item.commandID, messageId: id, jpeg: jpeg) { [weak self] fraction in
+                    Task { await self?.reportUpload(fraction, botID: bot.id, attempt: attempt) }
+                }
             try Task.checkCancellation()
             if var current = botStates[bot.id], current.sendingPhoto == id {
                 current.reconcileAcceptedUserMessage(id, botId: bot.id, at: clock.now, queue: &pendingUpdates)

@@ -69,6 +69,8 @@ The phone and server paths were implemented. Physical navigation and the full ra
 
 Freeze the server, installation, agent and server-provided route when choosing a photo. Refresh a missing route before opening the picker. Never redirect a queued photo when the chat changes. Keep photos in order per chat. Retry temporary failures with backoff, honor server retry deadlines across restarts and pause on expired credentials. iOS can suspend an upload. Resume pending work on return or relaunch. After 24 hours ask for review. Show pending, sending, sent or failed status. Allow retry of failed sends and discard of waiting or failed photos. Remove the protected local copy only after acceptance or explicit discard.
 
+**Upload priority · Andrey, 25 Dec 2026, 17:01 · Pending phone release.** Show preparation while saving locally. Dismiss after the local save succeeds. Give text and voice messages priority over photo transfers. Let the current photo finish. In the original chat, show each queued photo in confirmation order. Measure progress from bytes sent and reserve the last 5% for server acceptance. A discarded photo never shows as sent.
+
 Keep enough detail to read labels and inspect a room. Strip metadata and send one JPEG up to 4 MiB and 16 million pixels. Keep image data out of diagnostics. If delivery is uncertain, retry the same image with the same message and command IDs and original voice header. The conversation and provider may retain the image.
 
 ## PHN-7 · Deliver Health days without losing corrections

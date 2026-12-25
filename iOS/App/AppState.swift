@@ -80,6 +80,12 @@ final class AppState {
     var connectionStatus: T3ConnectionStatus = .disconnected
     var navigationError: String?
     var photoError: String?
+    private(set) var preparingPhotos: [String: Int] = [:]
+    var photoScope: String? {
+        guard !pendingVoiceEngineRebuild, let bundle = installedVoiceEngineBundle,
+              let origin = try? SetupBundle.normalizeOriginURL(bundle.skirosBaseURL) else { return nil }
+        return origin.absoluteString + "|" + pushRegistrationManager.installationID
+    }
     private var photoBackground = UIBackgroundTaskIdentifier.invalid
     var keychainError: String?
     var onboardingCompleted: Bool
@@ -379,6 +385,21 @@ final class AppState {
         }
     }
 
+    func beginPhotoPreparation(botID: String) { preparingPhotos[botID, default: 0] += 1 }
+
+    func endPhotoPreparation(botID: String) {
+        guard let count = preparingPhotos[botID] else { return }
+        preparingPhotos[botID] = count > 1 ? count - 1 : nil
+    }
+
+    func photoJPEG(id: String) async -> Data? {
+        guard let voiceEngine, !pendingVoiceEngineRebuild else { return nil }
+        let data = await voiceEngine.photoJPEG(id: id)
+        guard self.voiceEngine === voiceEngine, !pendingVoiceEngineRebuild,
+              voiceState.pendingPhotoIDs.contains(id) else { return nil }
+        return data
+    }
+
     func reportPhotoError(_ message: String) { photoError = message }
 
     func preparePhotoCapture() async -> Bool {
@@ -405,7 +426,11 @@ final class AppState {
     }
 
     func sendPhoto(jpeg: Data, botID: String, routeID: String?) async throws {
-        guard let voiceEngine, !pendingVoiceEngineRebuild, let routeID, !routeID.isEmpty,
+        try await sendPhoto(jpeg: jpeg, botID: botID, routeID: routeID, scope: photoScope)
+    }
+
+    func sendPhoto(jpeg: Data, botID: String, routeID: String?, scope: String?) async throws {
+        guard let scope, scope == photoScope, let voiceEngine, let routeID, !routeID.isEmpty,
               setupBundle?.bots.first(where: { $0.id == botID })?.routeId == routeID else {
             throw PhotoSendError.unavailable
         }

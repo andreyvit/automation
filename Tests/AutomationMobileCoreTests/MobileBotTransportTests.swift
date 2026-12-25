@@ -70,6 +70,7 @@ private final class BotProtocol: URLProtocol, @unchecked Sendable {
             }
             body = String(decoding: try! JSONEncoder().encode(["messages": rows]), as: UTF8.self)
         case ("POST", "/v1/mobile/bots/photo/messages"):
+            XCTAssertEqual(request.networkServiceType, .background)
             let data: Data
             if let stream = request.httpBodyStream {
                 stream.open()
@@ -121,6 +122,26 @@ private final class BotProtocol: URLProtocol, @unchecked Sendable {
 }
 
 final class MobileBotTransportTests: XCTestCase {
+    func testPhotoTransferReportsActualBytesAndReservesReceipt() {
+        final class Samples: @unchecked Sendable {
+            let lock = NSLock()
+            var values = [Double]()
+        }
+        let samples = Samples()
+        let delegate = PhotoTransferDelegate(bytes: 1000) { value in
+            samples.lock.withLock { samples.values.append(value) }
+        }
+        let session = URLSession.shared
+        let task = session.dataTask(with: URL(string: "https://example.org")!)
+        delegate.urlSession(session, didCreateTask: task)
+        XCTAssertEqual(task.priority, URLSessionTask.lowPriority)
+        for count: Int64 in [100, 100, 50, 1000, 1100] {
+            delegate.urlSession(session, task: task, didSendBodyData: 1, totalBytesSent: count,
+                                totalBytesExpectedToSend: 1000)
+        }
+        XCTAssertEqual(samples.values, [0.095, 0.95])
+    }
+
     func testPhotoDispatchWireAndLimits() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [BotProtocol.self]

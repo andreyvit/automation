@@ -3153,11 +3153,13 @@ final class VoiceSessionEngineTests: XCTestCase {
         }
 
         // Must NOT cut off at 45 s when draft is in progress!
+        await drafted.clock.waitUntil { drafted.clock.hasSleeper(dueIn: 300) }
         await drafted.clock.advance(by: 299.0)
         let at299 = await drafted.engine.currentState()
         XCTAssertEqual(at299.phase, .listening(hasDraft: true))
 
         await drafted.clock.advance(by: 1.0)
+        await drafted.clock.waitUntil { await drafted.engine.currentState().phase == .paused(hasDraft: true, undoDiscardDeadline: nil) }
         let at300 = await drafted.engine.currentState()
         XCTAssertEqual(at300.phase, .paused(hasDraft: true, undoDiscardDeadline: nil))
         XCTAssertEqual(at300.orbLabel, "Paused · draft kept")
@@ -3901,8 +3903,7 @@ final class VoiceSessionEngineTests: XCTestCase {
                 runId: "run-accepted",
                 userMessageId: msg.messageId
             ))
-            // Yield so the engine observes `.working` before the RPC throws.
-            await Task.yield()
+            await h.clock.waitUntil { await h.engine.currentState().lastAcceptedMessageID == msg.messageId }
         }
 
         await h.engine.tapOrb()
@@ -4956,7 +4957,9 @@ private struct StubReachabilityHTTP: HTTPTransport {
 
 extension FakeT3Transport: PhotoMessageTransport {
     func dispatchPhoto(threadId: String, routeID: String, text: String, commandId: String, messageId: String,
-                       jpeg: Data) async throws -> T3DispatchResult {
+                       jpeg: Data, progress: @escaping @Sendable (Double) -> Void) async throws -> T3DispatchResult {
+        progress(0.44)
+        progress(0.21)
         if let error = photoFailure { photoFailure = nil; throw error }
         guard routeID == "RouteA", jpeg == Data([1, 2, 3]) else { throw PhotoSendError.invalidImage }
         return try await dispatchUserMessage(threadId: threadId, text: text, commandId: commandId, messageId: messageId)
@@ -4968,6 +4971,36 @@ extension VoiceSessionEngineTests {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         addTeardownBlock { try? FileManager.default.removeItem(at: url) }
         return PhotoOutbox(directory: url)
+    }
+
+    func testPhotoProgressAndTextDispatchWhileUploadIsBlocked() async throws {
+        let h = await EngineHarness.make(outbox: photoStore())
+        defer { Task { await h.engine.shutdown() } }
+        await h.transport.setSuspendDispatch(true)
+        let jpeg = Data([1, 2, 3])
+        let bot = EngineHarness.chiefBot
+        try await h.engine.sendPhoto(jpeg: jpeg, botID: bot.id, routeID: "RouteA")
+        await h.clock.waitUntil { await h.transport.isDispatchSuspended }
+        await h.clock.waitUntil { await h.engine.currentState().photoProgress.values.contains(0.44) }
+        let state = await h.engine.currentState()
+        let id = try XCTUnwrap(state.pendingPhotoIDs.first)
+        XCTAssertEqual(state.photoStatuses[id], .sending)
+        let bytes = await h.engine.photoJPEG(id: id)
+        XCTAssertEqual(bytes, jpeg)
+        await h.transport.setSuspendDispatch(false)
+        let textID = try await sendQuestion(h, play: true)
+        let stillBlocked = await h.transport.isDispatchSuspended
+        XCTAssertTrue(stillBlocked)
+        let during = await h.engine.currentState()
+        XCTAssertEqual(during.photoProgress[id], 0.44)
+        XCTAssertEqual(during.lastAcceptedMessageID, textID)
+        await h.transport.releaseSuspendedDispatch()
+        await h.clock.waitUntil { await h.engine.currentState().pendingPhotoIDs.isEmpty }
+        let done = await h.engine.currentState()
+        XCTAssertEqual(done.photoProgress[id], 1)
+        XCTAssertEqual(done.photoStatuses[id], .sent)
+        let sends = await h.transport.dispatched
+        XCTAssertEqual(sends.map(\.messageId), [textID, id])
     }
 
     func testPhotoRestartRespectsRateLimitOrderAndScope() async throws {
