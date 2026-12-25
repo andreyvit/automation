@@ -557,7 +557,8 @@ struct VoiceScreenView: View {
 
     private var playbackControls: some View {
         HStack(spacing: Keys.gap) {
-            ReplayKey(replay: voiceState.replayID, previous: voiceState.previousID, next: voiceState.nextID) { id in
+            ReplayKey(replay: voiceState.replayID, previous: voiceState.previousID,
+                      next: voiceState.nextID, latest: voiceState.latestID) { id in
                 guard !agentTouches.blocked else { return }
                 replayTranscript(id)
             }
@@ -1506,13 +1507,14 @@ private struct HoldSurface: View {
 
 private struct ReplayKey: View {
     enum Target: Int {
-        case previous = -1, replay = 0, next = 1
+        case previous = -1, replay = 0, next = 1, latest = 2
 
         static func at(_ y: CGFloat) -> Self? {
             switch y {
             case -64..<0: .previous
             case 0...56: .replay
-            case 56...120: .next
+            case 56..<118: .next
+            case 118...180: .latest
             default: nil
             }
         }
@@ -1521,6 +1523,7 @@ private struct ReplayKey: View {
     let replay: String?
     let previous: String?
     let next: String?
+    let latest: String?
     let play: (String) -> Void
     @GestureState private var drag: CGFloat?
 
@@ -1529,7 +1532,9 @@ private struct ReplayKey: View {
         let y = event.location.y
         guard abs(event.translation.width) < 100 else { return nil }
         if y < -64 && event.velocity.height < -500 { return -64 }
-        if y > 120 && event.velocity.height > 500 { return 120 }
+        // A quick single-step flick can overshoot Next. Settling on the
+        // second key selects Latest, even when Next is unavailable.
+        if next != nil && y >= 118 && event.velocity.height > 500 { return 88 }
         return y
     }
 
@@ -1560,6 +1565,7 @@ private struct ReplayKey: View {
                     let id: String? = switch position(event).flatMap(Target.at) {
                     case .previous: previous
                     case .next: next
+                    case .latest: latest
                     case .replay: replay
                     case nil: nil
                     }
@@ -1570,6 +1576,7 @@ private struct ReplayKey: View {
                     ZStack {
                         wing(.previous, "Previous", "backward.end.fill", previous != nil)
                         wing(.next, "Next", "forward.end.fill", next != nil)
+                        wing(.latest, "Latest", "forward.end.alt.fill", latest != nil)
                     }
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
@@ -1583,6 +1590,7 @@ private struct ReplayKey: View {
             .accessibilityActions {
                 if let previous { Button("Previous reply") { play(previous) } }
                 if let next { Button("Next reply") { play(next) } }
+                if let latest { Button("Latest reply") { play(latest) } }
             }
             .disabled(replay == nil)
             .opacity(replay == nil ? 0.4 : 1)
