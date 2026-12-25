@@ -56,9 +56,11 @@ Current mic order is USB, wired headset, phone, then wireless. Output order is w
 | Error | Sending failed. Keep the draft available. |
 | Reply waiting | A reply arrived during genuine dictation. Replay is available. |
 | Other chat | A distinct, pleasant, subtle sound for an unseen answer after sending in this session. Ignore untouched chats and old history. |
-| Before speech | The app is about to speak. |
+| Before speech | Play once before each spoken message, even when several play back to back. |
 | Stop progress and stopped | Distinguish the gesture in progress from a completed stop. The old timed hold is gone. |
 | Device change | A short, distinctive mic-like sound during a session only. Try the previous output first. It may already be gone. |
+
+**Relayed decision · 25 Dec 2026.** An update followed immediately by an answer gets two pre-speech cues. A long answer split into several audio chunks gets one. A screen-only message gets none. Keep playback continuous, without a mic restart or Ready sound between queued messages. See [what happens after the last message](voice-modes-and-chat.md#vc5--what-happened-to-my-request). Device verification is pending.
 
 **App choices · Mobile §2341, 2939, 3260, 3745, 4018, 4198.** Stop ticks for new dictation or approval. Avoid double send sounds on acknowledgment or retry. Other-chat progress lights the unread dot silently. The final answer sounds. Replace sparse irregular ticks and canned “Working on it” with steady ticks and meaningful agent speech. Let the action happen while its confirmation plays. Exact sound design and timing beyond the requested rhythm can change.
 
