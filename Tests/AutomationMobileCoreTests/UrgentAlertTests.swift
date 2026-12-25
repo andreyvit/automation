@@ -342,6 +342,41 @@ final class UrgentAlertTests: XCTestCase {
         XCTAssertNil(queued.activeAlert)
     }
 
+    func testPassiveLoudUpgradeSurvivesCacheEvictionWithoutAcknowledging() throws {
+        let page = String(repeating: "1", count: 32)
+        let loud: [String: Any] = [
+            "aps": ["category": "WAKE_UP", "interruption-level": "time-sensitive",
+                    "alert": ["title": "E1", "body": "New"], "mutable-content": 1, "content-available": 1],
+            "alertId": "same", "botId": "planner", "level": "E1", "pageId": page,
+            "wakeId": page, "wakeUntil": Date().addingTimeInterval(90).timeIntervalSince1970
+        ]
+        let upgrade = try XCTUnwrap(UrgentAlertParser.parseAPNsUserInfo(loud))
+        let old = UrgentAlert(id: "same", botId: "planner", pageId: String(repeating: "2", count: 32),
+                              level: "E2", title: "E2", body: "Old", receivedAt: fixedDate)
+        var store = UrgentAlertStore(maxCachedAlerts: 1)
+        var open = UrgentAlertOpen()
+        open.activate(at: fixedDate)
+        store.receivePassiveForeground(old, isVoiceSessionActive: false, isSpeaking: false,
+                                       activeBotId: "planner", bots: syntheticBots)
+        open.present(store.activeAlert)
+        let effect = store.receivePassiveForeground(upgrade, isVoiceSessionActive: true, isSpeaking: true,
+                                                     activeBotId: "planner", bots: syntheticBots)
+        XCTAssertEqual(effect, .presentCard(alert: upgrade, bot: syntheticBots[0]))
+        XCTAssertEqual(store.activeAlert?.pageId, page)
+        XCTAssertNil(open.consume(visiblePage: store.activeAlert?.pageId))
+
+        store.receivePassiveForeground(UrgentAlert(id: "another", botId: "journal", title: "", body: "Other"),
+                                       isVoiceSessionActive: false, isSpeaking: false,
+                                       activeBotId: "planner", bots: syntheticBots)
+        XCTAssertNil(store.cachedAlert(id: old.id))
+        store.receivePassiveForeground(old, isVoiceSessionActive: false, isSpeaking: false,
+                                       activeBotId: "planner", bots: syntheticBots)
+        XCTAssertEqual(store.activeAlert, upgrade)
+        XCTAssertEqual(store.queuedAlerts.map(\.id), ["another"])
+        XCTAssertNil(store.pendingPageOnOpen(delivered: [upgrade], openedAt: Date(), bots: syntheticBots,
+                                             isStopped: { _ in true }))
+    }
+
     func testFreshOpenOnlyAcknowledgesMatchingVisibleCardOnce() {
         let alert = UrgentAlert(id: "a", botId: "chief", pageId: "page", title: "", body: "body", receivedAt: fixedDate)
         var open = UrgentAlertOpen()

@@ -121,11 +121,8 @@ final class AutomationMobileAppDelegate: NSObject, UIApplicationDelegate, UNUser
                     break
                 }
             }
-            if let wake, wake.expiry != nil {
-                completion.handler(hasSound ? [.banner, .sound, .list] : [.banner, .list])
-                if let alert { _ = await WakeRequest.ring(wake, title: alert.title) }
-                return
-            }
+            // A loud E1 can replace a visible E2. Update the card through the
+            // passive path before scheduling the alarm, without acknowledging it.
             let isSpeaking = self?.appState?.isSpeaking ?? false
             if let alert {
                 if let appState = self?.appState {
@@ -133,6 +130,11 @@ final class AutomationMobileAppDelegate: NSObject, UIApplicationDelegate, UNUser
                 } else {
                     self?.coldLaunchBuffer.bufferPassiveForegroundAlert(alert)
                 }
+            }
+            if let wake, wake.expiry != nil {
+                completion.handler(hasSound ? [.banner, .sound, .list] : [.banner, .list])
+                if let alert { _ = await WakeRequest.ring(wake, title: alert.title) }
+                return
             }
             let options: UNNotificationPresentationOptions =
                 !hasSound || UrgentAlertRoutingPolicy.shouldSuppressForegroundSound(isSpeaking: isSpeaking)

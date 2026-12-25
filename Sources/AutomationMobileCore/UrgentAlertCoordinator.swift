@@ -280,8 +280,12 @@ public struct UrgentAlertStore: Sendable, Equatable {
     // MARK: - Private Cache & Queue Helpers
 
     private mutating func resolveAndCache(_ incoming: UrgentAlert) -> UrgentAlert {
-        if let existing = recentAlertsById[incoming.id], existing.botId == incoming.botId,
-           existing.level == "E1", incoming.level == "E2" { return existing }
+        // Visible and queued cards can outlive the bounded recent-alert cache.
+        if incoming.level == "E2" {
+            let current = activeAlert.flatMap { $0.id == incoming.id ? $0 : nil }
+            let known = current ?? queuedAlerts.first { $0.id == incoming.id }?.alert ?? recentAlertsById[incoming.id]
+            if let known, known.botId == incoming.botId, known.level == "E1" { return known }
+        }
         let merged: UrgentAlert
         if let existing = recentAlertsById[incoming.id],
            Self.cachedDestinationMatches(existing: existing, incoming: incoming) {
