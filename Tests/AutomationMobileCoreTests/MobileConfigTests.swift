@@ -207,6 +207,40 @@ final class MobileConfigTests: XCTestCase {
         XCTAssertEqual(hostedOrigin.pairingCode, "pair-hosted-3")
     }
 
+    func testVoiceTextSplitterSpeaksLabelsAndKeepsDisplayLinks() {
+        let examples = [
+            ("The [product specs](/Users/example/docs/spec/README.md) are on GitHub.",
+             "The product specs are on GitHub."),
+            (#"See [source](/My Files/a(b(c)).swift:12) and [notes](<file:///a b)> "title )")."#,
+             "See source and notes."),
+            (#"[Open](t3://thread/a\)b 'title') or ![view](photo.png)."#, "Open or view."),
+            ("[![Map](map.png)](maps://place) and [step [2]](../two)", "Map and step [2]"),
+            ("Привет, [мир](https://пример.рф)! [地図](maps://tokyo)です。", "Привет, мир! 地図です。"),
+            ("See [guide][ID], [FAQ][] and [more].\n\n[id]: /docs \"Guide\"\n[FAQ]: <faq.md>\n[more]: app://x",
+             "See guide, FAQ and more."),
+            ("Go <https://example.org/a> now. See https://example.org/wiki/A_(B). Next.", "Go now. See. Next."),
+            ("Done (www.example.com). Next <app://open/1>!", "Done. Next!"),
+            ("[https://example.org](https://example.org) <test@example.org>.", ""),
+            ("https://example.org", ""),
+            ("[https://example.org](https://example.org)[Read](app://abc)", "Read"),
+            ("[Build]: OK\n[Status]: Done.\nCall foo() and [read](guide.md).", "[Build]: OK\n[Status]: Done.\nCall foo() and read."),
+            ("Here https://example.org/a。次です。", "Here。次です。"),
+            ("[Ready] (almost). Use array[0], [a][b], 2 < 3, or foo.bar.", "[Ready] (almost). Use array[0], [a][b], 2 < 3, or foo.bar."),
+            ("[Note]: This is ordinary prose. [unfinished](a", "[Note]: This is ordinary prose. [unfinished](a")
+        ]
+        for (input, expected) in examples {
+            let result = VoiceTextSplitter.split(input)
+            XCTAssertEqual(result.spoken, expected, input)
+            XCTAssertEqual(result.full, input)
+        }
+    }
+
+    func testVoiceTextSplitterKeepsHiddenLinkLabelsSilent() {
+        let result = VoiceTextSplitter.split("[Read](/a) <screen_only>[secret](/b)</screen_only>now.")
+        XCTAssertEqual(result.spoken, "Read now.")
+        XCTAssertEqual(result.full, "[Read](/a) [secret](/b)now.")
+    }
+
     func testVoiceTextSplitterSeparatesScreenOnlyContent() {
         let raw = """
         Your next meeting is at 2 PM with Alex.

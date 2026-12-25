@@ -423,9 +423,134 @@ public enum VoiceTextSplitter {
         }
 
         return SplitVoiceText(
-            spoken: normalizeWhitespace(spoken),
+            spoken: normalizeWhitespace(speechWithoutLinks(spoken)),
             full: normalizeWhitespace(full)
         )
+    }
+
+    // Work on the speech copy only. A file target can contain spaces and balanced
+    // parentheses, so stopping at the first ")" can read part of a path aloud.
+    private static let definition = try! NSRegularExpression(
+        pattern: #"(?m)^ {0,3}\[([^\]\r\n]+)\]:[ \t]*(?:<[^>\r\n]+>|\S+)(?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^()\r\n]*\)))?[ \t]*$"#
+    )
+    private static let address = try! NSRegularExpression(
+        pattern: #"(?i)<(?:[a-z][a-z0-9+.\-]+:[^<>\s]+|[^<>\s@]+@[^<>\s@]+)>|(?<![a-z0-9_])(?:[a-z][a-z0-9+.\-]*://|www\.|mailto:)[^\s<>“”「」。、，！？]+"#
+    )
+
+    private static func speechWithoutLinks(_ input: String) -> String {
+        var text = input
+        if input.contains("[") {
+            let definitions = definition.matches(in: input, range: NSRange(input.startIndex..., in: input)).filter { match in
+                // A standalone status such as "[Build]: OK" is also valid Markdown.
+                // Only suppress a plain word destination if the reply uses its reference.
+                guard let range = Range(match.range, in: input),
+                      let id = Range(match.range(at: 1), in: input) else { return false }
+                let value = input[range].drop(while: { $0 != "]" }).dropFirst(2)
+                let key = "[\(input[id])]"
+                return value.contains(where: { "/<>#".contains($0) }) || value.contains(".") && !value.hasSuffix(".")
+                    || input[..<range.lowerBound].localizedCaseInsensitiveContains(key)
+                    || input[range.upperBound...].localizedCaseInsensitiveContains(key)
+            }
+            let ids = Set(definitions.compactMap { match in
+                Range(match.range(at: 1), in: input).map { input[$0].lowercased() }
+            })
+            for match in definitions.reversed() {
+                if let range = Range(match.range, in: text) { text.removeSubrange(range) }
+            }
+            text = replacingLinks(text, references: ids)
+        }
+
+        let addresses = address.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        for match in addresses.reversed() {
+            guard let range = Range(match.range, in: text) else { continue }
+            var url = text[range]
+            // Leave sentence punctuation and surrounding delimiters in place.
+            while let last = url.last, ".,;:!?'\"’".contains(last) { url.removeLast() }
+            for (open, close) in [("(", ")"), ("[", "]"), ("{", "}")] as [(Character, Character)] {
+                guard url.last == close else { continue }
+                let balance = url.reduce(0) { $0 + ($1 == open ? 1 : $1 == close ? -1 : 0) }
+                if balance < 0 { url.removeLast() }
+            }
+            var start = url.startIndex
+            var end = url.endIndex
+            if let before = text[..<start].last, let after = text[end...].first,
+               (before == "(" && after == ")") || (before == "[" && after == "]") {
+                text.formIndex(before: &start)
+                text.formIndex(after: &end)
+            }
+            if let next = text[end...].first, ",.;:!?。、，！？".contains(next) {
+                while let previous = text[..<start].last, previous == " " || previous == "\t" {
+                    text.formIndex(before: &start)
+                }
+            }
+            text.removeSubrange(start..<end)
+        }
+        guard text != input else { return input }
+        return text.contains(where: { !$0.isWhitespace && !$0.isPunctuation }) ? text : ""
+    }
+
+    private static func replacingLinks(_ text: String, references: Set<String>) -> String {
+        var output = ""
+        var openings: [String.Index] = []
+        var cursor = text.startIndex
+        while cursor < text.endIndex {
+            let char = text[cursor]
+            text.formIndex(after: &cursor)
+            if char == "\\", cursor < text.endIndex {
+                output.append(char)
+                output.append(text[cursor])
+                text.formIndex(after: &cursor)
+                continue
+            }
+            if char == "[" { openings.append(output.endIndex) }
+            guard char == "]", let start = openings.popLast() else {
+                output.append(char)
+                continue
+            }
+            let label = output[output.index(after: start)...]
+            let rest = text[cursor...]
+            if rest.first == "(", let end = targetEnd(rest) {
+                cursor = end
+            } else if !references.isEmpty, rest.first == "[", let end = rest.firstIndex(of: "]"),
+                      references.contains((rest[..<end].count == 1 ? label : rest[..<end].dropFirst()).lowercased()) {
+                cursor = text.index(after: end)
+            } else if references.isEmpty || !references.contains(label.lowercased()) {
+                output.append(char)
+                continue
+            }
+            let image = start > output.startIndex && output[output.index(before: start)] == "!"
+            let prefix = image ? output.index(before: start) : start
+            let isAddress = label.contains("://") || label.lowercased().hasPrefix("www.")
+            let urlOnly = isAddress && !label.contains(where: { $0.isWhitespace })
+            output.removeSubrange(prefix..<(urlOnly ? output.endIndex : output.index(after: start)))
+        }
+        return output
+    }
+
+    private static func targetEnd(_ target: Substring) -> String.Index? {
+        var depth = 0
+        var escaped = false
+        var quote: Character?
+        for index in target.indices {
+            let char = target[index]
+            if escaped { escaped = false; continue }
+            if char == "\\" { escaped = true; continue }
+            if let delimiter = quote {
+                if char == delimiter { quote = nil }
+            } else if char == "(" {
+                depth += 1
+            } else if char == ")" {
+                depth -= 1
+                if depth == 0 { return target.index(after: index) }
+            } else if (char == "\"" || char == "'"), target[target.index(before: index)].isWhitespace {
+                quote = char
+            } else if char == "<" {
+                quote = ">"
+            } else if char.isNewline {
+                return nil
+            }
+        }
+        return nil
     }
 
     private static func normalizeWhitespace(_ input: String) -> String {
