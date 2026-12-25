@@ -102,35 +102,28 @@ struct DictationText: View {
         case .sending: 0.55
         case .accepted: 1
         }
-        Line(source: source, fontSize: fontSize, opacity: opacity)
-            .animation(reduceMotion || delivery != .accepted ? nil : .easeOut(duration: 0.25), value: delivery)
-            .accessibilityLabel(Text(verbatim: source))
-            .accessibilityValue(Text(verbatim: delivery.status))
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 4)
-            .transition(.identity)
-            .transaction { $0.animation = nil }
-    }
-
-    // Keep the same trailing glyph even in the draft so the last word never
-    // rewraps on send. Interpolate only its opacity, never the dictation.
-    private struct Line: View, Animatable {
-        let source: String
-        let fontSize: CGFloat
-        var opacity: Double
-        nonisolated var animatableData: Double {
-            get { opacity }
-            set { opacity = newValue }
-        }
-
-        var body: some View {
-            let check = Text(verbatim: "\u{202F}✓")
-                .font(.system(size: fontSize * 0.65, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(opacity))
-            Text("\(Text(verbatim: source))\(check)")
+        HStack(alignment: .lastTextBaseline, spacing: 10) {
+            Text(verbatim: source)
                 .font(.system(size: fontSize))
                 .foregroundStyle(.white)
                 .lineSpacing(4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            // Reserve the same space in the draft so sending never reflows the text.
+            Image(systemName: "checkmark")
+                .font(.system(size: fontSize * 0.57, weight: .semibold))
+                .foregroundStyle(.white)
+                .fixedSize()
+                .alignmentGuide(.lastTextBaseline) { dimensions in
+                    dimensions.height / 2 + fontSize * 0.30
+                }
+                .opacity(opacity)
+                .animation(reduceMotion || delivery != .accepted ? nil : .easeOut(duration: 0.25), value: delivery)
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: source))
+        .accessibilityValue(Text(verbatim: delivery.status))
+        .padding(.top, 4)
+        .transition(.identity)
+        .transaction { $0.animation = nil }
     }
 }
