@@ -74,88 +74,88 @@ public enum VoiceCommand: Equatable, Sendable {
     }
 
     public static let guide: [(title: String, entries: [Entry])] = [
-        ("Listening · Прослушивание", [
-            Entry(.discardDictation, "Clear unsent words and keep listening · Стереть черновик и слушать дальше",
+        ("Listening", [
+            Entry(.discardDictation, "Clear unsent words and keep listening",
                   ["discard dictation", "clear dictation", "discard draft", "discard the draft", "clear draft", "clear the draft", "cancel dictation", "отмени диктовку", "очисти черновик", "удали черновик", "сбрось диктовку"]),
-            Entry(.sendAndStop, "Send the draft, mute the mic and read new messages aloud until Stop · Отправить черновик, выключить микрофон и читать новые сообщения вслух до нажатия Stop",
+            Entry(.sendAndStop, "Send the draft, mute the mic and read new messages aloud until Stop",
                   ["send and stop listening", "отправь и перестань слушать"]),
-            Entry(.stopAfterReply, "Mute the mic without sending and read new messages aloud until Stop · Выключить микрофон без отправки и читать новые сообщения вслух до нажатия Stop",
+            Entry(.stopAfterReply, "Mute the mic without sending and read new messages aloud until Stop",
                   ["stop after reply", "остановись после ответа"]),
-            Entry(.pause, "Pause and keep the draft · Приостановить и сохранить черновик",
+            Entry(.pause, "Pause and keep the draft",
                   ["pause listening", "приостанови прослушивание"]),
-            Entry(.stop, "End the voice session · Завершить голосовой сеанс",
+            Entry(.stop, "End the voice session",
                   ["stop listening", "please stop listening", "stop listening please", "end voice session", "хватит слушать", "перестань слушать", "прекрати слушать", "останови прослушивание", "закончи голосовой сеанс", "перестань слушать пожалуйста"]),
         ]),
-        ("Playback · Воспроизведение", [
-            Entry(.replay, "Replay the latest reply · Повторить последний ответ",
+        ("Playback", [
+            Entry(.replay, "Replay the latest reply",
                   ["повтори", "повтори пожалуйста", "replay", "repeat last reply", "повтори последний ответ"]),
-            Entry(.previous, "Play the previous reply · Озвучить предыдущий ответ",
+            Entry(.previous, "Play the previous reply",
                   ["previous", "previous reply", "предыдущий", "предыдущий ответ", "replay previous reply", "повтори предыдущий ответ"]),
-            Entry(.faster, "Increase speed by 0.1× · Ускорить на 0,1×",
+            Entry(.faster, "Increase speed by 0.1×",
                   ["speak faster", "talk faster", "говори быстрее"]),
-            Entry(.slower, "Decrease speed by 0.1× · Замедлить на 0,1×",
+            Entry(.slower, "Decrease speed by 0.1×",
                   ["speak slower", "talk slower", "говори медленнее"]),
-            Entry(.interrupt(true), "Let speech interrupt playback · Прерывать ответ голосом",
+            Entry(.interrupt(true), "Let speech interrupt playback",
                   ["enable voice interruption", "включи прерывание голосом"]),
-            Entry(.interrupt(false), "Ignore voice interruptions · Не прерывать ответ голосом",
+            Entry(.interrupt(false), "Ignore voice interruptions",
                   ["disable voice interruption", "выключи прерывание голосом"]),
         ]),
-        ("Settings · Настройки", [
-            Entry(.help, "Show the voice command list · Показать список команд",
+        ("Guide and settings", [
+            Entry(.help, "Show the voice command list",
                   ["what can i say", "voice commands", "voice command", "show voice commands", "что я могу сказать", "голосовые команды", "покажи голосовые команды"]),
-            Entry(.settings, "Show Settings · Открыть настройки",
+            Entry(.settings, "Show Settings",
                   ["open settings", "открой настройки"]),
-            Entry(.close, "Close Settings · Закрыть настройки",
+            Entry(.close, "Close Settings",
                   ["close settings", "закрой настройки"]),
-            Entry(.audio, "Show audio controls · Открыть настройки звука",
+            Entry(.audio, "Show audio controls",
                   ["open audio controls", "открой настройки звука"]),
-            Entry(.screen(true), "Keep the screen awake on power · Не выключать экран на зарядке",
+            Entry(.screen(true), "Keep the screen awake on power",
                   ["keep screen on while charging", "не гаси экран на зарядке"]),
-            Entry(.screen(false), "Allow screen sleep on power · Разрешить выключение экрана на зарядке",
+            Entry(.screen(false), "Allow screen sleep on power",
                   ["allow screen sleep while charging", "гаси экран на зарядке"]),
         ]),
-        ("Microphone · Микрофон", [
-            Entry(.mic(nil), "Choose automatically · Выбирать автоматически",
+        ("Microphone", [
+            Entry(.mic(nil), "Choose automatically",
                   ["use automatic microphone", "выбирай микрофон автоматически"]),
-            Entry(.mic(.usbAudio), "Select USB · Выбрать USB",
+            Entry(.mic(.usbAudio), "Select USB",
                   ["use usb microphone", "используй usb микрофон"]),
-            Entry(.mic(.builtInMic), "Select the built-in mic · Выбрать встроенный микрофон",
+            Entry(.mic(.builtInMic), "Select the built-in mic",
                   ["use iphone microphone", "используй микрофон айфона"]),
-            Entry(.mic(.bluetoothHFP), "Select a Bluetooth headset mic · Выбрать микрофон Bluetooth-гарнитуры",
+            Entry(.mic(.bluetoothHFP), "Select a Bluetooth headset mic",
                   ["use airpods microphone", "используй микрофон airpods"]),
         ]),
-        ("Audio output · Вывод звука", [
-            Entry(.output(.phone), "Temporarily use speakerphone · Временно включить громкую связь",
+        ("Audio output", [
+            Entry(.output(.phone), "Temporarily use speakerphone",
                   ["use speakerphone", "включи громкую связь"]),
-            Entry(.output(.airpods), "Temporarily use AirPods · Временно переключиться на AirPods",
+            Entry(.output(.airpods), "Temporarily use AirPods",
                   ["use airpods", "переключись на airpods"]),
-            Entry(.output(.car), "Temporarily use car audio · Временно переключиться на аудиосистему машины",
+            Entry(.output(.car), "Temporarily use car audio",
                   ["use car audio", "включи звук в машине"]),
         ]),
-        ("Alerts & sync · Уведомления и синхронизация", [
-            Entry(.readAlert, "Read the active urgent alert aloud · Озвучить срочное уведомление",
+        ("Alerts & sync", [
+            Entry(.readAlert, "Read the active urgent alert aloud",
                   ["read urgent alert", "прочитай срочное уведомление"]),
-            Entry(.dismissAlert, "Dismiss the active urgent alert · Скрыть срочное уведомление",
+            Entry(.dismissAlert, "Dismiss the active urgent alert",
                   ["dismiss urgent alert", "скрой срочное уведомление"]),
-            Entry(.push, "Refresh push registration if authorized · Обновить регистрацию, если уведомления разрешены",
+            Entry(.push, "Refresh push registration if authorized",
                   ["refresh push registration", "обнови регистрацию уведомлений"]),
-            Entry(.health, "Sync Apple Health if configured · Синхронизировать Apple Health, если настроено",
+            Entry(.health, "Sync Apple Health if configured",
                   ["sync health now", "синхронизируй здоровье"]),
-            Entry(.sync, "Fetch server settings · Загрузить настройки с сервера",
+            Entry(.sync, "Fetch server settings",
                   ["sync config", "синхронизируй настройки"]),
-            Entry(.reconnect, "Reconnect to the server · Подключиться к серверу заново",
+            Entry(.reconnect, "Reconnect to the server",
                   ["reconnect to server", "переподключись к серверу"]),
         ]),
-        ("Setup · Подключение", [
-            Entry(.setup, "Open server enrollment · Открыть регистрацию на сервере",
+        ("Setup", [
+            Entry(.setup, "Open server enrollment",
                   ["open enrollment", "открой регистрацию"]),
-            Entry(.retryConfig, "Retry a pending setup download · Повторить загрузку настроек при регистрации",
+            Entry(.retryConfig, "Retry a pending setup download",
                   ["retry config download", "повтори загрузку настроек"]),
-            Entry(.discardEnrollment, "Confirm cancellation of pending enrollment · Подтвердить отмену незавершённой регистрации",
+            Entry(.discardEnrollment, "Confirm cancellation of pending enrollment",
                   ["discard pending enrollment", "отмени регистрацию"]),
-            Entry(.importBundle, "Confirm setup import from clipboard · Подтвердить импорт настроек из буфера",
+            Entry(.importBundle, "Confirm setup import from clipboard",
                   ["import setup from clipboard", "импортируй настройки из буфера"]),
-            Entry(.onboarding, "Confirm restarting setup · Подтвердить повторную настройку",
+            Entry(.onboarding, "Confirm restarting setup",
                   ["restart onboarding", "начни настройку заново"]),
         ]),
     ]
@@ -173,7 +173,7 @@ public enum VoiceCommand: Equatable, Sendable {
 extension VoiceCommand {
     public static func examples(bots: [BotProfile]) -> [Entry] {
         var entries = [
-            Entry(.speed(12), "Speed 0.5–2× in steps of 0.1 · Скорость 0,5–2× с шагом 0,1",
+            Entry(.speed(12), "Speed 0.5–2× in steps of 0.1",
                   ["set speed to 1.2", "скорость 1,2"]),
         ]
         for bot in bots {
@@ -187,7 +187,7 @@ extension VoiceCommand {
             if bot.id == "chief" { phrases.append("переключись на главного") }
             phrases = phrases.filter { parse($0, bots: bots) == .agent(bot.id) }
             if !phrases.isEmpty {
-                entries.append(Entry(.agent(bot.id), "Talk to · Собеседник — \(name)", phrases))
+                entries.append(Entry(.agent(bot.id), "Talk to \(name)", phrases))
             }
         }
         return entries

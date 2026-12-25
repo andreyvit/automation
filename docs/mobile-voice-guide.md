@@ -72,7 +72,9 @@ A glowing dot means the agent has an unread reply. A hollow ring means you’re 
 
 The **Talk to Bot** Action Button shortcut starts the configured default agent when stopped. During a session it stays with the current agent. It sends a visible listening draft, stops empty listening, interrupts speech, resumes from pause or returns to listening while work is pending. Use the on-screen Undo to restore a discarded draft.
 
-Say **“What can I say?”** or **“Voice commands”** to open the searchable command list in Settings. “Что я могу сказать?” and “Голосовые команды” also work.
+Say **“What can I say?”** or **“Voice commands”** to open the searchable command list. “Что я могу сказать?” and “Голосовые команды” also work. Search for a spoken phrase in English or Russian, or a word from the English description.
+
+The next version moves **What can I say?** from Settings to the voice screen. It explains each action in English and shows examples in both languages.
 
 - **“Switch to Automation”**, **“Switch to Chief”**, **“Switch to Therapy”** or **“Switch to Bubblehouse”** parks the current draft. The phone announces the new agent. In Russian, try “Переключись на терапию”.
 - To clear unsent speech, pause, say **“Clear draft”** or **“Отмени диктовку”**, then pause again. For a command in the same segment as your notes, use a separate sentence, **“Voice command, clear draft.”** This clears the entire unsent draft immediately. You stay listening.

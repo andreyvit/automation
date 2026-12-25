@@ -1458,17 +1458,17 @@ extension JevTurnEndGatekeeper: TurnEndGatekeeper {
 
 extension TurnEndRules {
     public static let guide: [(effect: String, phrases: [String])] = [
-        ("Send alone or as a final clause · Отправить отдельно или в конце отдельной фразой",
+        ("Send alone or as a final clause",
          standaloneOrClauseHandoffs.map { $0.phrase.joined(separator: " ") }),
-        ("Send after a message, as a separate clause · Отправить после сообщения отдельной фразой",
+        ("Send after a message, as a separate clause",
          closingOnlyClauseHandoffs.map { $0.phrase.joined(separator: " ") }),
-        ("Keep dictating after a pause · Продолжить диктовку после паузы",
+        ("Keep dictating after a pause",
          trailingMultiWordHolds.map { $0.joined(separator: " ") }),
-        ("Wait when said as a separate clause · Подождать, если сказано отдельной фразой",
+        ("Wait when said as a separate clause",
          clauseOnlyMultiWordHolds.map { $0.joined(separator: " ") } + standaloneClauseHoldWords.sorted()),
-        ("These endings usually mean you’re still thinking · После этих слов приложение обычно ждёт продолжения",
+        ("These endings usually mean you’re still thinking",
          trailingFillerWords.sorted() + ["so"]),
-        ("After interrupting, stop playback without sending · После прерывания остановить звук без отправки",
+        ("After interrupting, stop playback without sending",
          stopOnlyWholeUtterances.sorted()),
     ]
 }

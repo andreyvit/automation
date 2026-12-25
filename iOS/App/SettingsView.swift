@@ -9,7 +9,6 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var protectedAction: VoiceCommand?
-    @State private var showCommands = false
     @State private var showReenrollSheet = false
     @State private var statusMessage: String?
     @State private var errorMessage: String?
@@ -20,14 +19,6 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section {
-                    NavigationLink {
-                        VoiceCommandGuide(bots: appState.setupBundle?.bots ?? [])
-                    } label: {
-                        Label("Voice Commands · Голосовые команды", systemImage: "waveform")
-                    }
-                }
-
                 Section("Previews") {
                     NavigationLink {
                         SoundPreviewView(appState: appState)
@@ -300,15 +291,9 @@ struct SettingsView: View {
             }
             .scrollContentBackground(.hidden)
             .background(Color.black)
-            .navigationDestination(isPresented: $showCommands) {
-                VoiceCommandGuide(bots: appState.setupBundle?.bots ?? [])
-            }
             .onChange(of: appState.voicePresentation, initial: true) { _, command in
                 if let command, [.discardEnrollment, .importBundle, .onboarding].contains(command) {
                     protectedAction = command
-                    appState.voicePresentation = nil
-                } else if command == .help {
-                    showCommands = true
                     appState.voicePresentation = nil
                 } else if command == .setup {
                     showReenrollSheet = true
@@ -586,7 +571,8 @@ private struct ReenrollServerSheet: View {
     }
 }
 
-private struct VoiceCommandGuide: View {
+struct VoiceCommandGuide: View {
+    @Environment(\.dismiss) private var dismiss
     let bots: [BotProfile]
     @State private var query = ""
 
@@ -606,7 +592,6 @@ private struct VoiceCommandGuide: View {
             if query.isEmpty {
                 Section {
                     Text("Say one command at a time, then pause. Each line lists alternatives.")
-                    Text("Произнесите одну команду и сделайте паузу. В каждой строке — варианты одной команды.")
                 }
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
@@ -615,31 +600,36 @@ private struct VoiceCommandGuide: View {
                 let group = VoiceCommand.guide[index]
                 rows(group.title, group.entries.map { Row(effect: $0.effect, phrases: $0.phrases) })
                 if index == 0 {
-                    rows("Examples · Примеры", VoiceCommand.examples(bots: bots).map {
+                    rows("Examples", VoiceCommand.examples(bots: bots).map {
                         Row(effect: $0.effect, phrases: $0.phrases)
                     })
                     if bots.isEmpty {
-                        rows("Bots · Собеседники", [
-                            Row(effect: "Switch by name or ID after setup · После настройки укажите имя или ID",
+                        rows("Bots", [
+                            Row(effect: "Switch by name or ID after setup",
                                 phrases: ["switch to …", "switch me to …", "переключись на …", "переключи меня на …"]),
                         ])
                     }
-                    rows("Turn ending · Конец реплики", TurnEndRules.guide.map {
+                    rows("Turn ending", TurnEndRules.guide.map {
                         Row(effect: $0.effect, phrases: $0.phrases)
                     })
                 }
             }
-            rows("During playback · Во время ответа", [
-                Row(effect: "Ask to hear it again · Попросить повторить ответ",
+            rows("During playback", [
+                Row(effect: "Ask to hear it again",
                     phrases: ["repeat", "repeat please", "please repeat", "repeat that", "say that again",
                               "repeat the last message", "repeat your last message", "повтори", "повтори пожалуйста"]),
-                Row(effect: "Acknowledge and keep playing · Слушать дальше",
+                Row(effect: "Acknowledge and keep playing",
                     phrases: ["uh huh", "uhuh", "mm hmm", "mhm", "got it", "i got it", "ага", "угу"]),
             ])
         }
-        .navigationTitle("Voice Commands")
+        .navigationTitle("What can I say?")
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Done") { dismiss() }
+            }
+        }
         .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $query, prompt: "Phrase or effect · Фраза или действие")
+        .searchable(text: $query, prompt: "Phrase or effect")
     }
 
     @ViewBuilder

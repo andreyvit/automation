@@ -2,7 +2,7 @@ import XCTest
 @testable import AutomationMobileCore
 
 final class VoiceGuideTests: XCTestCase {
-    func testRouteChoicesAreTemporaryInBothLanguages() throws {
+    func testTemporaryRoutesRecognizeLegacyPhrasesInBothLanguages() throws {
         let entries = VoiceCommand.guide.flatMap(\.entries)
         for (route, english, russian) in [
             (AudioRoutePreference.phone, "default to phone", "по умолчанию телефон"),
@@ -11,7 +11,6 @@ final class VoiceGuideTests: XCTestCase {
         ] {
             let entry = try XCTUnwrap(entries.first { $0.command == .output(route) })
             XCTAssertTrue(entry.effect.contains("Temporarily"))
-            XCTAssertTrue(entry.effect.contains("Временно"))
             for alias in [english, russian] {
                 XCTAssertEqual(VoiceCommand.parse(alias), .output(route))
                 XCTAssertFalse(entries.contains { $0.phrases.contains(alias) })
@@ -29,6 +28,13 @@ final class VoiceGuideTests: XCTestCase {
         XCTAssertNil(VoiceCommand.parse("set reply length to 80"))
         XCTAssertNil(VoiceCommand.parse("длина ответа 80"))
         let fixed = VoiceCommand.guide.flatMap(\.entries)
+        let labels = VoiceCommand.guide.map(\.title) + (fixed + examples).map(\.effect)
+            + TurnEndRules.guide.map(\.effect)
+        for label in labels {
+            XCTAssertNil(label.range(of: "[А-Яа-яЁё]", options: .regularExpression), label)
+        }
+        XCTAssertEqual(VoiceCommand.parse("What can I say?"), .help)
+        XCTAssertEqual(VoiceCommand.parse("Что я могу сказать?"), .help)
         for command in [VoiceCommand.discardDictation, .sendAndStop, .stopAfterReply, .previous, .replay] {
             XCTAssertTrue(fixed.contains { $0.command == command })
         }
