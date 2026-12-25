@@ -137,6 +137,7 @@ extension JSONValue: ExpressibleByDictionaryLiteral {
 enum MCPToolScope: String, CaseIterable, Hashable, Sendable {
     case appleEvents = "apple-events"
     case appleContacts = "apple-contacts"
+    case meetings = "meetings"
 }
 
 struct MCPToolAnnotations: Equatable, Sendable {
@@ -218,6 +219,7 @@ final class MCPRouter: Sendable {
             case "/mcp": self = .all
             case "/apple-events": self = .scoped(.appleEvents)
             case "/apple-contacts": self = .scoped(.appleContacts)
+            case "/meetings": self = .scoped(.meetings)
             default: return nil
             }
         }

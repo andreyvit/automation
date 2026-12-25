@@ -14,6 +14,7 @@
 | Interpret times | A meeting at 17:00 in its own zone can appear at 21:00 locally. Use the absolute time for conversion. All-day dates omit absolute timestamps. A date-only query end includes that day |
 | Manage reminders | Work with lists and tasks. Checklist entries are stored in notes. They are not native nested reminders |
 | Work with contacts | Search, list, look up, create, change and delete contacts. Inspect groups and their members |
+| Check meeting status | Read-only `meeting_status` for the queried Mac (`machine`). `inMeeting` is `true` when either the meeting detector sees an active call or a meeting recording is running, including manual recordings when detection misses a call. `false` only when the detector is available and neither is active. `status: "unavailable"` (`available: false`, `inMeeting: null`) is distinct from `false` and must not be treated as not in a meeting |
 
 ## MAC-24 · Avoid duplicate phone reminders
 
@@ -51,4 +52,4 @@ Reuse equivalent links. On rename or removal, update only links the app owns, ev
 
 **Open.** Before changing writers, compare historical coverage, stop competing writes and decide how to reprocess late Watch corrections. LifeBase can skip a day it already logged. A successful check may have found nothing to transfer.
 
-Evidence includes MCPEventKitProvider, MCPContactsProvider, MCPServerTests, ReminderRepeatTests, SkillSyncTests and the [phone services spec](phone-services.md).
+Evidence includes MCPEventKitProvider, MCPContactsProvider, MCPMeetingProvider, MCPServerTests, MCPMeetingProviderTests, ReminderRepeatTests, SkillSyncTests and the [phone services spec](phone-services.md).

@@ -3,9 +3,25 @@ import ApplicationServices
 import CoreAudio
 import Foundation
 import IOKit.pwr_mgt
+import os
 import OSLog
 
 // MARK: - Signal Models
+
+enum MeetingDetectorAvailability: Equatable, Sendable {
+    case available
+    case unavailable(reason: String)
+
+    var isAvailable: Bool {
+        if case .available = self { return true }
+        return false
+    }
+
+    var unavailableReason: String? {
+        if case .unavailable(let reason) = self { return reason }
+        return nil
+    }
+}
 
 struct AudioProcessSignal: Equatable, Sendable {
     var bundleIdentifier: String
@@ -806,6 +822,26 @@ final class MeetingMonitor {
     private let boundedPollInterval: TimeInterval
     private let subscribeToSystemEvents: Bool
 
+    struct MonitorState: Equatable, Sendable {
+        var availability: MeetingDetectorAvailability
+        var activeMeeting: DetectedMeeting?
+    }
+
+    private let stateLock = OSAllocatedUnfairLock<MonitorState>(
+        initialState: MonitorState(
+            availability: .unavailable(reason: "Meeting detector is not running."),
+            activeMeeting: nil
+        )
+    )
+
+    var availability: MeetingDetectorAvailability {
+        stateLock.withLock { $0.availability }
+    }
+
+    var stateSnapshot: MonitorState {
+        stateLock.withLock { $0 }
+    }
+
     private var isRunning = false
     private var isRecordingActive = false
     private var debounce: MeetingDebounceState
@@ -863,12 +899,21 @@ final class MeetingMonitor {
     }
 
     func start() {
+        stateLock.withLock { state in
+            if case .unavailable(let reason) = state.availability, reason == "Meeting detector is not running." {
+                state.availability = .unavailable(reason: "Meeting detector is initializing.")
+            }
+        }
         queue.async { [weak self] in
             self?.startLocked()
         }
     }
 
     func stop() {
+        stateLock.withLock { state in
+            state.availability = .unavailable(reason: "Meeting detector is not running.")
+            state.activeMeeting = nil
+        }
         queue.async { [weak self] in
             self?.stopLocked()
         }
@@ -902,17 +947,53 @@ final class MeetingMonitor {
             installCoreAudioListenersLocked()
         }
         evaluateLocked()
+        updateAvailabilityLocked()
     }
 
     private func stopLocked() {
         guard isRunning else { return }
         isRunning = false
+        stateLock.withLock { state in
+            state.availability = .unavailable(reason: "Meeting detector is not running.")
+            state.activeMeeting = nil
+        }
         cancelConfirmationTimerLocked()
         cancelBoundedPollTimerLocked()
         removeCoreAudioListenersLocked()
         removeWorkspaceObserversLocked()
         debounce.reset()
         lastEmitted = nil
+    }
+
+    private func updateAvailabilityLocked() {
+        guard isRunning else {
+            stateLock.withLock { state in
+                state.availability = .unavailable(reason: "Meeting detector is not running.")
+                state.activeMeeting = nil
+            }
+            return
+        }
+        if subscribeToSystemEvents {
+            guard #available(macOS 14.2, *) else {
+                stateLock.withLock { state in
+                    state.availability = .unavailable(reason: "CoreAudio process monitoring requires macOS 14.2 or later.")
+                    state.activeMeeting = nil
+                }
+                return
+            }
+            if processListListener == nil {
+                stateLock.withLock { state in
+                    state.availability = .unavailable(reason: "CoreAudio meeting process listener failed to subscribe.")
+                    state.activeMeeting = nil
+                }
+                return
+            }
+        }
+        let currentActive = lastEmitted
+        stateLock.withLock { state in
+            state.availability = .available
+            state.activeMeeting = currentActive
+        }
     }
 
     private func stopSync() {
@@ -1018,6 +1099,11 @@ final class MeetingMonitor {
     }
 
     private func emitIfChangedLocked(_ next: DetectedMeeting?) {
+        stateLock.withLock { state in
+            if state.availability.isAvailable {
+                state.activeMeeting = next
+            }
+        }
         guard !Self.meaningfullyEqual(lastEmitted, next) else { return }
         lastEmitted = next
         if let next {
@@ -1117,6 +1203,7 @@ final class MeetingMonitor {
     private func reinstallCoreAudioListenersLocked() {
         removeCoreAudioListenersLocked()
         installCoreAudioListenersLocked()
+        updateAvailabilityLocked()
     }
 
     private func installCoreAudioListenersLocked() {

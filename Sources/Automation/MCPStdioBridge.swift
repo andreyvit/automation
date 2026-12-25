@@ -1,6 +1,6 @@
 import Foundation
 
-/// Pure Swift stdio-to-Streamable-HTTP bridge (`Automation --mcp-stdio <mcp|apple-events|apple-contacts>`).
+/// Pure Swift stdio-to-Streamable-HTTP bridge (`Automation --mcp-stdio <mcp|apple-events|apple-contacts|meetings>`).
 ///
 /// Runs before `NSApplication` starts so local stdio MCP clients (such as T3 Code) can talk to the
 /// running `Automation.app` HTTP MCP server using its `0600` Bearer token without Node or exposing
@@ -11,7 +11,7 @@ enum MCPStdioBridge {
         let endpointArg = (idx + 1 < arguments.count) ? arguments[idx + 1] : "mcp"
         let normalizedPath = endpointArg.hasPrefix("/") ? endpointArg : "/\(endpointArg)"
         guard MCPRouter.Endpoint(path: normalizedPath) != nil else {
-            fputs("Usage: Automation --mcp-stdio <mcp|apple-events|apple-contacts>\n", stderr)
+            fputs("Usage: Automation --mcp-stdio <mcp|apple-events|apple-contacts|meetings>\n", stderr)
             exit(2)
         }
         run(endpointPath: normalizedPath)

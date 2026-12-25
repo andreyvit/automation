@@ -71,9 +71,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         keyboard.tapFailed = { [weak self] in self?.refresh() }
         MainActor.assumeIsolated {
             startClipboard()
-            startMCPServer()
             statusBar = StatusBarController(setup: setup, meetings: setup.meetings)
             meetings.start { [weak self] in MainActor.assumeIsolated { self?.setup.openRecordings() } }
+            startMCPServer()
         }
         configuration.start()
         dictationKey.start()
@@ -125,9 +125,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor private func startMCPServer() {
         do {
             let config = try MCPServerConfig.load()
+            let machineName = config.machine.name
+            let meetingsCoordinator = self.meetings
+            let meetingProvider = MCPMeetingProvider {
+                await MainActor.run {
+                    meetingsCoordinator.meetingStatusSnapshot(machine: machineName)
+                }
+            }
             let router = MCPRouter(providers: [
                 MCPEventKitProvider(),
                 MCPContactsProvider(),
+                meetingProvider,
             ])
             let server = MCPHTTPServer(config: config, router: router)
             try server.start()

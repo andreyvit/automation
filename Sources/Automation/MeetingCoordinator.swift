@@ -7,7 +7,7 @@ import OSLog
 final class MeetingCoordinator {
     let store: MeetingStore
     private let recorder = MeetingRecorder()
-    private let monitor = MeetingMonitor()
+    private let monitor: MeetingMonitor
     private let calendarMonitor = CalendarMeetingMonitor()
     private let speakerReader = MeetingSpeakerReader()
     let t3MCP: T3MCPClient
@@ -44,6 +44,7 @@ final class MeetingCoordinator {
 
     init(
         store: MeetingStore? = nil,
+        monitor: MeetingMonitor = MeetingMonitor(),
         t3MCP: T3MCPClient = T3MCPClient(),
         initialTimeout: TimeInterval = MeetingStopPromptStateMachine.defaultInitialTimeout,
         snoozeTimeout: TimeInterval = MeetingStopPromptStateMachine.defaultSnoozeTimeout,
@@ -55,6 +56,7 @@ final class MeetingCoordinator {
         showPromptPanel: Bool = true
     ) {
         self.store = store ?? MeetingStore()
+        self.monitor = monitor
         self.t3MCP = t3MCP
         self.pipeline = MeetingPipeline(t3MCP: t3MCP)
         self.startPromptState = MeetingStartPromptStateMachine(countdownSeconds: startCountdownSeconds)
@@ -112,6 +114,47 @@ final class MeetingCoordinator {
         speakerReader.stopSampling()
         calendarMonitor.stop()
         monitor.stop()
+        store.activeMeeting = nil
+    }
+
+    func meetingStatusSnapshot(machine: String) -> MeetingStatusSnapshot {
+        let monitorState = monitor.stateSnapshot
+        let availability = monitorState.availability
+        let detected: MeetingStatusSnapshot.ActiveMeetingInfo?
+        if availability.isAvailable, let active = monitorState.activeMeeting {
+            detected = MeetingStatusSnapshot.ActiveMeetingInfo(
+                appName: active.appName,
+                bundleIdentifier: active.bundleIdentifier,
+                signal: active.signal,
+                title: active.title,
+                detectedAt: active.detectedAt
+            )
+        } else {
+            detected = nil
+        }
+
+        let recording: MeetingStatusSnapshot.RecordingInfo?
+        if store.isRecording {
+            recording = MeetingStatusSnapshot.RecordingInfo(
+                id: store.recordingId,
+                startedAt: store.recordingStartedAt,
+                appName: store.recordingMeeting?.appName,
+                bundleIdentifier: store.recordingMeeting?.bundleIdentifier,
+                title: store.recordingMeeting?.title
+            )
+        } else {
+            recording = nil
+        }
+
+        return MeetingStatusSnapshot(
+            machine: machine,
+            observedAt: now(),
+            detectorAvailable: availability.isAvailable,
+            detectorUnavailableReason: availability.unavailableReason,
+            detectedMeeting: detected,
+            isRecording: store.isRecording,
+            recording: recording
+        )
     }
 
     func refreshT3Status() {

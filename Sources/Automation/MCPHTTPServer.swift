@@ -313,7 +313,7 @@ final class MCPHTTPServer: @unchecked Sendable {
                 "ok": true,
                 "app": "Automation",
                 "machine": .string(config.machine.name),
-                "endpoints": ["/mcp", "/apple-events", "/apple-contacts"],
+                "endpoints": ["/mcp", "/apple-events", "/apple-contacts", "/meetings"],
                 "tools": .array(router.toolNames(for: .all).map { .string($0) }),
             ]
             let body = (try? JSONValue.encodeToString(payload)).map { Data($0.utf8) } ?? Data("{\"ok\":true}".utf8)
