@@ -462,6 +462,8 @@ private actor FakeT3Transport: T3VoiceTransport, BotLiveHistorySource {
     var isConnected: Bool = true
     var shouldFailConnect = false
     var shouldFailDispatch = false
+    var photoFailure: (any Error)?
+    func failPhotoOnce(_ error: any Error) { photoFailure = error }
     var shouldFailReconnect = false
     var shouldFailSubscribe = false
     var shouldFailSync = false
@@ -734,7 +736,7 @@ private struct EngineHarness {
         voiceId: "voice-chief",
         accentHex: "#3B82F6",
         turnPolicy: .brisk,
-        pinned: true
+        pinned: true, routeId: "RouteA"
     )
 
     static let patientBot = BotProfile(
@@ -762,6 +764,7 @@ private struct EngineHarness {
     static func make(
         initialBotId: String = chiefBot.id,
         draftStore: VoiceDraftStore? = nil,
+        outbox: PhotoOutbox? = nil,
         connected: Bool = true,
         historyCount: Int = 0,
         profiles: [BotProfile]? = nil,
@@ -785,6 +788,7 @@ private struct EngineHarness {
             bots: profiles ?? [chiefBot, patientBot, helperBot],
             initialBotId: initialBotId,
             draftStore: draftStore,
+            photoOutbox: outbox ?? .shared, photoScope: outbox == nil ? nil : "test",
             actionButtonDefaultBotId: chiefBot.id,
             clock: clock,
             scribeFactory: scribeFactory,
@@ -4950,16 +4954,96 @@ private struct StubReachabilityHTTP: HTTPTransport {
 }
 
 extension FakeT3Transport: PhotoMessageTransport {
-    func dispatchPhoto(threadId: String, text: String, commandId: String, messageId: String,
+    func dispatchPhoto(threadId: String, routeID: String, text: String, commandId: String, messageId: String,
                        jpeg: Data) async throws -> T3DispatchResult {
-        guard jpeg == Data([1, 2, 3]) else { throw PhotoSendError.invalidImage }
+        if let error = photoFailure { photoFailure = nil; throw error }
+        guard routeID == "RouteA", jpeg == Data([1, 2, 3]) else { throw PhotoSendError.invalidImage }
         return try await dispatchUserMessage(threadId: threadId, text: text, commandId: commandId, messageId: messageId)
     }
 }
 
 extension VoiceSessionEngineTests {
+    private func photoStore() -> PhotoOutbox {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return PhotoOutbox(directory: url)
+    }
+
+    func testPhotoRestartRespectsRateLimitOrderAndScope() async throws {
+        let store = photoStore()
+        let bot = EngineHarness.chiefBot
+        let when = FakeVoiceClock().now
+        func enqueue(_ scope: String) async throws -> PhotoOutbox.Item {
+            try await store.enqueue(scope: scope, botID: bot.id, threadID: "RouteA",
+                                    jpeg: Data([1, 2, 3]), createdAt: when)
+        }
+        let other = try await enqueue("other")
+        let first = try await enqueue("test")
+        let second = try await enqueue("test")
+        try await store.setRetryAfter(when.addingTimeInterval(20), for: first)
+        let h = await EngineHarness.make(outbox: store)
+        defer { Task { await h.engine.shutdown() } }
+        await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 20) }
+        await h.engine.resumePhotos(reconnected: true)
+        await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 20) }
+        let before = await h.transport.attemptedDispatches
+        XCTAssertTrue(before.isEmpty)
+        await h.clock.advance(by: 20)
+        await h.clock.waitUntil { await h.transport.dispatched.count == 2 }
+        await h.clock.waitUntil { (try? await store.items(scope: "test").isEmpty) == true }
+        let sent = await h.transport.dispatched
+        XCTAssertEqual(sent.map(\.messageId), [first.messageID, second.messageID])
+        XCTAssertEqual(sent.map(\.commandId), [first.commandID, second.commandID])
+        XCTAssertEqual(sent.map(\.text), [first.wrappedText, second.wrappedText])
+        let remaining = try await store.items(scope: "other")
+        XCTAssertEqual(remaining, [other])
+    }
+
+    func testPhotoChangedRouteBlocksUntilDiscardAndMissingPinFailsClosed() async throws {
+        let store = photoStore()
+        let bot = EngineHarness.chiefBot
+        let old = try await store.enqueue(scope: "test", botID: bot.id, threadID: "routea",
+                                          jpeg: Data([1, 2, 3]), createdAt: FakeVoiceClock().now)
+        let h = await EngineHarness.make(outbox: store)
+        defer { Task { await h.engine.shutdown() } }
+        await h.clock.waitUntil { await h.engine.currentState().photoStatuses[old.messageID] == .failed }
+        for route in [nil, "", "routea"] {
+            do {
+                try await h.engine.sendPhoto(jpeg: Data([1, 2, 3]), botID: bot.id, routeID: route)
+                XCTFail("Missing or changed destination accepted")
+            } catch PhotoSendError.unavailable {}
+        }
+        await h.engine.retryPhoto(id: old.messageID)
+        try await h.engine.sendPhoto(jpeg: Data([1, 2, 3]), botID: bot.id, routeID: "RouteA")
+        let before = await h.transport.attemptedDispatches
+        XCTAssertTrue(before.isEmpty)
+        await h.engine.discardPhoto(id: old.messageID)
+        await h.clock.waitUntil { await h.transport.dispatched.count == 1 }
+        let sent = await h.transport.dispatched
+        XCTAssertNotEqual(sent.first?.commandId, old.commandID)
+    }
+
+    func testPhotoRetryAfterSurvivesReconnect() async throws {
+        let store = photoStore()
+        let h = await EngineHarness.make(outbox: store)
+        defer { Task { await h.engine.shutdown() } }
+        let response = try XCTUnwrap(HTTPURLResponse(url: URL(string: "https://example.org")!, statusCode: 429,
+            httpVersion: nil, headerFields: ["Retry-After": "45"]))
+        await h.transport.failPhotoOnce(PhotoHTTPFailure(response, now: h.clock.now))
+        try await h.engine.sendPhoto(jpeg: Data([1, 2, 3]), botID: EngineHarness.chiefBot.id, routeID: "RouteA")
+        await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 45) }
+        let queued = try await store.items(scope: "test")
+        XCTAssertEqual(queued.first?.retryAfter, h.clock.now.addingTimeInterval(45))
+        await h.transport.emit(.reconnected)
+        await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 45) }
+        await h.clock.advance(by: 45)
+        await h.clock.waitUntil { await h.transport.dispatched.count == 1 }
+        let sent = await h.transport.dispatched
+        XCTAssertEqual(sent.first?.messageId, queued.first?.messageID)
+    }
+
     func testPhotoRetryPreservesDraftCaptureAndTracksReply() async throws {
-        let h = await EngineHarness.make()
+        let h = await EngineHarness.make(outbox: photoStore())
         defer { Task { await h.engine.shutdown() } }
         await h.engine.tapOrb()
         let scribe = try XCTUnwrap(h.scribeFactory.latestSession)
@@ -4968,17 +5052,16 @@ extension VoiceSessionEngineTests {
         let jpeg = Data([1, 2, 3])
         let bot = EngineHarness.chiefBot
         await h.transport.setShouldFailDispatch(true)
-        do {
-            try await h.engine.sendPhoto(jpeg: jpeg, botID: bot.id)
-            XCTFail("Expected failure")
-        } catch PhotoSendError.failed {}
+        try await h.engine.sendPhoto(jpeg: jpeg, botID: bot.id, routeID: "RouteA")
+        await h.clock.waitUntil { await h.engine.currentState().photoStatuses.values.contains(.failed) }
         let failed = await h.engine.currentState()
         XCTAssertEqual(failed.liveDraftText, "Keep dictating")
-        XCTAssertTrue(failed.currentSessionTurns.isEmpty)
+        XCTAssertEqual(failed.currentSessionTurns.count, 1)
         XCTAssertNil(failed.sendingMessageID)
         await h.transport.setShouldFailDispatch(false)
         await h.transport.setReceiptRun("photo-run")
-        try await h.engine.sendPhoto(jpeg: jpeg, botID: bot.id)
+        await h.engine.retryPhoto(id: try XCTUnwrap(failed.currentSessionTurns.first?.id))
+        await h.clock.waitUntil { await h.engine.currentState().photoStatuses.values.contains(.sent) }
         let attempts = await h.transport.attemptedDispatches
         XCTAssertEqual(attempts.count, 2)
         XCTAssertEqual(attempts.first, attempts.last)
@@ -5005,30 +5088,25 @@ extension VoiceSessionEngineTests {
     }
 
     func testPhotoStaysWithSelectedBotAcrossSwitchAndEarlyCompletion() async throws {
-        let h = await EngineHarness.make()
+        let h = await EngineHarness.make(outbox: photoStore())
         defer { Task { await h.engine.shutdown() } }
         let bot = EngineHarness.chiefBot
         let other = EngineHarness.patientBot
         let jpeg = Data([1, 2, 3])
         do {
-            try await h.engine.sendPhoto(jpeg: jpeg, botID: other.id)
+            try await h.engine.sendPhoto(jpeg: jpeg, botID: other.id, routeID: "RouteA")
             XCTFail("Wrong bot")
         } catch PhotoSendError.unavailable {}
         await h.transport.setSuspendDispatch(true)
-        let send = Task { try await h.engine.sendPhoto(jpeg: jpeg, botID: bot.id) }
+        try await h.engine.sendPhoto(jpeg: jpeg, botID: bot.id, routeID: "RouteA")
         await h.clock.waitUntil { await h.transport.isDispatchSuspended }
         let sending = await h.engine.currentState()
         let id = try XCTUnwrap(sending.sendingMessageID)
         XCTAssertEqual(sending.currentSessionTurns.first?.id, id)
-        do {
-            try await h.engine.sendPhoto(jpeg: jpeg, botID: bot.id)
-            XCTFail("Duplicate send")
-        } catch PhotoSendError.sending {}
         await h.engine.selectBot(id: other.id)
         await h.transport.emit(.completed(threadId: bot.threadId, runId: "early", userMessageId: id, answerText: "Done"))
         await h.clock.waitUntil { await h.engine.currentState().bots.first?.hasUnreadReply == true }
         await h.transport.releaseSuspendedDispatch()
-        try await send.value
         let current = await h.engine.currentState()
         XCTAssertEqual(current.activeBot?.id, other.id)
         XCTAssertTrue(current.currentSessionTurns.isEmpty)

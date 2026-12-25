@@ -79,6 +79,8 @@ final class AppState {
     var selectedBotId: String?
     var connectionStatus: T3ConnectionStatus = .disconnected
     var navigationError: String?
+    var photoError: String?
+    private var photoBackground = UIBackgroundTaskIdentifier.invalid
     var keychainError: String?
     var onboardingCompleted: Bool
     var isEnrolling: Bool = false
@@ -377,9 +379,51 @@ final class AppState {
         }
     }
 
+    func reportPhotoError(_ message: String) { photoError = message }
+
+    func preparePhotoCapture() async -> Bool {
+        guard let id = selectedBot?.id else { return false }
+        if setupBundle?.bots.first(where: { $0.id == id })?.routeId?.isEmpty != false {
+            guard await syncConfigFromServer() else {
+                reportPhotoError("Connect to the server to update photo delivery, then try again.")
+                return false
+            }
+        }
+        guard let bundle = setupBundle, let engine = voiceEngine, !pendingVoiceEngineRebuild,
+              let route = bundle.bots.first(where: { $0.id == id })?.routeId, !route.isEmpty else {
+            reportPhotoError("Update the chat configuration before sending a photo.")
+            return false
+        }
+        if selectedBot?.routeId != route {
+            await engine.updateBots(bundle.mobileBots)
+            guard engine === voiceEngine else { return false }
+            let snapshot = await engine.currentState()
+            guard engine === voiceEngine else { return false }
+            applyVoiceState(snapshot)
+        }
+        return selectedBot?.id == id && selectedBot?.routeId == route
+    }
+
     func sendPhoto(jpeg: Data, botID: String) async throws {
-        guard let voiceEngine, selectedBot?.id == botID else { throw PhotoSendError.unavailable }
-        try await voiceEngine.sendPhoto(jpeg: jpeg, botID: botID)
+        guard let bot = selectedBot, bot.id == botID else { throw PhotoSendError.unavailable }
+        try await sendPhoto(jpeg: jpeg, botID: botID, routeID: bot.routeId)
+    }
+
+    func sendPhoto(jpeg: Data, botID: String, routeID: String?) async throws {
+        guard let voiceEngine, !pendingVoiceEngineRebuild, let routeID, !routeID.isEmpty,
+              setupBundle?.bots.first(where: { $0.id == botID })?.routeId == routeID else {
+            throw PhotoSendError.unavailable
+        }
+        try await voiceEngine.sendPhoto(jpeg: jpeg, botID: botID, routeID: routeID)
+    }
+
+    func retryPhoto(id: String) { Task { await voiceEngine?.retryPhoto(id: id) } }
+    func discardPhoto(id: String) { Task { await voiceEngine?.discardPhoto(id: id) } }
+
+    private func finishPhotoBackgroundTime() {
+        guard photoBackground != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(photoBackground)
+        photoBackground = .invalid
     }
 
     func clearVisibleDraft(botID: String) async {
@@ -880,9 +924,8 @@ final class AppState {
         if let previous = botClient { Task { await previous.disconnect() } }
         botClient = nil
         let previousEngine = voiceEngine
-        if let previousEngine {
-            Task { await previousEngine.shutdown() }
-        }
+        let shutdown = Task { await previousEngine?.shutdown() }
+        finishPhotoBackgroundTime()
 
         guard let bundle = setupBundle,
               let skirosURL = try? SetupBundle.normalizeOriginURL(bundle.skirosBaseURL),
@@ -920,6 +963,8 @@ final class AppState {
             bots: bundle.mobileBots,
             initialBotId: selectedBotId,
             draftStore: VoiceDraftStore(server: skirosURL.absoluteString, installation: pushRegistrationManager.installationID),
+            photoScope: skirosURL.absoluteString + "|" + pushRegistrationManager.installationID,
+            reportPhotoError: { [weak self] message in self?.reportPhotoError(message) },
             actionButtonDefaultBotId: bundle.pinnedBots.first?.id ?? bundle.bots.first?.id,
             scribeFactory: scribeFactory,
             transport: client,
@@ -968,6 +1013,8 @@ final class AppState {
 
         voiceStateTask = Task { [weak self] in
             guard let self else { return }
+            await shutdown.value
+            guard !Task.isCancelled else { return }
             if !preserved.isEmpty {
                 await engine.restorePreservedBotStates(preserved)
             }
@@ -994,6 +1041,13 @@ final class AppState {
 
     private func applyVoiceState(_ snapshot: VoiceUIState) {
         let wasActive = isVoiceSessionActive
+        if snapshot.uploadingPhoto && photoBackground == .invalid && !voiceState.uploadingPhoto {
+            photoBackground = UIApplication.shared.beginBackgroundTask(withName: "Upload photo") { [weak self] in
+                self?.finishPhotoBackgroundTime()
+            }
+        } else if !snapshot.uploadingPhoto {
+            finishPhotoBackgroundTime()
+        }
         voiceState = snapshot
         // Play can be silent between replies. Audio teardown does not end the session.
         if wasActive != isVoiceSessionActive {

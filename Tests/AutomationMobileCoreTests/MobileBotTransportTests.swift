@@ -88,6 +88,7 @@ private final class BotProtocol: URLProtocol, @unchecked Sendable {
             let fields = try? JSONDecoder().decode([String: String].self, from: data)
             XCTAssertEqual(fields?["text"], "Photo attached.")
             XCTAssertEqual(fields?["messageId"], "photo-message")
+            XCTAssertEqual(fields?["routeId"], "AbC")
             XCTAssertEqual(fields?["commandId"], "photo-command")
             XCTAssertTrue(fields?["imageJPEGBase64"] == Self.testJPEG.base64EncodedString())
             body = #"{"runId":"picture","queued":false,"userMessageId":"photo-canonical"}"#
@@ -127,11 +128,11 @@ final class MobileBotTransportTests: XCTestCase {
         var events = await client.makeEventStream().makeAsyncIterator()
         for invalid in [Data([1]), Data(count: 4 * 1024 * 1024 + 1)] {
             do {
-                _ = try await client.dispatchPhoto(threadId: "invalid", text: "", commandId: "", messageId: "", jpeg: invalid)
+                _ = try await client.dispatchPhoto(threadId: "invalid", routeID: "AbC", text: "", commandId: "", messageId: "", jpeg: invalid)
                 XCTFail("Invalid image")
             } catch PhotoSendError.invalidImage {}
         }
-        let result = try await client.dispatchPhoto(threadId: "photo", text: "Photo attached.", commandId: "photo-command",
+        let result = try await client.dispatchPhoto(threadId: "photo", routeID: "AbC", text: "Photo attached.", commandId: "photo-command",
                                                     messageId: "photo-message", jpeg: BotProtocol.testJPEG)
         XCTAssertEqual(result.userMessageId, "photo-canonical")
         let working = await events.next()

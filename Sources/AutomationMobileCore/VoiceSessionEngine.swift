@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 // MARK: - Clock & Injectable Protocols
@@ -354,6 +353,10 @@ extension Array where Element == VoiceTurn {
     }
 }
 
+public enum PhotoDeliveryStatus: Sendable, Equatable {
+    case pending, sending, sent, failed
+}
+
 public struct VoiceUIState: Sendable, Equatable {
     public let activeBot: BotProfile?
     public let bots: [BotPillState]
@@ -362,6 +365,8 @@ public struct VoiceUIState: Sendable, Equatable {
     /// First PCM buffer scheduled or narrator started, excluding preparation and cues.
     public let playingTurnID: String?
     public let lastSpokenTurnID: String?
+    public let photoStatuses: [String: PhotoDeliveryStatus]
+    public let uploadingPhoto: Bool
     public let sendingMessageID: String?
     public let lastAcceptedMessageID: String?
     public let currentSessionTurns: [VoiceTurn]
@@ -399,7 +404,9 @@ public struct VoiceUIState: Sendable, Equatable {
         isCapturing: Bool = false,
         isPlayMode: Bool = false,
         replayCursorID: String? = nil,
-        playingTurnID: String? = nil
+        playingTurnID: String? = nil,
+        photoStatuses: [String: PhotoDeliveryStatus] = [:],
+        uploadingPhoto: Bool = false
     ) {
         let playable = currentSessionTurns.filter { $0.role == .assistant && $0.hasSpeech }.map(\.id)
         let cursor = replayCursorID.flatMap { playable.firstIndex(of: $0) } ?? (playable.count - 1)
@@ -412,6 +419,8 @@ public struct VoiceUIState: Sendable, Equatable {
         self.phase = phase
         self.orbLabel = orbLabel
         self.playingTurnID = playingTurnID
+        self.photoStatuses = photoStatuses
+        self.uploadingPhoto = uploadingPhoto
         self.lastSpokenTurnID = lastSpokenTurnID
         self.sendingMessageID = sendingMessageID
         self.lastAcceptedMessageID = lastAcceptedMessageID
@@ -545,25 +554,18 @@ public actor VoiceSessionEngine {
         var inFlight: Bool
     }
 
-    // A photo is a separate message. Retrying needs the original header and IDs,
-    // but the composer owns the image bytes and the engine never persists them.
-    private struct PhotoDispatch {
-        static let label = "Photo attached."
-        let fingerprint: SHA256.Digest
-        let commandID = "cmd-" + UUID().uuidString.lowercased()
-        let messageID = "msg-" + UUID().uuidString.lowercased()
-        let wrappedText = VoicePromptBuilder.wrapUserMessage(label)
-        let createdAt: Date
-        var inFlight = true
-
-        func turn(botID: String) -> VoiceTurn {
-            VoiceTurn(id: messageID, role: .user, botId: botID, fullText: Self.label,
-                      spokenText: Self.label, createdAt: createdAt, userMessageId: messageID)
-        }
-    }
-
     private struct PerBotState {
-        var photo: PhotoDispatch?
+        var photos: [PhotoOutbox.Item] = []
+        var sendingPhoto: String?
+        var sentPhotos = Set<String>()
+        var photoStatuses: [String: PhotoDeliveryStatus] {
+            var result = [String: PhotoDeliveryStatus]()
+            for id in sentPhotos { result[id] = .sent }
+            for item in photos where !sentPhotos.contains(item.messageID) {
+                result[item.messageID] = item.failed ? .failed : (sendingPhoto == item.messageID ? .sending : .pending)
+            }
+            return result
+        }
         var draft = DraftBuffer()
         var caption = DraftCaptionPreview()
         var mixedSpeech = false
@@ -586,8 +588,8 @@ public actor VoiceSessionEngine {
                                          fullText: pending.text, spokenText: pending.text,
                                          createdAt: pending.displayDate, userMessageId: pending.messageId))
             }
-            if let photo, photo.inFlight, !turns.contains(where: { $0.id == photo.messageID }) {
-                visible.append(photo.turn(botID: botId))
+            for photo in photos where !turns.contains(where: { $0.id == photo.messageID }) {
+                visible.append(photo.turn())
             }
             return visible
         }
@@ -617,7 +619,7 @@ public actor VoiceSessionEngine {
         // reuse the run ID, so the boundary is a message, not the whole run.
         mutating func drainHistory() -> [VoiceTurn] {
             var ready: [VoiceTurn] = []
-            guard pendingDispatch?.inFlight != true, photo?.inFlight != true,
+            guard pendingDispatch?.inFlight != true, sendingPhoto == nil,
                   !activeRuns.values.contains(where: { $0.runId == $0.userMessageId }) else { return [] }
             for (index, turn) in turns.enumerated() {
                 guard let id = turn.canonicalMessageId, bufferedIDs.contains(id) else { continue }
@@ -738,9 +740,10 @@ public actor VoiceSessionEngine {
         ) {
             guard let userMessageId, !userMessageId.isEmpty else { return }
             acceptedUserMessageIds.insert(userMessageId)
-            if let photo, photo.messageID == userMessageId {
+            if let photo = photos.first(where: { $0.messageID == userMessageId }) {
+                sentPhotos.insert(userMessageId)
                 if !turns.contains(where: { $0.id == userMessageId }) {
-                    turns.append(photo.turn(botID: botId))
+                    turns.append(photo.turn())
                 }
                 return
             }
@@ -1040,6 +1043,9 @@ public actor VoiceSessionEngine {
         bots: [BotProfile],
         initialBotId: String? = nil,
         draftStore: VoiceDraftStore? = nil,
+        photoOutbox: PhotoOutbox = .shared,
+        photoScope: String? = nil,
+        reportPhotoError: @escaping @MainActor @Sendable (String) -> Void = { _ in },
         actionButtonDefaultBotId: String? = nil,
         config: VoiceTimingConfig = VoiceTimingConfig(),
         clock: any VoiceClock = SystemVoiceClock(),
@@ -1055,6 +1061,9 @@ public actor VoiceSessionEngine {
         openLink: @escaping @MainActor @Sendable (URL) -> Void = { _ in },
         onCommand: (@Sendable (VoiceCommand) async -> Void)? = nil
     ) {
+        self.photoScope = photoScope
+        self.photoOutbox = photoOutbox
+        self.reportPhotoError = reportPhotoError
         self.draftStore = draftStore
         self.openLink = openLink
         self.onCommand = onCommand
@@ -1140,7 +1149,7 @@ public actor VoiceSessionEngine {
             orbLabel: computeOrbLabel(for: phase, canUndo: canUndo),
             currentSessionTurns: activeBot.map { activeState.visibleTurns(botId: $0.id) } ?? [],
             sendingMessageID: activeState.pendingDispatch.flatMap { $0.inFlight ? $0.messageId : nil }
-                ?? activeState.photo.flatMap { $0.inFlight ? $0.messageID : nil },
+                ?? activeState.sendingPhoto,
             lastAcceptedMessageID: activeState.turns.last(where: { $0.role == .user })?.userMessageId.flatMap {
                 activeState.acceptedUserMessageIds.contains($0) ? $0 : nil
             },
@@ -1156,7 +1165,9 @@ public actor VoiceSessionEngine {
             isCapturing: activeScribe != nil,
             isPlayMode: isPlayMode,
             replayCursorID: activeState.replayCursorID ?? (playbackStarted ? activeState.lastSpokenTurnID : nil),
-            playingTurnID: playingTurnID
+            playingTurnID: playingTurnID,
+            photoStatuses: activeState.photoStatuses,
+            uploadingPhoto: botStates.values.contains { $0.sendingPhoto != nil }
         )
     }
 
@@ -1367,6 +1378,7 @@ public actor VoiceSessionEngine {
         }
         publishState()
 
+        resumePhotos()
         for oldThreadId in removedThreadIds.sorted() {
             try? await transport.unsubscribeThread(threadId: oldThreadId)
         }
@@ -1385,6 +1397,7 @@ public actor VoiceSessionEngine {
         refreshHistory()
         let stream = await transport.makeEventStream()
         guard hasStartedT3Observer else { return }
+        resumePhotos()
         t3EventTask = Task { [weak self] in
             for await event in stream {
                 if Task.isCancelled { break }
@@ -1402,6 +1415,7 @@ public actor VoiceSessionEngine {
     /// Stops any active voice session and clears ALL per-server state (subscriptions, drafts,
     /// turns, queued replies, active runs, and pending dispatches) before switching to a newly paired T3 server.
     public func resetForNewPairing() async {
+        stopPhotos()
         historyTask?.cancel()
         historyGeneration += 1
         await stopSession(preserveDraft: false)
@@ -1417,6 +1431,7 @@ public actor VoiceSessionEngine {
 
     /// Tears down all active timers, audio capture/playback, Scribe, reconnects, and transport observation.
     public func shutdown() async {
+        stopPhotos()
         historyTask?.cancel()
         historyGeneration += 1
         hasStartedT3Observer = false
@@ -1491,6 +1506,7 @@ public actor VoiceSessionEngine {
     public func setForeground(_ active: Bool) async {
         guard foreground != active else { return }
         foreground = active
+        if active { resumePhotos(reconnected: true) }
         refreshHistory()
         guard let bot = activeBotProfile() else { return }
         if active {
@@ -3539,52 +3555,198 @@ public actor VoiceSessionEngine {
         await dispatchActiveDraft()
     }
 
-    public func sendPhoto(jpeg: Data, botID: String) async throws {
-        guard let sender = transport as? any PhotoMessageTransport else { throw PhotoSendError.unavailable }
-        await startObservingTransport()
-        try Task.checkCancellation()
-        guard let bot = activeBotProfile(), bot.id == botID, var state = botStates[botID] else {
-            throw PhotoSendError.unavailable
+    // Only the store owns the bytes. A single worker dispatches the first
+    // unacknowledged photo in each chat, even when that chat isn't selected.
+    private let photoOutbox: PhotoOutbox
+    private let photoScope: String?
+    private let reportPhotoError: @MainActor @Sendable (String) -> Void
+    private var photoTask: Task<Void, Never>?
+    private var photoWake: Task<Void, Never>?
+    private var photoAuthPaused = false
+    private var photoRevision = 0
+    private var photoEdits = Set<String>()
+    private var reviewedPhotos = Set<String>()
+    private var photoAttempts = [String: Int]()
+    private var photoBackoff = [String: Date]()
+
+    public func sendPhoto(jpeg: Data, botID: String, routeID: String?) async throws {
+        guard let photoScope, transport is any PhotoMessageTransport, hasStartedT3Observer,
+              let routeID, !routeID.isEmpty, bots.contains(where: { $0.id == botID && $0.routeId == routeID })
+        else { throw PhotoSendError.unavailable }
+        let item = try await photoOutbox.enqueue(scope: photoScope, botID: botID, threadID: routeID,
+                                                 jpeg: jpeg, createdAt: clock.now)
+        guard hasStartedT3Observer else { return }
+        if botStates[botID]?.photos.contains(where: { $0.messageID == item.messageID }) == false,
+           botStates[botID]?.acceptedUserMessageIds.contains(item.messageID) == false {
+            botStates[botID]?.photos.append(item)
+            publishState()
         }
-        guard state.photo?.inFlight != true else { throw PhotoSendError.sending }
-        let fingerprint = SHA256.hash(data: jpeg)
-        var photo = state.photo.flatMap { $0.fingerprint == fingerprint ? $0 : nil }
-            ?? PhotoDispatch(fingerprint: fingerprint, createdAt: clock.now)
-        photo.inFlight = true
-        let id = photo.messageID
-        state.photo = photo
-        state.phoneMessages.insert(id)
-        botStates[botID] = state
-        publishState()
-        defer {
-            if botStates[botID]?.photo?.messageID == id {
-                if botStates[botID]?.acceptedUserMessageIds.contains(id) == true {
-                    botStates[botID]?.photo = nil
-                } else {
-                    botStates[botID]?.photo?.inFlight = false
+        resumePhotos()
+    }
+
+    public func retryPhoto(id: String) async { await editPhoto(id, discard: false) }
+    public func discardPhoto(id: String) async { await editPhoto(id, discard: true) }
+
+    private func editPhoto(_ id: String, discard: Bool) async {
+        guard let bot = activeBotProfile(), let state = botStates[bot.id],
+              let item = state.photos.first(where: { $0.messageID == id }),
+              state.sendingPhoto != id, !state.acceptedUserMessageIds.contains(id),
+              discard || item.failed, photoEdits.insert(id).inserted else { return }
+        photoRevision += 1
+        defer { photoEdits.remove(id); resumePhotos() }
+        do {
+            if discard {
+                try await photoOutbox.remove(item)
+                botStates[bot.id]?.photos.removeAll { $0.messageID == id }
+                publishState()
+            } else {
+                guard bot.routeId == item.threadID else {
+                    await reportPhotoError("The recipient changed. Discard the photo and choose it again.")
+                    return
+                }
+                try await photoOutbox.setFailed(false, for: item)
+                reviewedPhotos.insert(id)
+                photoAttempts[id] = nil
+            }
+        } catch { await reportPhotoError("Couldn’t update the saved photo. Try again.") }
+    }
+
+    private func stopPhotos() {
+        photoTask?.cancel()
+        photoTask = nil
+        photoWake?.cancel()
+        photoWake = nil
+    }
+
+    public func resumePhotos(reconnected: Bool = false) {
+        guard hasStartedT3Observer, photoScope != nil else { return }
+        if reconnected { photoBackoff.removeAll() }
+        photoRevision += 1
+        photoWake?.cancel()
+        photoWake = nil
+        guard photoTask == nil else { return }
+        photoTask = Task { [weak self] in await self?.drainPhotos() }
+    }
+
+    private func drainPhotos() async {
+        defer { if !Task.isCancelled { photoTask = nil } }
+        guard let photoScope, let sender = transport as? any PhotoMessageTransport else { return }
+        do {
+            while !Task.isCancelled {
+                let revision = photoRevision
+                let items = try await photoOutbox.items(scope: photoScope)
+                guard !Task.isCancelled else { return }
+                if revision != photoRevision { continue }
+                for bot in bots {
+                    botStates[bot.id]?.photos = items.filter { $0.botID == bot.id }
                 }
                 publishState()
-                releaseBufferedHistory(for: bot)
+                var seen = Set<String>()
+                var wake: Date?
+                var changed = false
+                for item in items where seen.insert(item.botID).inserted {
+                    let id = item.messageID
+                    guard !photoEdits.contains(id), let bot = bots.first(where: { $0.id == item.botID }) else { continue }
+                    if botStates[bot.id]?.acceptedUserMessageIds.contains(id) == true {
+                        try await photoOutbox.remove(item)
+                    } else if item.failed {
+                        continue
+                    } else if bot.routeId != item.threadID ||
+                                (clock.now.timeIntervalSince(item.createdAt) > 86400 && !reviewedPhotos.contains(id)) {
+                        try await photoOutbox.setFailed(true, for: item)
+                        await reportPhotoError("A saved photo needs review before sending.")
+                    } else if photoAuthPaused {
+                        continue
+                    } else if let deadline = [photoBackoff[id], item.retryAfter].compactMap({ $0 }).max(), deadline > clock.now {
+                        wake = min(wake ?? deadline, deadline)
+                        continue
+                    } else {
+                        botStates[bot.id]?.sendingPhoto = id
+                        botStates[bot.id]?.phoneMessages.insert(id)
+                        publishState()
+                        defer {
+                            if botStates[bot.id]?.sendingPhoto == id {
+                                botStates[bot.id]?.sendingPhoto = nil
+                                releaseBufferedHistory(for: bot)
+                                publishState()
+                            }
+                        }
+                        try await uploadPhoto(item, bot: bot, sender: sender)
+                    }
+                    changed = true
+                    break
+                }
+                if changed { continue }
+                if let wake {
+                    let delay = wake.timeIntervalSince(clock.now)
+                    photoWake = Task { [weak self, clock] in
+                        do { try await clock.sleep(for: delay) } catch { return }
+                        if !Task.isCancelled { await self?.resumePhotos() }
+                    }
+                }
+                return
+            }
+        } catch {
+            if !Task.isCancelled { await reportPhotoError("Couldn’t access saved photos. Reopen the app to retry.") }
+        }
+    }
+
+    private func uploadPhoto(_ item: PhotoOutbox.Item, bot: BotProfile, sender: any PhotoMessageTransport) async throws {
+        let id = item.messageID
+        do {
+            let jpeg = try await photoOutbox.jpeg(for: item)
+            try Task.checkCancellation()
+            guard bots.contains(where: { $0.id == bot.id && $0.routeId == item.threadID }),
+                  !photoAuthPaused else { return }
+            let receipt = try await sender.dispatchPhoto(threadId: bot.threadId, routeID: item.threadID,
+                text: item.wrappedText, commandId: item.commandID, messageId: id, jpeg: jpeg)
+            try Task.checkCancellation()
+            if var current = botStates[bot.id], current.sendingPhoto == id {
+                current.reconcileAcceptedUserMessage(id, botId: bot.id, at: clock.now, queue: &pendingUpdates)
+                if let canonical = receipt.userMessageId { current.attachReceipt(canonical, to: id) }
+                let run = receipt.runId ?? id
+                if !current.settledUserMessageIds.contains(id), !current.settledRunIDs.contains(run),
+                   current.existingRun(runId: run, userMessageId: id) == nil {
+                    current.upsertRun(.working(runId: run, userMessageId: id, startedAt: item.createdAt))
+                }
+                botStates[bot.id] = current
+            }
+        } catch {
+            try Task.checkCancellation()
+            if botStates[bot.id]?.acceptedUserMessageIds.contains(id) != true {
+                try await handlePhotoFailure(error, item: item)
+                return
             }
         }
-        let receipt: T3DispatchResult
-        do {
-            receipt = try await sender.dispatchPhoto(threadId: bot.threadId, text: photo.wrappedText,
-                commandId: photo.commandID, messageId: id, jpeg: jpeg)
-        } catch {
-            if botStates[botID]?.acceptedUserMessageIds.contains(id) == true { return }
-            throw (error as? PhotoSendError) ?? PhotoSendError.failed
+        photoBackoff[id] = nil
+        photoAttempts[id] = nil
+        reviewedPhotos.remove(id)
+        try await photoOutbox.remove(item)
+    }
+
+    private func handlePhotoFailure(_ error: Error, item: PhotoOutbox.Item) async throws {
+        let http = error as? PhotoHTTPFailure
+        let code = (error as? URLError)?.code
+        if http?.status == 401 || http?.status == 403 || code == .userAuthenticationRequired {
+            photoAuthPaused = true
+            await reportPhotoError("Reconnect your account to send saved photos.")
+            return
         }
-        // A switch parks the original chat. Re-pairing or rerouting drops its reservation.
-        guard var current = botStates[botID], current.photo?.messageID == id else { return }
-        current.reconcileAcceptedUserMessage(id, botId: botID, at: clock.now, queue: &pendingUpdates)
-        if let canonical = receipt.userMessageId { current.attachReceipt(canonical, to: id) }
-        let run = receipt.runId ?? id
-        if !current.settledUserMessageIds.contains(id), !current.settledRunIDs.contains(run),
-           current.existingRun(runId: run, userMessageId: id) == nil {
-            current.upsertRun(.working(runId: run, userMessageId: id, startedAt: photo.createdAt))
+        let network: [URLError.Code] = [.notConnectedToInternet, .networkConnectionLost, .timedOut,
+            .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed, .cannotParseResponse, .cancelled,
+            .dataNotAllowed, .internationalRoamingOff, .callIsActive]
+        let transient = http.map { $0.status == 408 || $0.status == 429 || (500...599).contains($0.status) }
+            ?? (code.map(network.contains) ?? (error is DecodingError || error is CancellationError))
+        let id = item.messageID
+        let attempt = photoAttempts[id, default: 0]
+        if transient, attempt < 5 {
+            if let deadline = http?.retryAfter { try await photoOutbox.setRetryAfter(deadline, for: item) }
+            photoAttempts[id] = attempt + 1
+            photoBackoff[id] = clock.now.addingTimeInterval(pow(2, Double(attempt)) * Double.random(in: 1...1.5))
+        } else {
+            try await photoOutbox.setFailed(true, for: item)
+            await reportPhotoError("A photo couldn’t be delivered. Check its chat to retry or discard it.")
         }
-        botStates[botID] = current
     }
 
     private func dispatchActiveDraft(enterPlay: Bool = false, alreadyCommitted: Bool = false) async {
@@ -4214,6 +4376,7 @@ public actor VoiceSessionEngine {
             scheduleBoundedT3Reconnect(for: bot)
 
         case .reconnected:
+            resumePhotos(reconnected: true)
             // If our own bounded reconnect loop is actively awaiting thread synchronization,
             // keep its single retry budget alive until synchronization actually succeeds!
             if t3ReconnectTask != nil {
@@ -4240,6 +4403,7 @@ public actor VoiceSessionEngine {
             }
 
         case .authExpired:
+            photoAuthPaused = true
             cancelT3ReconnectTask()
             cancelSlowWaitTimer()
             activeError = "T3 pairing expired. Please re-pair."

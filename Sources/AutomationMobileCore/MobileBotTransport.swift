@@ -1,8 +1,29 @@
 import Foundation
 import ImageIO
 
+struct PhotoHTTPFailure: Error {
+    let status: Int
+    let retryAfter: Date?
+
+    init(_ response: HTTPURLResponse, now: Date = Date()) {
+        status = response.statusCode
+        let value = response.value(forHTTPHeaderField: "Retry-After") ?? ""
+        if let seconds = UInt32(value) {
+            retryAfter = now.addingTimeInterval(Double(seconds))
+        } else if !value.isEmpty {
+            let parser = DateFormatter()
+            parser.locale = Locale(identifier: "en_US_POSIX")
+            parser.timeZone = TimeZone(secondsFromGMT: 0)
+            parser.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+            retryAfter = parser.date(from: value)
+        } else {
+            retryAfter = nil
+        }
+    }
+}
+
 protocol PhotoMessageTransport: Sendable {
-    func dispatchPhoto(threadId: String, text: String, commandId: String, messageId: String,
+    func dispatchPhoto(threadId: String, routeID: String, text: String, commandId: String, messageId: String,
                        jpeg: Data) async throws -> T3DispatchResult
 }
 
@@ -41,6 +62,7 @@ public actor MobileBotTransport: T3VoiceTransport, BotLiveHistorySource, PhotoMe
     private struct Message: Encodable {
         let commandId, messageId, text: String
         let imageJPEGBase64: String?
+        let routeId: String?
     }
     private struct Receipt: Decodable { let runId: String; let queued: Bool; let userMessageId: String? }
     struct Update: Decodable {
@@ -150,8 +172,9 @@ public actor MobileBotTransport: T3VoiceTransport, BotLiveHistorySource, PhotoMe
         try await dispatch(threadId: threadId, text: text, commandId: commandId, messageId: messageId, jpeg: nil)
     }
 
-    func dispatchPhoto(threadId: String, text: String, commandId: String, messageId: String,
+    func dispatchPhoto(threadId: String, routeID: String, text: String, commandId: String, messageId: String,
                        jpeg: Data) async throws -> T3DispatchResult {
+        guard !routeID.isEmpty else { throw PhotoSendError.unavailable }
         guard jpeg.count <= 4 * 1024 * 1024,
               let source = CGImageSourceCreateWithData(jpeg as CFData, nil),
               CGImageSourceGetType(source) as String? == "public.jpeg",
@@ -159,11 +182,11 @@ public actor MobileBotTransport: T3VoiceTransport, BotLiveHistorySource, PhotoMe
               let width = info[kCGImagePropertyPixelWidth] as? Int,
               let height = info[kCGImagePropertyPixelHeight] as? Int,
               width > 0, height > 0, width <= 16_000_000 / height else { throw PhotoSendError.invalidImage }
-        return try await dispatch(threadId: threadId, text: text, commandId: commandId, messageId: messageId, jpeg: jpeg)
+        return try await dispatch(threadId: threadId, text: text, commandId: commandId, messageId: messageId, jpeg: jpeg, routeID: routeID)
     }
 
     private func dispatch(threadId: String, text: String, commandId: String, messageId: String,
-                          jpeg: Data?) async throws -> T3DispatchResult {
+                          jpeg: Data?, routeID: String? = nil) async throws -> T3DispatchResult {
         let epoch = generation
         var post = try request("v1", "mobile", "bots", threadId, "messages")
         post.httpMethod = "POST"
@@ -171,12 +194,16 @@ public actor MobileBotTransport: T3VoiceTransport, BotLiveHistorySource, PhotoMe
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
         post.httpBody = try encoder.encode(Message(commandId: commandId, messageId: messageId, text: text,
-                                                  imageJPEGBase64: jpeg?.base64EncodedString()))
+                                                  imageJPEGBase64: jpeg?.base64EncodedString(), routeId: routeID))
         let start = ContinuousClock.now
         let (data, response) = try await session.data(for: post)
         guard epoch == generation else { throw CancellationError() }
+        if jpeg != nil, let http = response as? HTTPURLResponse, http.statusCode != 200 {
+            throw PhotoHTTPFailure(http)
+        }
         try validate(response)
         let receipt = try JSONDecoder().decode(Receipt.self, from: data)
+        guard !receipt.runId.isEmpty else { throw URLError(.cannotParseResponse) }
         let run = receipt.runId
         VoiceDiagnostics.record("accepted", "\(messageId) \(run) \(start.duration(to: .now))")
         let get = try request("v1", "mobile", "bots", threadId, "runs", run)

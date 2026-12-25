@@ -126,6 +126,7 @@ final class MobileEnrollmentTests: XCTestCase {
               "id": "planner",
               "name": "Planner",
               "threadId": "thr_planner_01",
+              "routeId": "CaseSensitive-A_b",
               "environmentId": "env_demo_01",
               "voiceId": "voice_planner_01",
               "accentHex": "#3B82F6",
@@ -719,6 +720,9 @@ final class MobileEnrollmentTests: XCTestCase {
             http: exactTokenTransport
         )
         let bundle = try await client.fetchMobileConfig()
+        let cached = try JSONDecoder().decode(SetupBundle.self, from: JSONEncoder().encode(bundle))
+        XCTAssertEqual(cached.mobileBots.first?.routeId, "CaseSensitive-A_b")
+        XCTAssertNil(cached.mobileBots.last?.routeId)
         XCTAssertEqual(bundle.bots.map(\.name), ["Planner", "Journal", "Support"])
         XCTAssertEqual(bundle.skirosBaseURL, enrolledHost)
         XCTAssertEqual(bundle.skirosToken, syntheticToken)

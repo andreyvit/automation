@@ -10,6 +10,7 @@ public struct BotProfile: Codable, Sendable, Equatable, Identifiable {
     public let name: String
     public let threadId: String
     public let environmentId: String
+    public let routeId: String?
     public let voiceId: String
     public let accentHex: String
     public let turnPolicy: TurnPolicy
@@ -23,7 +24,8 @@ public struct BotProfile: Codable, Sendable, Equatable, Identifiable {
         voiceId: String,
         accentHex: String,
         turnPolicy: TurnPolicy,
-        pinned: Bool
+        pinned: Bool,
+        routeId: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -33,10 +35,11 @@ public struct BotProfile: Codable, Sendable, Equatable, Identifiable {
         self.accentHex = accentHex
         self.turnPolicy = turnPolicy
         self.pinned = pinned
+        self.routeId = routeId
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, threadId, environmentId, voiceId, accentHex, turnPolicy, pinned
+        case id, name, threadId, environmentId, routeId, voiceId, accentHex, turnPolicy, pinned
     }
 
     public init(from decoder: Decoder) throws {
@@ -44,6 +47,7 @@ public struct BotProfile: Codable, Sendable, Equatable, Identifiable {
         self.id = try container.decode(String.self, forKey: .id).trimmingCharacters(in: .whitespacesAndNewlines)
         self.name = try container.decode(String.self, forKey: .name).trimmingCharacters(in: .whitespacesAndNewlines)
         self.threadId = try container.decodeIfPresent(String.self, forKey: .threadId)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? id
+        self.routeId = try container.decodeIfPresent(String.self, forKey: .routeId)
         self.environmentId = try container.decodeIfPresent(String.self, forKey: .environmentId)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         self.voiceId = try container.decode(String.self, forKey: .voiceId).trimmingCharacters(in: .whitespacesAndNewlines)
         self.accentHex = try container.decode(String.self, forKey: .accentHex).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -616,7 +620,7 @@ extension SetupBundle {
     public var mobileBots: [BotProfile] {
         bots.map { bot in
             BotProfile(id: bot.id, name: bot.name, threadId: bot.id, environmentId: "",
-                       voiceId: bot.voiceId, accentHex: bot.accentHex, turnPolicy: bot.turnPolicy, pinned: bot.pinned)
+                       voiceId: bot.voiceId, accentHex: bot.accentHex, turnPolicy: bot.turnPolicy, pinned: bot.pinned, routeId: bot.routeId)
         }
     }
 }
