@@ -1,0 +1,61 @@
+# Urgent alerts and wake-ups
+
+An agent can call attention to something that needs action even when the app is closed. A normal reply stays in chat. **A notification, a ringing alarm and an acknowledgment are three different outcomes.**
+
+## URG-1 · Choose when to interrupt
+
+**User and relayed requests · Mobile §0, 188, 2966, 3194–3213, 3480.** Give agents an explicit tool across configured conversations. Use it for real priorities, such as a request with a near deadline. Never send a push for every message. Use Time Sensitive notifications. The user declined applying for Critical Alerts. A single buzz may not wake someone even with a Focus exception. Reserve repeated ringing for emergencies or an explicit wake request. A call-like experience was suggested. A phone service is unnecessary.
+
+**Available as of 25 Dec 2026 · Mobile §3192–3211, 3520, 4167. Server §1175–1267.** A visible test push was confirmed. The deployed tools were `mobile_urgent_alert` and `mobile_wake_up`. The original wake design tries a 24-second chime every 45 seconds for up to 15 minutes. These were agent choices. Enable wake alarms separately in Settings. Delivery depends on notification permission, device registration, connectivity and whether the phone can run the alarm action.
+
+**Phase 1 is approved and still held.** Build 9 was installed and registered, satisfying the minimum build 8 check. Neither registration nor the later build 10 installation released the new server, tools or callers. Keep the old wake path until the coordinated switch. No live escalation test was established. See the [rollout contract](../../server/urgent.md).
+
+## URG-2 · Make the first glance useful
+
+**Relayed user choice · Mobile §3383, 3401, 3420.** Use a recognizable app icon. Start the title with the need in one or two words, then the deadline, who needs it and the subject. Example — “Fixes by 3pm for Support on checkout”. Avoid “Alert from the assistant”. Keep the need and deadline visible. Give enough detail in the body to decide what to do without repeating the title. Teach senders this format in the tool. Keep lock-screen text safe to display. Phase 1 adds only the level prefix.
+
+**App behavior · Mobile §679, 912, 3752, 3959.** A tap opens the configured conversation. An arrival alone cannot steal another active conversation or talk over speech. Queue the card if necessary. On an ordinary tap, automatic reading is appropriate on recognized headphones or car audio. Require explicit Read aloud on the speaker or an unknown output. Reply by voice opens the reply path. A newer escalation updates the same visible card. A delayed older alert cannot downgrade it. The updated icon still needs a real notification check.
+
+## URG-3 · Escalate only as promised
+
+**Approved through relay · Server §965, 983–1017. Mobile §3752.** Every Phase 1 page starts with one gentle Time Sensitive notification. Times below run from the start. The sender's expiry always wins if earlier.
+
+| Level | First loud attempt | Repeat interval | Maximum |
+| --- | --- | --- | --- |
+| W, default | Never | None | Sender's expiry |
+| E2 | 3 minutes | 45 seconds | 15 minutes |
+| E1 | 1 minute | 45 seconds until minute 15, then 5 minutes | 60 minutes |
+
+The current sender accepts 1 second to 24 hours, with at least 5 minutes for emergencies. Only one page can ring. E1 takes over from E2. Otherwise an overlapping emergency gets the first notification alone and reports busy. Report when no registered phone supports escalation. Warn “Alarm rings soon unless you open this” only when an alarm attempt is planned. Older phones can receive the gentle notification alone.
+
+For example, opening an E2 after two minutes stops it before the first alarm. An E1 with a ten-minute expiry cannot ring for an hour.
+
+## URG-4 · One action stops that page
+
+**Relayed user decision · Mobile §3752.** No global Quiet switch or extra Stop, On it or I'm out buttons. Any one of these actions acknowledges the page.
+
+- Tap its notification, choose Read aloud or Reply by voice.
+- Open the app afresh and actually see the pending card.
+- Stop its ringing alarm.
+
+A passive arrival, an obscured or queued card, recovery from a transient interruption and swiping away do not count. Opening the gentle alert must prevent escalation.
+
+**Implementation contract · Mobile §3763–89, 3822–34, 3851–83.** Stop locally first, even offline. Remember every stopped attempt across restarts. Silence its chime, cancel its pending or ringing alarm, and route promptly without waiting for the server. Retry acknowledgment in the background. When the phone cannot verify that an attempt is active, stay silent. Late retries cannot rearm it. The server may keep trying until it hears back.
+
+The current phone adds sound only after checking shared stop records. The main app handles alarm cancellation. Each loud retry grants at most 90 seconds to start an alarm, bounded by the incident deadline. Never restart an already ringing alarm. That short window lets a long E1 remain under server control.
+
+## URG-5 · Track the incident separately from each attempt
+
+**Phase 1 design · Server §965, 1030–60, 1093–1173.** Agents can send, check status and cancel with a reason. After a timeout check status. Report active, acknowledged, canceled or expired, attempts and push service results. Acceptance by the service proves neither display nor that the person woke up.
+
+Repeat the same incident and level to retrieve its receipt without sending again. An upgrade creates a fresh attempt. An old acknowledgment, cancellation or repeated W must never stop a newer E1. Cancel the current attempt before downgrading. Use a new incident ID to repeat a previously used level. Cancellation stops retries and requests a silent visible update with the level, “Canceled” and the reason. An in-flight alert may still arrive.
+
+Chief receives acknowledgment, cancellation and expiry events, plus a 15-minute unanswered event for an E1 still active then, including a busy E1. Preserve events across restarts and retry while Chief is offline. Keep these events out of human chat history. A crash between reserving and sending the initial push can still lose it.
+
+## URG-6 · Test the Lock Screen
+
+**User request · Mobile §4169. Build 10 choice · §4198, 4260–4297.** Settings → Previews → Wake-up Alarm offers one local ring. Warn that it can be loud even in Silent Mode or Focus. End the voice session to start. Give the user time to lock the phone. The app chose 15 seconds after permission, within the user's suggested range. Show the scheduled time, explain denied access, and allow cancellation or stopping even if a voice session starts later.
+
+The build 10 installation check did not verify ringing on a real phone. This test sends no page and acknowledges none. It does not prove remote delivery. The [sound preview](audio-routing-and-cues.md#aud-5--try-sounds-without-sending-anything) plays a sample only.
+
+**Open checks · Mobile §3752, 3974.** Verify real tap routing, offline stop, late retries after the app is closed, and how long an untouched alarm rings. Focus filters and a separate chat command for paging are future ideas (Server §965).

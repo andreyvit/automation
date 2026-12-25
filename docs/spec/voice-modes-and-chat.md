@@ -1,0 +1,81 @@
+# Voice modes and chat
+
+The phone lets you talk to an agent while walking or driving. It also shows the conversation so you can skim an answer, read details or catch up after someone interrupts you. Typing stays in the full chat app. The design assumes a portrait mount, sometimes with navigation on another display, sometimes with Maps covering this app. Hands-free use matters even with a huge button. (Mobile §0 relayed brief, §108, §269, §1713, §1873 user.)
+
+This page describes the phone. See [Turn-taking](turn-taking.md) for speech, drafts and interruptions. References give conversation positions through 25 Dec 2026. **User** means a direct decision. **Relay** means another agent conveyed the request. **Current** describes the build or source reviewed, without promising a device result. Exact dimensions, sounds and timings are adjustable unless the user specified them.
+
+## VC1 · Three modes
+
+The selected chat stays live in the foreground in every mode. Working, speaking, paused and waiting for approval describe what is happening. They do not require extra listening modes.
+
+| Mode | Mic | New spoken updates and answers | How to enter |
+| --- | --- | --- | --- |
+| Stopped | Off | Silent. Manual Replay still works. | Swipe Stop left. |
+| Play | Off | Read all fresh messages while in front. | Tap Play, choose Mic off, or use Send once. |
+| Listening | On | Read replies and listen for follow-ups, including while work continues. | Start talking with the large button, Mic on or a listening shortcut. |
+
+**Send once** sends one draft and enters Play. **Mic off** enters Play without sending. **Stop** cuts off recording and speech immediately, keeps drafts and lets submitted work continue. Stop then becomes **Play**. Play enables future speech without opening the mic. The old one-reply limit failed when the first reply was an acknowledgment and the result came later. A legacy command called “stop after reply” now means Mic off.
+
+When the phone leaves the foreground with the mic off, stop speaking, including manual replay. On return, show missed messages silently. Current Play can resume for future messages. Do not force Play on every launch. An active Listening session should survive switching to Maps or locking the phone. A call or loss of audio can pause it. A locked start and keeping an existing conversation alive are separate capabilities.
+
+*User Mobile §3271, §3835, §3915, §4051 supersede relay §2636 and early behavior §2682, §3295. Current §4073–4167. The user withdrew the launch change in §3915.*
+
+## VC2 · Controls you can find by feel
+
+- The large bottom area starts listening, sends a visible draft and keeps listening, or cuts speech short to let you talk. An empty tap while listening keeps the mic on. **Never make this tap stop the session.** Hold while listening to pause, even with an empty draft. Resume with a tap. Current hold takes about 0.6 seconds. Holding during playback has no separate effect.
+- The small upper-right key on the large control names its action. Show **Send once** with a draft, **Mic off** when listening without one, and **Mic on** when available during work. Keep Clear and Send once integrated into the control. A paused discard can be undone. See [TT2](turn-taking.md#tt2).
+- Keep Stop above the large hit area and easy to hit. Start on Stop and swipe left in one motion. Expand the track immediately, move the thumb with the finger and stop at the threshold. A short drag cancels. A tap can teach the gesture. A swipe starting elsewhere cannot stop. Keep sound feedback and an accessible alternative. Clear moves right and affects only unsent words. The default Stop gesture replaces the single tap, confirmation dialog and timed hold tried earlier.
+- Use consistent rounded rectangles, heights, backgrounds, type and icon sizes. Align route over Replay, speed over Previous, and Settings plus flashlight over Stop. Keep the flashlight at the far right, easy to hit now that the hardware button starts voice. Keep controls in place when unavailable. Make pressed, pending, unavailable, success and cancel states visible. A silent system picker that appears to do nothing needs feedback.
+- Current design uses a black background, large legible title, scrollable conversation, strong contrast and a live mic level above the main control. Keep the newest line clear of controls after layout, including with a pinned alert. Show links and emphasis. A level meter shows loudness, including road noise. It cannot tell you whether the app recognizes words. Settings includes a keep-awake option while charging.
+
+*User Mobile §1973, §2073–2081, §2684, §2892, §2947–2952, §3271, §3425, §3456, §4051. Relay §1997, §2201, §2278, §2307, §2472, §2636. Current §912, §2387, §2677–2687, §2939, §3021, §3454–3478, §4116. Earlier orb size, font and exact colors are design choices.*
+
+## VC3 · Start or switch
+
+**Talk to Chief of Staff** starts Chief even if another chat was selected. Pressing again while listening to Chief leaves the draft alone. The separate **Talk to Bot** control targets the configured default when stopped and acts on the current session otherwise. It can still stop empty listening. The on-screen tap rule is separate. A Home Screen widget offers pinned agents. **Walk with Chief** is designed for locked use after setup and mic permission. Current lock controls show status, speed and Stop without transcript. Dismissing the activity ends that session. Test locked launch separately on the target phone.
+
+Show one large chat title. Use existing configured conversations in a stable order for muscle memory. The requested order starts **Chief, Therapy, Bubblehouse, Empire, Automation**. The relay placed News sixth for discussion, lookup and feedback. News needs no special playback. Refresh the list from server settings. “This App” became “Automation”. Earlier tabs, recent-first menus, a three-column grid and simple next/previous flicks are superseded.
+
+| Gesture | Result |
+| --- | --- |
+| Put two fingers anywhere | Immediately show the full centered list with the current agent selected. Move the highlight with the fingers, with a tactile step per name. Release to choose. |
+| Touch the title with one finger | Show the same list with no initial selection. Slide onto a name and release. Release elsewhere to cancel. |
+| Double-tap with two fingers | Toggle the last two chats. |
+| Say “Switch to Therapy” | Park the draft, switch immediately and announce the destination while the new screen is already usable. |
+
+Keep names stationary unless the list exceeds the screen. Mark the selected agent separately from unread status. Browsing the list must never send or mark a hovered chat read. Keep drafts and pending work with their original chats. Never wait for the spoken confirmation or a network response to draw the selection. Switching during mic-off replay cannot restart listening.
+
+*User Mobile §1249–1348, §1373, §1845, §1873, §1895, §2684, §2739, §3047–3164, §3297, §3422, §4024. Relay §0, §2636, §3364, §3403. Current §1868–1912, §3314, §3412–3454, §4116. Open-ended review threads and a dedicated voice intermediary remain ideas. Server §576–601 records a hold on remote settings and switching. Source support alone does not prove those remote controls are active.*
+
+## VC4 · History, replay and unread replies
+
+Open the latest turns on launch, chat change and return. Usually one or two turns suffice. The user considered ten plenty. Current history keeps twenty messages in order. Older paging is optional. Follow the selected chat while visible, including messages begun elsewhere. Stop following it when hidden. Continue tracking work the phone submitted so a missed reply can be signaled.
+
+- Load and reconnect silently. A refresh cannot trigger speech, open a link or start navigation. New messages can arrive before loading ends. Do not block sending or speak a message twice when it also arrives through history. A later distinct answer in the same task still counts. Show the server’s corrected text without losing local drafts or pending sends.
+- Keep one continuous bubble from dictation through acceptance. Hide voice instructions and delivery notes after reload too. Keep a spoken answer alongside any later visual details. A silent addition must not erase the answer.
+- **Replay** reads the latest speakable assistant reply in this chat, even if unheard, interrupted or followed by user input. **Previous** skips user turns to the preceding reply. Neither repeats an action or enables a disabled mic. During real dictation, preserve the draft and signal an arriving answer with a short distinct sound. Make it immediately replayable. A tentative fragment cannot take away that opportunity.
+- Only flag replies missed after sending in this session and switching away. Ignore yesterday’s backlog and untouched agents. Use a hollow ring when caught up and a bright filled glowing dot when unread. Selecting the chat clears it. Do not narrate a different chat. The user requested a pleasant, subtle, distinctive beep when a missed reply appears. Current behavior lights the dot silently for progress and beeps for a final answer. Whether every progress item should beep is unresolved.
+
+*User Mobile §1373, §2684, §2739, §3023, §3835, §3915, §3961. Relay §2297 replaces §2201, also §3610. Current §2341, §2393, §2594, §3137, §3636, §4018, §4043–4167 and Server §1046–1267. Initial and reconnect silence were checked live. Fresh-message cases also rely on simulated tests.*
+
+## VC5 · What happened to my request?
+
+1. Play a short send sound when dispatch starts. Let the user dictate again immediately. Show **Sending…** until acceptance and **✓ Sent** only after confirmation. A gray bubble alone looked unsent on a slow network.
+2. Give steady, soft waiting ticks. Current cadence starts five seconds after dispatch and repeats every five seconds even if confirmation is late. Ticks mean waiting. They do not prove connectivity. Progress must not permanently silence them. Stop them when the user starts another message, work finishes or approval is needed.
+3. For work taking more than a few seconds, the agent should acknowledge promptly and speak meaningful progress and the result. Listen between updates. Never substitute a prerecorded “Working on it”. Avoid repeating a handoff or recapping unless requested or necessary to confirm something consequential. Give the answer first. Keep links, tables and long reference material on screen.
+4. A follow-up should steer ongoing work immediately. Do not force it to wait behind that work. Keep a single final result for the same work and prevent a stale failure or old reply from cutting off the next send. Show Queued if the service actually queued it. If approval is required, offer to open the full conversation.
+5. On failure, make the error audible and visible, retain the text and offer retry without duplicate work or another send sound. A failed request alone does not prove a sleeping host. Release any reply held back by the failed send.
+
+*User Mobile §108, §2166, §2788, §2821, §2970–2979, §3213, §3271, §3563, §4024. Relay §2209, §3694. Current §2199, §2799–2819, §3241–3269, §3608, §3717–3750, §4116. The original busy queue and irregular ticks are superseded.*
+
+### VC5a · What goes with the message
+
+Keep reusable voice instructions in one shared guide. Send only the user’s words and a short reference to that guide, the phone’s local date and time with offset, the spoken length target and any relevant playback or echo note. The server may be in another time zone. Repeating the full rulebook wastes space. Keep these instructions out of chat bubbles. Current requests often target 80 spoken words. The user wanted short, natural answers and room to calibrate length. A rigid paragraph limit was never settled.
+
+*User Mobile §108, §2821, §2970, §2979. Relay §2227. Current §2835–2864, §3137, §3213 and Server §900–943. Whether every agent reloads the guide after a reset remains unverified.*
+
+## VC6 · Adjust while talking
+
+Show actual output and input together in one short label, e.g. **AirPods + USB Mic**. Show the speed beside it. Touch either, drag vertically and release to choose. A tap leaves the picker open. Offer common audio pairs first and separate detailed choices below. Keep valid choices available after switching away. This replaces repeated taps on plus and minus. Save speed, default **1.5×**, allow fine steps through **1.9×** and **2×**. Current range is 0.5–2× by 0.1 with pitch preserved. Spoken length is a target, adjustable separately. Settings should let users preview cues and effects. See [Audio routing and cues](audio-routing-and-cues.md).
+
+*User Mobile §1363, §1902, §2149, §2764–2785, §2892, §3297, §4169. Current §1371, §2939, §3314. The [build 10 release check](README.md#what-was-available-on-25-december-2026) confirmed installation and launch. Physical routing and alarms remain unverified.*
