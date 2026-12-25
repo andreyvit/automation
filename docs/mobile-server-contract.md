@@ -268,9 +268,9 @@ Idempotently uploads one local calendar day's `HealthAutoExport`-compatible JSON
 }
 ```
 
-### Supported Metrics & Wire Units (21 Exported Metrics)
+### Supported Metrics & Wire Units (27 v1 metrics)
 
-Metrics with zero samples for a day are omitted from `data.metrics[]`.
+Omit metrics with no samples. Each included metric needs exactly one matching RFC 3339 timestamp in `metricLastSampleAt`. Quantity rows use a numeric `qty` and may omit `source` when unavailable.
 
 | `name` | `units` | Row shape |
 |---|---|---|
@@ -295,6 +295,16 @@ Metrics with zero samples for a day are omitted from `data.metrics[]`.
 | `walking_running_distance` | `mi` | `{ date, qty, source }` (minute sum) |
 | `walking_speed` | `mi/hr` | `{ date, qty, source }` |
 | `walking_step_length` | `in` | `{ date, qty, source }` |
+| `running_stride_length` | `m` | `{ date, qty, source }` (minute average) |
+| `running_ground_contact_time` | `ms` | `{ date, qty, source }` (minute average) |
+| `running_vertical_oscillation` | `cm` | `{ date, qty, source }` (minute average) |
+| `running_speed` | `mi/hr` | `{ date, qty, source }` (minute average) |
+| `running_power` | `W` | `{ date, qty, source }` (minute average) |
+| `running_cadence` | `count/min` | `{ date, qty, source }` (one derived average per run segment, dated at segment start) |
+
+**Rolling upgrades.** Upgrade the server before enabling running uploads. Older servers reject unfamiliar metrics and cannot validate stored days containing them. Keep the expanded allowlist on rollback. The server stores the phone’s averages without resampling. A newer export replaces each included metric’s rows and timestamp together. An older 21-metric client can still upload corrections without losing omitted running metrics. The stored `metricsCount` may exceed the number submitted.
+
+**Size limit.** Both the request body and the merged snapshot must fit in 16 MiB (16,777,216 bytes). Oversize input or a merge over the limit returns `422 invalid_health_day` and leaves the stored day intact.
 
 ### Completeness, Preservation & Conflict Rules (`409 Conflict`)
 

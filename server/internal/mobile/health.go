@@ -24,6 +24,8 @@ type healthDay struct {
 	names []string
 }
 
+const maxHealthDayBytes = 16 << 20
+
 var healthUnits = map[string]string{
 	"active_energy":                     "kcal",
 	"apple_exercise_time":               "min",
@@ -36,6 +38,12 @@ var healthUnits = map[string]string{
 	"heart_rate":                        "count/min",
 	"heart_rate_variability":            "ms",
 	"resting_heart_rate":                "count/min",
+	"running_cadence":                   "count/min",
+	"running_ground_contact_time":       "ms",
+	"running_power":                     "W",
+	"running_speed":                     "mi/hr",
+	"running_stride_length":             "m",
+	"running_vertical_oscillation":      "cm",
 	"sleep_analysis":                    "hr",
 	"step_count":                        "count",
 	"time_in_daylight":                  "min",
@@ -67,7 +75,7 @@ func (d *healthDay) valid(day string) bool {
 		var m struct {
 			Name, Units string
 			Data        []struct {
-				Date                           string
+				Date, Source                   string
 				Qty, Min, Avg, Max, TotalSleep *float64
 				SleepStart, SleepEnd           string
 			}
@@ -131,7 +139,7 @@ func (a *API) putHealthDay(w http.ResponseWriter, r *http.Request) {
 	receipt.Outcome = "storage_error"
 	day := r.PathValue("day")
 	var d healthDay
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<20))
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxHealthDayBytes))
 	if err != nil || json.Unmarshal(raw, &d) != nil || !d.valid(day) {
 		receipt.Outcome = "invalid_health_day"
 		fail(w, 422, "invalid_health_day")
@@ -172,6 +180,13 @@ func (a *API) putHealthDay(w http.ResponseWriter, r *http.Request) {
 		}
 	} else if os.IsNotExist(err) {
 		err = nil
+	}
+	// An older client can omit metrics that we reattach during the merge.
+	// The resulting file must still fit the Mac reader's limit.
+	if len(raw) > maxHealthDayBytes {
+		receipt.Outcome = "invalid_health_day"
+		fail(w, 422, "invalid_health_day")
+		return
 	}
 	if err != nil || writeHealthDay(dir, path, raw) != nil {
 		fail(w, 500, "storage_error")
