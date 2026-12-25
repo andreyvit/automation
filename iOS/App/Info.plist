@@ -81,6 +81,10 @@
 	<string>Automation Mobile reads Apple Health metrics to export daily summaries to your Automation Server.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Share recent image thumbnails and selected photos with agents connected to your Automation server on request. Limited access shows only photos you select.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Save the places you visit and their arrival and departure times in Location History on this iPhone.</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>Save visits to Location History on this iPhone even when Automation is closed. Your visits stay on this phone.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Automation Mobile uses the microphone for hands-free voice conversations with your T3 bots.</string>
 	<key>NSSupportsLiveActivities</key>

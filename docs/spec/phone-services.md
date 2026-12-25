@@ -123,3 +123,12 @@ The phone keeps the last 64 timing events locally to distinguish missed wakeups 
 **Relayed request · Mobile §2421, 2440, 2505–23. Server §669–715, 1160–73.** Keep a rolling 72 hours on phone and server, including across restarts. Correlate timestamped partial, corrected and rejected speech, replies, playback and interruption positions, controls, delays and errors. Keep photo contents and secrets out. Spoken secret detection is imperfect. Raw audio was not requested.
 
 A server completion alone cannot show whether the phone played anything. Compare the phone's playback record before attributing silence to the network, a muted mode or an interruption. Report timing and findings without exposing private conversations.
+
+## PHN-9 · Keep a private history of visits
+
+**User request · Andrey, Mobile, 25 Dec 2026 at 16:36.** Andrey wants the app to collect his location history. **Implementation choice · pending installation and real visit checks.** Save stops on the iPhone so the user can look back without running continuous GPS or sharing a route with an agent.
+
+- Location History in Settings starts off. Turn on Save Visits to request While Using access. Request Always separately to let iOS report visits when the app is closed. If iOS skips the second prompt, use iPhone Settings. Show the current permission and accuracy. Approximate access works.
+- iOS can report a visit late, miss brief stops or supply only one time. Show arrival and departure when known, coordinates and estimated accuracy. Start with the newest 50 and the total count. Show More reveals older visits.
+- Turning off Save Visits stops collection immediately and keeps saved visits. Ignore old callbacks when the user starts again. Swipe to delete one visit. Remove its coordinates but keep its times so a late report cannot restore it. Confirm Clear All to remove all visits and individual times. Keep a cutoff to reject stale reports.
+- Visits stay on this phone until deleted. They are excluded from backups, so deleting the app or replacing the phone loses the history. Do not log or upload visits, send them to agents or start voice sessions to collect them.

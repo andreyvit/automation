@@ -50,6 +50,8 @@ final class AutomationMobileAppDelegate: NSObject, UIApplicationDelegate, UNUser
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        // iOS can relaunch us for a visit before any scene appears.
+        VisitMonitor.shared.resume()
         UNUserNotificationCenter.current().delegate = self
         PushRegistrationManager.registerNotificationCategories()
         NotificationCenter.default.addObserver(self, selector: #selector(resumeAcknowledgements),

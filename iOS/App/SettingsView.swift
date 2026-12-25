@@ -186,6 +186,14 @@ struct SettingsView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
 
+                Section("On This iPhone") {
+                    NavigationLink {
+                        LocationHistoryView()
+                    } label: {
+                        Label("Location History", systemImage: "mappin.and.ellipse")
+                    }
+                }
+
                 Section("Apple Health") {
                     HStack(spacing: 8) {
                         Circle()
