@@ -22,7 +22,7 @@ struct TactileButtonStyle<S: Shape>: ButtonStyle {
 }
 
 private enum Keys {
-    static let utility: CGFloat = 52
+    static let wide: CGFloat = 110
     static let middle: CGFloat = 64
     static let gap: CGFloat = 6
     static let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -58,15 +58,18 @@ struct VoiceScreenView: View {
     @Bindable var appState: AppState
     @Environment(\.scenePhase) private var scenePhase
 
-    @State private var showAudio = false
-    @State private var showSettings = false
+    private enum Panel: String, Identifiable {
+        case audio, settings, guide, camera, library
+        var id: String { rawValue }
+    }
+    @State private var panel: Panel?
     @State private var confirmStop = false
     @State private var showConnection = false
     @GestureState private var stopDrag: CGFloat?
     @State private var stopFired = false
     @State private var stopHint: String?
     @State private var hintTask: Task<Void, Never>?
-    @State private var isSettingsSheetLive = false
+    @State private var isPanelLive = false
     @State private var activeEnrollmentConfirmation: MobileEnrollInput?
 
     @ScaledMetric(relativeTo: .title2) private var replyFontSize: CGFloat = 24
@@ -85,11 +88,11 @@ struct VoiceScreenView: View {
     }
 
     private var isCoveredBySheet: Bool {
-        showAudio || showSettings || isSettingsSheetLive || activeEnrollmentConfirmation != nil
+        panel != nil || isPanelLive || activeEnrollmentConfirmation != nil
     }
 
     private var alertObscured: Bool {
-        isCoveredBySheet || showConnection || showSpeed || confirmStop || clearDraftBot != nil ||
+        isCoveredBySheet || showConnection || confirmStop || clearDraftBot != nil ||
             picker != nil || appState.pendingEnrollmentInput != nil
     }
 
@@ -103,7 +106,7 @@ struct VoiceScreenView: View {
     @State private var previousID: String?
 
     private var agentGesturesEnabled: Bool {
-        !voiceOver && !isTimerPaused && !showSpeed && !showConnection && !confirmStop && clearDraftBot == nil
+        !voiceOver && !isTimerPaused && !showConnection && !confirmStop && clearDraftBot == nil
     }
 
     private var agentGestures: some View {
@@ -268,10 +271,9 @@ struct VoiceScreenView: View {
                     HStack(spacing: Keys.gap) {
                         topStatusPill
                         speedButtons
-                        settingsButton
                         TorchKey(gate: agentTouches)
                     }.padding(.leading, 12).zIndex(3)
-                    voiceBar.padding(.horizontal, 12).padding(.vertical, 6)
+                    voiceBar.padding(.leading, 12).padding(.vertical, 6).zIndex(4)
                     orbZone(height: orbHeight, compact: hasActiveUrgentAlert)
                 }
             }
@@ -300,64 +302,41 @@ struct VoiceScreenView: View {
         #if DEBUG
         .onAppear {
             if appState.debugPresentOverflowSheet {
-                showSettings = true
+                panel = .settings
             }
         }
         .onChange(of: appState.debugPresentOverflowSheet) { _, shouldShow in
             if shouldShow {
-                showSettings = true
+                panel = .settings
             }
         }
         #endif
         .onChange(of: appState.voicePresentation) { _, command in
             guard let command else { return }
-            if command == .close { showSettings = false; showAudio = false }
-            else if command == .audio { showAudio = !showSettings }
-            else { showSettings = true }
-            if [.close, .audio, .settings].contains(command) { appState.voicePresentation = nil }
-        }
-        .sheet(isPresented: $showAudio) {
-            NavigationStack {
-                List {
-                    Section("Quick routes") {
-                        ForEach(quickRoutes, id: \.title) { choice in
-                            Button {
-                                chooseRoute(choice)
-                                showAudio = false
-                            } label: {
-                                HStack {
-                                    Text(choice.title)
-                                    Spacer()
-                                    if choice.title == routeTitle { Image(systemName: "checkmark") }
-                                }
-                            }
-                        }
-                    }
-                    AudioDeviceControls(appState: appState)
-                }
-                    .navigationTitle("Audio")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar { Button("Done") { showAudio = false } }
+            switch command {
+            case .close: panel = nil
+            case .help: panel = .guide
+            case .audio: panel = .audio
+            case .settings: panel = .settings
+            default:
+                panel = .settings
+                return // Settings handles setup commands.
             }
-            .presentationDetents([.medium, .large])
-            .preferredColorScheme(.dark)
+            appState.voicePresentation = nil
         }
-        .sheet(isPresented: $showSettings, onDismiss: {
-            isSettingsSheetLive = false
+        .sheet(item: $panel, onDismiss: {
+            isPanelLive = false
             promotePendingEnrollmentIfReady()
-        }) {
-            SettingsView(appState: appState)
-                .onAppear {
-                    isSettingsSheetLive = true
-                }
+        }) { destination in
+            panelContent(destination).onAppear { isPanelLive = true }
         }
         .onAppear {
             promotePendingEnrollmentIfReady()
         }
         .onChange(of: appState.pendingEnrollmentInput) { _, incoming in
             if incoming != nil {
-                if showSettings || isSettingsSheetLive {
-                    showSettings = false
+                if panel != nil || isPanelLive {
+                    panel = nil
                 } else {
                     promotePendingEnrollmentIfReady()
                 }
@@ -377,9 +356,46 @@ struct VoiceScreenView: View {
         }
     }
 
+    @ViewBuilder
+    private func panelContent(_ destination: Panel) -> some View {
+        switch destination {
+        case .guide:
+            NavigationStack { VoiceCommandGuide(bots: appState.setupBundle?.bots ?? []) }
+        case .camera, .library:
+            PhotoComposer(appState: appState, camera: destination == .camera)
+        case .settings:
+            SettingsView(appState: appState)
+        case .audio:
+            NavigationStack {
+                List {
+                    Section("Quick routes") {
+                        ForEach(quickRoutes, id: \.title) { choice in
+                            Button {
+                                chooseRoute(choice)
+                                panel = nil
+                            } label: {
+                                HStack {
+                                    Text(choice.title)
+                                    Spacer()
+                                    if choice.title == routeTitle { Image(systemName: "checkmark") }
+                                }
+                            }
+                        }
+                    }
+                    AudioDeviceControls(appState: appState)
+                }
+                    .navigationTitle("Audio")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { Button("Done") { panel = nil } }
+            }
+            .presentationDetents([.medium, .large])
+            .preferredColorScheme(.dark)
+        }
+    }
+
     private func promotePendingEnrollmentIfReady() {
-        guard !showSettings,
-              !isSettingsSheetLive else {
+        guard panel == nil,
+              !isPanelLive else {
             return
         }
         if let pending = appState.pendingEnrollmentInput, activeEnrollmentConfirmation != pending {
@@ -436,85 +452,46 @@ struct VoiceScreenView: View {
         }
     }
 
-    private var settingsButton: some View {
-            Button {
-                showSettings = true
-            } label: {
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: "gearshape.fill")
-                        .font(.title3)
-                        .frame(width: Keys.utility, height: 48)
-                        .background(Keys.fill, in: Keys.shape)
-
-                    if appState.healthSyncManager.isConfigured && appState.healthSyncManager.isStale {
-                        Circle()
-                            .fill(Palette.staleHealthYellow)
-                            .frame(width: 8, height: 8)
-                            .overlay(
-                                Circle()
-                                    .stroke(Color.black, lineWidth: 1.5)
-                            )
-                            .offset(x: -5, y: 5)
-                    }
+    private var plusKey: some View {
+        let stale = appState.healthSyncManager.isConfigured && appState.healthSyncManager.isStale
+        let actions: [(String, Panel)] = [("Camera", .camera), ("Photo Library", .library),
+                                         ("What can I say?", .guide), ("Settings", .settings)]
+        return Image(systemName: "plus")
+            .font(.title3.weight(.semibold))
+            .frame(width: Keys.middle, height: 56)
+            .background(Keys.fill, in: Keys.shape)
+            .overlay(alignment: .topTrailing) {
+                if stale {
+                    Circle().fill(Palette.staleHealthYellow).frame(width: 8, height: 8)
+                        .offset(x: -6, y: 6)
                 }
-                .frame(minWidth: 44, minHeight: 44)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(TactileButtonStyle(shape: Keys.shape))
-            .contextMenu {
-                if voiceState.isCapturing {
-                    if !voiceState.liveDraftText.isEmpty {
-                        Button("Send and turn mic off", systemImage: "paperplane") {
-                            Task { await appState.sendAndStop() }
-                        }
-                        Button("Discard dictation", systemImage: "trash", role: .destructive) {
-                            Task { await appState.discardCurrentDictation() }
-                        }
-                    } else if voiceState.bots.contains(where: { $0.isSelected && $0.isBusy }) {
-                        Button("Mic off", systemImage: "mic.slash.fill") {
-                            Task { await appState.sendAndStop(awaitingOnly: true) }
-                        }
-                    }
+            .padding(.trailing, 12)
+            .modifier(SlideMenu(rows: actions.map { $0.0 }, selected: nil, trailing: true) { index in
+                guard !agentTouches.blocked else { return }
+                let destination = actions[index].1
+                if destination == .camera || destination == .library {
+                    guard voiceState.activeBot != nil else { return }
                 }
-                Button("Settings", systemImage: "gearshape") { showSettings = true }
-            }
-            .accessibilityLabel(
-                appState.healthSyncManager.isConfigured && appState.healthSyncManager.isStale
-                    ? "Settings, health sync stale"
-                    : "Settings"
-            )
-
+                panel = destination
+            })
+            .accessibilityLabel(stale ? "More, health sync stale" : "More")
+            .accessibilityHint("Choose a photo, help or settings.")
     }
 
     private var voiceBar: some View {
         HStack(spacing: Keys.gap) {
-            Button {
-                if let id = voiceState.replayID { appState.replayTurn(id: id) }
-            } label: {
-                Label("Replay", systemImage: "arrow.counterclockwise")
-                    .font(Keys.primary)
-                    .lineLimit(1).minimumScaleFactor(0.75)
-                    .frame(maxWidth: .infinity, minHeight: 56)
-                    .background(Keys.fill, in: Keys.shape)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(TactileButtonStyle(shape: Keys.shape))
-            .disabled(voiceState.replayID == nil)
-            .opacity(stopDrag == nil ? 1 : 0)
+            playbackControls
+            plusKey
+        }
+    }
 
-            Button {
-                if let id = voiceState.previousID { appState.replayTurn(id: id) }
-            } label: {
-                Group {
-                    Image(systemName: "backward.end.fill")
-
-                }
-                .frame(width: Keys.middle, height: 56)
-                .background(Keys.fill, in: Keys.shape)
+    private var playbackControls: some View {
+        HStack(spacing: Keys.gap) {
+            ReplayKey(replay: voiceState.replayID, previous: voiceState.previousID, next: voiceState.nextID) { id in
+                guard !agentTouches.blocked else { return }
+                appState.replayTurn(id: id)
             }
-            .buttonStyle(TactileButtonStyle(shape: Keys.shape))
-            .accessibilityLabel("Previous reply")
-            .disabled(voiceState.previousID == nil)
             .opacity(stopDrag == nil ? 1 : 0)
             if appState.isVoiceSessionActive {
                 let available = !isTimerPaused
@@ -522,7 +499,7 @@ struct VoiceScreenView: View {
                     .font(Keys.primary)
                     .lineLimit(1).minimumScaleFactor(0.75)
                     .foregroundStyle(.white)
-                    .frame(width: 2 * Keys.utility + Keys.gap, height: 56)
+                    .frame(width: Keys.wide, height: 56)
                     .background(Color(red: 0.76, green: 0.10, blue: 0.16), in: Keys.shape)
                     .contentShape(Keys.shape)
                     .gesture(stopSwipe, isEnabled: available)
@@ -547,7 +524,7 @@ struct VoiceScreenView: View {
                 } label: {
                     Label("Play", systemImage: "play.fill")
                         .font(Keys.primary)
-                        .frame(width: 2 * Keys.utility + Keys.gap, height: 56)
+                        .frame(width: Keys.wide, height: 56)
                         .background(activeAccent.opacity(0.27), in: Keys.shape)
                         .contentShape(Keys.shape)
                 }
@@ -640,9 +617,7 @@ struct VoiceScreenView: View {
     @AppStorage(LiveAudioSession.speedKey) private var speedTenths = LiveAudioSession.defaultSpeedTenths
 
     @GestureState private var speedDrag: Int?
-    @GestureState private var routeDrag: CGFloat?
     @GestureState private var clearDrag: CGFloat?
-    @State private var showSpeed = false
 
     private func speed(at translation: CGFloat) -> Int {
         min(20, max(5, speedTenths - Int((translation / 16).rounded())))
@@ -659,8 +634,7 @@ struct VoiceScreenView: View {
                 .updating($speedDrag) { event, value, _ in value = speed(at: event.translation.height) }
                 .onEnded { event in
                     guard !agentTouches.blocked else { return }
-                    if abs(event.translation.height) < 8 { showSpeed = true }
-                    else { appState.setVoiceSpeed(speed(at: event.translation.height)) }
+                    if abs(event.translation.height) >= 8 { appState.setVoiceSpeed(speed(at: event.translation.height)) }
                 })
             .sensoryFeedback(.selection, trigger: current)
             .overlay(alignment: .bottom) {
@@ -673,16 +647,8 @@ struct VoiceScreenView: View {
                         .offset(y: -56).allowsHitTesting(false)
                 }
             }
-            .popover(isPresented: $showSpeed) {
-                VStack {
-                    Text("Playback speed · \(Double(speedTenths)/10, specifier: "%.1f")×")
-                    Slider(value: Binding(get: { Double(speedTenths) }, set: { appState.setVoiceSpeed(Int($0.rounded())) }), in: 5...20, step: 1)
-                        .accessibilityValue("\(Double(speedTenths)/10, specifier: "%.1f") times")
-                }.padding().frame(width: 260).presentationCompactAdaptation(.popover)
-            }
             .accessibilityLabel("Playback speed")
             .accessibilityValue("\(Double(current)/10, specifier: "%.1f") times")
-            .accessibilityAction { showSpeed = true }
             .accessibilityAdjustableAction { direction in
                 appState.setVoiceSpeed(min(20, max(5, speedTenths + (direction == .increment ? 1 : -1))))
             }
@@ -703,42 +669,16 @@ struct VoiceScreenView: View {
 
     private var routeControl: some View {
         let choices = quickRoutes
-        let rows = choices.map(\.title) + ["Audio settings…"]
-        let hovered = routeDrag.map { Int(floor(($0 - 8) / 44)) }
+        let rows = ["Audio settings…"] + choices.reversed().map(\.title)
         return Text(routeTitle).font(Keys.small)
             .lineLimit(1).minimumScaleFactor(0.7)
             .padding(.horizontal, 10).frame(maxWidth: .infinity, minHeight: 48)
-            .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 0)
-                .updating($routeDrag) { event, value, _ in value = -event.location.y }
-                .onEnded { event in
-                    guard !agentTouches.blocked else { return }
-                    let index = Int(floor((-event.location.y - 8) / 44))
-                    if abs(event.translation.height) < 8 && abs(event.translation.width) < 12 { showAudio = true }
-                    else if event.location.x >= 0 && event.location.x <= 224 {
-                        if choices.indices.contains(index) { chooseRoute(choices[index]) }
-                        else if index == choices.count { showAudio = true }
-                    }
-                })
-            .overlay(alignment: .bottomLeading) {
-                if routeDrag != nil {
-                    VStack(spacing: 0) {
-                        ForEach(rows.indices.reversed(), id: \.self) { i in
-                            HStack {
-                                Text(rows[i]).lineLimit(1).minimumScaleFactor(0.75)
-                                Spacer()
-                                if rows[i] == routeTitle { Image(systemName: "checkmark") }
-                            }.padding(.horizontal, 14).frame(height: 44)
-                                .background(hovered == i ? Color.blue : .clear, in: RoundedRectangle(cornerRadius: 12))
-                        }
-                    }.frame(width: 224).fixedSize().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
-                        .offset(y: -56).allowsHitTesting(false)
-                }
-            }
-            .sensoryFeedback(.selection, trigger: hovered)
+            .modifier(SlideMenu(rows: rows, selected: routeTitle, trailing: false) { index in
+                guard !agentTouches.blocked else { return }
+                if index == 0 { panel = .audio }
+                else { chooseRoute(choices[choices.count - index]) }
+            })
             .accessibilityLabel("Audio route, " + routeTitle)
-            .accessibilityAddTraits(.isButton)
-            .accessibilityAction { showAudio = true }
     }
 
     private var topStatusPill: some View {
@@ -809,7 +749,7 @@ struct VoiceScreenView: View {
 
     private func handleConnectionPillTap() {
         if appState.connectionStatus.needsRepair {
-            showSettings = true
+            panel = .settings
         } else if case .connected = appState.connectionStatus {
             showConnection = true
         } else {
@@ -1525,6 +1465,162 @@ private struct HoldSurface: View {
     }
 }
 
+private struct ReplayKey: View {
+    enum Target: Int {
+        case previous = -1, replay = 0, next = 1
+
+        static func at(_ y: CGFloat) -> Self? {
+            switch y {
+            case -64..<0: .previous
+            case 0...56: .replay
+            case 56...120: .next
+            default: nil
+            }
+        }
+    }
+
+    let replay: String?
+    let previous: String?
+    let next: String?
+    let play: (String) -> Void
+    @GestureState private var drag: CGFloat?
+
+    private func position(_ event: DragGesture.Value) -> CGFloat? {
+        // A fast vertical flick can finish beyond the visible choice between samples.
+        let y = event.location.y
+        guard abs(event.translation.width) < 100 else { return nil }
+        if y < -64 && event.velocity.height < -500 { return -64 }
+        if y > 120 && event.velocity.height > 500 { return 120 }
+        return y
+    }
+
+    private func wing(_ target: Target, _ title: String, _ symbol: String, _ enabled: Bool) -> some View {
+        Label(title, systemImage: symbol)
+            .font(Keys.small)
+            .lineLimit(1).minimumScaleFactor(0.7)
+            .foregroundStyle(.white.opacity(enabled ? 1 : 0.45))
+            .frame(maxWidth: 116, minHeight: 52)
+            .background(enabled && drag.flatMap(Target.at) == target ? Color.blue : Color(white: 0.19), in: Keys.shape)
+            .overlay(Keys.shape.strokeBorder(.white.opacity(0.25)))
+            .shadow(radius: 6)
+            .offset(y: CGFloat(target.rawValue) * 60)
+    }
+
+    var body: some View {
+        let target = drag.flatMap(Target.at)
+        Label("Replay", systemImage: "arrow.counterclockwise")
+            .font(Keys.primary)
+            .lineLimit(1).minimumScaleFactor(0.75)
+            .frame(maxWidth: .infinity, minHeight: 56)
+            .background(target == .replay ? Color.blue : Keys.fill, in: Keys.shape)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .updating($drag) { event, value, _ in value = position(event) }
+                .onEnded { event in
+                    // Resolve the final sample even when a flick skips the hover update.
+                    let id: String? = switch position(event).flatMap(Target.at) {
+                    case .previous: previous
+                    case .next: next
+                    case .replay: replay
+                    case nil: nil
+                    }
+                    if let id { play(id) }
+                })
+            .overlay {
+                if drag != nil {
+                    ZStack {
+                        wing(.previous, "Previous", "backward.end.fill", previous != nil)
+                        wing(.next, "Next", "forward.end.fill", next != nil)
+                    }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
+            }
+            .sensoryFeedback(.selection, trigger: target) { _, new in new != nil }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Replay")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { if let replay { play(replay) } }
+            .accessibilityActions {
+                if let previous { Button("Previous reply") { play(previous) } }
+                if let next { Button("Next reply") { play(next) } }
+            }
+            .disabled(replay == nil)
+            .opacity(replay == nil ? 0.4 : 1)
+    }
+}
+
+private struct SlideMenu: ViewModifier {
+    let rows: [String]
+    let selected: String?
+    let trailing: Bool
+    let choose: (Int) -> Void
+    @GestureState private var drag: CGPoint?
+    @State private var accessibleMenu = false
+
+    // Rows are listed top to bottom. The menu opens 8 points above its key.
+    private func index(_ point: CGPoint) -> Int? {
+        let left: CGFloat = trailing ? Keys.middle - 224 : 0
+        // Keep an edge press selectable when the thumb slides straight up.
+        let right: CGFloat = trailing ? Keys.middle + 12 : 224
+        guard (left...right).contains(point.x) else { return nil }
+        let row = rows.count - 1 - Int(floor((-point.y - 8) / 44))
+        return rows.indices.contains(row) ? row : nil
+    }
+
+    func body(content: Content) -> some View {
+        let hovered = drag.flatMap(index)
+        content
+            .overlay {
+                if drag != nil {
+                    Keys.shape.fill(.white.opacity(0.16))
+                        .padding(.trailing, trailing ? 12 : 0).allowsHitTesting(false)
+                }
+            }
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .updating($drag) { event, value, _ in value = event.location }
+                .onEnded { event in
+                    if let row = index(event.location) { choose(row) }
+                })
+            .overlay(alignment: trailing ? .topTrailing : .topLeading) {
+                if drag != nil {
+                    VStack(spacing: 0) {
+                        ForEach(rows.indices, id: \.self) { i in
+                            HStack {
+                                Text(rows[i]).lineLimit(1).minimumScaleFactor(0.75)
+                                Spacer()
+                                if rows[i] == selected { Image(systemName: "checkmark") }
+                            }.padding(.horizontal, 14).frame(height: 44)
+                                .background(hovered == i ? Color.blue : .clear, in: RoundedRectangle(cornerRadius: 12))
+                        }
+                    }
+                    .frame(width: 224).fixedSize().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                    .offset(x: trailing ? -12 : 0, y: -8 - 44 * CGFloat(rows.count))
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
+            }
+            .sensoryFeedback(.selection, trigger: hovered) { _, new in new != nil }
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { accessibleMenu = true }
+            .confirmationDialog(trailing ? "More" : "Audio route", isPresented: $accessibleMenu) {
+                ForEach(rows.indices, id: \.self) { index in
+                    Button(rows[index]) { choose(index) }
+                }
+            }
+    }
+}
+
+private struct EdgeKeyStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.overlay {
+            Keys.shape.fill(.white.opacity(configuration.isPressed ? 0.16 : 0))
+                .padding(.trailing, 12).allowsHitTesting(false)
+        }
+    }
+}
+
 private struct TorchKey: View {
     let gate: AgentTouchGate
     @Environment(\.scenePhase) private var phase
@@ -1551,12 +1647,12 @@ private struct TorchKey: View {
             Image(systemName: lit ? "flashlight.on.fill" : "flashlight.off.fill")
                 .font(.title3)
                 .foregroundStyle(lit ? Color.black : Color.white)
-                .frame(width: Keys.utility, height: 48)
+                .frame(width: Keys.wide, height: 48)
                 .background(lit ? Color.yellow : Keys.fill, in: Keys.shape)
                 .padding(.trailing, 12)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(TactileButtonStyle(shape: Keys.shape))
+        .buttonStyle(EdgeKeyStyle())
         .accessibilityLabel("Flashlight")
         .accessibilityValue(lit ? "On" : "Off")
         .sensoryFeedback(.selection, trigger: lit)
