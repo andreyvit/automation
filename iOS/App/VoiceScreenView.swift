@@ -63,6 +63,22 @@ struct VoiceScreenView: View {
         var id: String { rawValue }
     }
     @State private var panel: Panel?
+    @State private var cameraLive = false
+
+    // If a voice command replaces the camera, wait for the cover to dismiss
+    // before presenting its destination. A late dismissal must not erase it.
+    private var cameraPresented: Binding<Bool> {
+        Binding(get: { panel == .camera }, set: { visible in
+            if !visible && panel == .camera { panel = nil }
+        })
+    }
+
+    private var sheetPanel: Binding<Panel?> {
+        Binding(get: { cameraLive || panel == .camera ? nil : panel }, set: { destination in
+            if panel != .camera { panel = destination }
+        })
+    }
+
     @State private var confirmStop = false
     @State private var showConnection = false
     @GestureState private var stopDrag: CGFloat?
@@ -319,7 +335,18 @@ struct VoiceScreenView: View {
             }
             appState.voicePresentation = nil
         }
-        .sheet(item: $panel, onDismiss: {
+        .fullScreenCover(isPresented: cameraPresented, onDismiss: {
+            cameraLive = false
+            isPanelLive = false
+            promotePendingEnrollmentIfReady()
+        }) {
+            PhotoComposer(appState: appState, camera: true)
+                .onAppear {
+                    cameraLive = true
+                    isPanelLive = true
+                }
+        }
+        .sheet(item: sheetPanel, onDismiss: {
             isPanelLive = false
             promotePendingEnrollmentIfReady()
         }) { destination in
@@ -356,8 +383,10 @@ struct VoiceScreenView: View {
         switch destination {
         case .guide:
             NavigationStack { VoiceCommandGuide(bots: appState.setupBundle?.bots ?? []) }
-        case .camera, .library:
-            PhotoComposer(appState: appState, camera: destination == .camera)
+        case .camera:
+            EmptyView() // Presented by fullScreenCover.
+        case .library:
+            PhotoComposer(appState: appState, camera: false)
         case .settings:
             SettingsView(appState: appState)
         case .audio:
@@ -747,6 +776,16 @@ struct VoiceScreenView: View {
             bannerRow(text: keychainError, tint: Palette.urgentCoral, icon: "exclamationmark.triangle.fill")
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
+        } else if let error = appState.photoError {
+            Button {
+                appState.photoError = nil
+            } label: {
+                bannerRow(text: error, tint: Palette.urgentCoral, icon: "exclamationmark.triangle.fill")
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Dismiss photo error")
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
         } else if let error = appState.navigationError {
             bannerRow(text: error, tint: Palette.urgentCoral, icon: "location.slash")
                 .padding(.horizontal, 16)
@@ -851,7 +890,17 @@ struct VoiceScreenView: View {
                     }
 
                     ForEach(voiceState.currentSessionTurns) { turn in
-                        if turn.role == .user {
+                        if turn.role == .user, turn.botId == voiceState.activeBot?.id,
+                           let status = voiceState.photoStatuses[turn.id] {
+                            PhotoDeliveryRow(status: status, retry: {
+                                guard voiceState.activeBot?.id == turn.botId else { return }
+                                appState.retryPhoto(id: turn.id)
+                            }, discard: {
+                                guard voiceState.activeBot?.id == turn.botId else { return }
+                                appState.discardPhoto(id: turn.id)
+                            })
+                            .id(turn.id)
+                        } else if turn.role == .user {
                             DictationText(source: turn.fullText, fontSize: replyFontSize,
                                           delivery: turn.id == voiceState.sendingMessageID ? .sending
                                               : turn.id == voiceState.lastAcceptedMessageID ? .accepted : .history)
@@ -1427,6 +1476,54 @@ private struct HoldSurface: View {
         self.start = nil
         guard !gate.blocked, enabled, !cancelled || countdown != nil else { return }
         release(start.duration(to: .now) / .seconds(1))
+    }
+}
+
+private struct PhotoDeliveryRow: View {
+    let status: PhotoDeliveryStatus
+    let retry: () -> Void
+    let discard: () -> Void
+
+    private var title: String {
+        switch status {
+        case .pending: "Photo queued"
+        case .sending: "Sending photo…"
+        case .sent: "Photo sent"
+        case .failed: "Photo unconfirmed"
+        }
+    }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) { label; Spacer(); actions }
+            VStack(alignment: .leading, spacing: 4) {
+                label
+                HStack(spacing: 12) { actions }
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .accessibilityElement(children: .contain)
+    }
+
+    private var label: some View {
+        Label(title, systemImage: status == .sent ? "checkmark" : "photo")
+            .foregroundStyle(status == .failed ? Color.orange : Color.white)
+            .font(.body.weight(.medium))
+    }
+
+    @ViewBuilder private var actions: some View {
+        if status == .failed {
+            Button(action: retry) {
+                Text("Retry").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+            }
+            .accessibilityLabel("Retry photo")
+        }
+        if status == .pending || status == .failed {
+            Button(role: .destructive, action: discard) {
+                Text("Discard").frame(minHeight: 44).contentShape(Rectangle())
+            }
+            .accessibilityLabel("Discard photo")
+        }
     }
 }
 

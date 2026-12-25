@@ -34,6 +34,8 @@ When the phone leaves the foreground with the mic off, stop speaking, including 
 
 **Menu reach and Stop · Andrey via Mobile, 25 Dec 2026 at 16:50.** Reverse the earlier Plus order so Camera takes the shortest slide. Match each row to its key’s height (56 pt for Plus, 48 pt for audio). Compact the rows only if space runs out. Use the same boundaries for highlights, haptics and release. Remove the extra Stop hint after release so the key returns to normal immediately. Simulator checks only. Phone release pending.
 
+**Photo delivery · Andrey via Mobile, 25 Dec 2026.** Open Camera full screen and Photo Library in a sheet. After confirmation, let the user keep talking while the photo waits or sends. Show queued, sending, sent or unconfirmed in the intended chat. An acknowledgment can be lost even if the photo arrived. Allow Discard while queued and Retry or Discard after failure. Show device errors in a dismissible banner without chat details. See [PHN-6](phone-services.md#phn-6--inspect-recent-photos-and-send-a-photo-from-chat). Phone release pending.
+
 ## VC3 · Start or switch
 
 **Talk to Chief of Staff** starts Chief even if another chat was selected. Pressing again while listening to Chief leaves the draft alone. The separate **Talk to Bot** control targets the configured default when stopped and acts on the current session otherwise. It can still stop empty listening. The on-screen tap rule is separate. A Home Screen widget offers pinned agents. **Walk with Chief** is designed for locked use after setup and mic permission. Current lock controls show status, speed and Stop without transcript. Dismissing the activity ends that session. Test locked launch separately on the target phone.
