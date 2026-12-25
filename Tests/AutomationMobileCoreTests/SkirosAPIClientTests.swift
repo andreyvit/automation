@@ -166,6 +166,25 @@ final class SkirosAPIClientTests: XCTestCase {
         }
     }
 
+    func testHealthSyncContextOnlyChangesHeaders() async throws {
+        let transport = MockSkirosTransport { _ in
+            throw URLError(.notConnectedToInternet)
+        }
+        let client = try SkirosAPIClient(baseURL: baseURL, bearerToken: token, http: transport)
+        let id = UUID()
+        let context = HealthUploadContext(build: 13, syncID: id, trigger: .hk_observer, state: .background)
+        let day = try XCTUnwrap(HealthCalendarDay(isoString: "2026-06-15"))
+        _ = try? await client.uploadHealthDay(day: day, payload: sampleDocument(), context: context)
+        _ = try? await client.uploadHealthDay(day: day, payload: sampleDocument())
+        let requests = await transport.requests
+        XCTAssertEqual(requests.count, 2)
+        let first = try XCTUnwrap(requests.first)
+        let second = try XCTUnwrap(requests.last)
+        XCTAssertEqual(first.headers["X-Health-Sync"], "13:\(id.uuidString):hk_observer:background")
+        XCTAssertNil(second.headers["X-Health-Sync"])
+        XCTAssertEqual(first.body, second.body)
+    }
+
     func testUploadHealthDayViaURLProtocolStrictValidationAnd409Reconciliation() async throws {
         let client = try makeURLProtocolClient()
         let expectedExportedAt = try XCTUnwrap(HealthTimestampFormatter.parseRFC3339("2026-06-16T00:05:00Z"))

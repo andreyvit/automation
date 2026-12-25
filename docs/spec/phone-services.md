@@ -80,6 +80,8 @@ The phone and server paths were implemented. Physical navigation and the full ra
 
 The phone keeps the last 64 timing events locally to distinguish missed wakeups from failed uploads. Each event contains only the trigger, timestamp and outcome. No Health values, metric names or error text. This change adds no permission or widget.
 
+**Upload timing · Mobile replacement check, 25 Dec 2026. Implemented in source. Deployment and device delivery unverified.** To check whether the phone uploads without opening the app, each existing day upload can carry the build, a random ID shared by one sync’s uploads, the pass trigger and whether the pass started in the background. The server privately keeps up to 512 receipts per installation for 72 hours, including server time and outcome. Count distinct sync IDs to measure cadence. A missing receipt cannot distinguish a missed wake from an offline or locked phone. Those events stay on the phone. No extra requests, Health values or metric names enter this journal.
+
 **Still open.** LifeBase still used its previous writer at the last verified handoff. Check coverage, competing writers and corrections to already logged days before changing the input.
 
 ## PHN-8 · Diagnose voice failures privately

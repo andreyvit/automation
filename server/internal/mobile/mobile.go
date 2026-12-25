@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -49,6 +50,7 @@ type API struct {
 
 	wakeChanged     chan struct{}
 	healthMu        sync.Mutex
+	healthReceipts  *healthJournal
 	push            pushService
 	signal          stateSignal
 	dir             string
@@ -80,7 +82,11 @@ func New(db *bolt.DB, b Bundle, routes map[string]string, client bridge.Client) 
 		}
 		allowed[bot.ID], threads[thread] = thread, true
 	}
-	return &API{pageEventsChanged: make(chan struct{}, 1), wakeChanged: make(chan struct{}, 1), db: db, routes: allowed, client: client, bundle: b, now: time.Now}, nil
+	return &API{
+		healthReceipts:    newHealthJournal(filepath.Join(filepath.Dir(db.Path()), "health-receipts")),
+		pageEventsChanged: make(chan struct{}, 1), wakeChanged: make(chan struct{}, 1),
+		db: db, routes: allowed, client: client, bundle: b, now: time.Now,
+	}, nil
 }
 
 // Mint is called only from the private local socket. Restart discards any OTP.

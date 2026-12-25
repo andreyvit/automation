@@ -205,6 +205,27 @@ private struct HealthUploadACK: Decodable {
     let stored: Bool?
 }
 
+/// One ID covers all days and follow-up passes in a single sync invocation.
+public struct HealthUploadContext: Sendable {
+    public enum Trigger: String, Codable, Sendable {
+        case launch, hk_observer, bg_refresh, foreground, manual_settings, onboarding_complete
+        case protected_data_unlocked, follow_up, other
+    }
+    public enum State: String, Sendable { case foreground, background }
+
+    public let build: UInt32
+    public let syncID: UUID
+    public let trigger: Trigger
+    public let state: State
+
+    public init(build: UInt32, syncID: UUID, trigger: Trigger, state: State) {
+        self.build = build
+        self.syncID = syncID
+        self.trigger = trigger
+        self.state = state
+    }
+}
+
 // MARK: - SkirosAPIClient
 
 /// HTTP client for Automation Mobile ↔ Automation Server (`docs/mobile-server-contract.md`).
@@ -592,15 +613,17 @@ public struct SkirosAPIClient: Sendable {
     /// or truncated responses never register as false success or silent convergence.
     public func uploadHealthDay(
         day: HealthCalendarDay,
-        payload: HealthDayDocument
+        payload: HealthDayDocument,
+        context: HealthUploadContext? = nil
     ) async throws -> HealthDayUploadResult {
-        try await uploadHealthDay(day: day.isoString, payload: payload)
+        try await uploadHealthDay(day: day.isoString, payload: payload, context: context)
     }
 
     /// Uploads a daily Health snapshot (`PUT /v1/health/days/{YYYY-MM-DD}`).
     public func uploadHealthDay(
         day: String,
-        payload: HealthDayDocument
+        payload: HealthDayDocument,
+        context: HealthUploadContext? = nil
     ) async throws -> HealthDayUploadResult {
         try requireBearerToken()
 
@@ -619,11 +642,15 @@ public struct SkirosAPIClient: Sendable {
         let url = try endpointURL(path: "/v1/health/days/\(validatedDay.isoString)")
         let body = try HealthDayExporter.encodeJSON(payload)
 
+        var headers = try authJSONHeaders()
+        if let context, context.build > 0 {
+            headers["X-Health-Sync"] = "\(context.build):\(context.syncID.uuidString):\(context.trigger.rawValue):\(context.state.rawValue)"
+        }
         let response = try await http.send(
             HTTPRequest(
                 method: "PUT",
                 url: url,
-                headers: try authJSONHeaders(),
+                headers: headers,
                 body: body
             )
         )

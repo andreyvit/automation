@@ -195,6 +195,9 @@ Possible per-device `status` values: `"accepted_by_apns"`, `"unregistered_token"
 Idempotently uploads one local calendar day's `HealthAutoExport`-compatible JSON snapshot from the iPhone.
 
 - **Auth scope:** `mobile:device`
+- **Optional cadence header** `X-Health-Sync: <build>:<sync UUID>:<trigger>:<state>`. The build is a positive UInt32. One random UUID covers all days and follow-up passes in one sync invocation. The trigger is one of `hk_observer`, `bg_refresh`, `protected_data_unlocked`, `foreground`, `manual_settings`, `onboarding_complete`, `follow_up`, `launch` or `other`. State is `background` or `foreground` at pass start. The phone counts inactive as foreground.
+- **Private receipts.** After authentication, the server records only these four fields, UTC receipt time and outcome (`stored`, a conflict code, `invalid_health_day`, `revoked` or `storage_error`). Missing, repeated or invalid headers produce no receipt. Journal failure never changes the upload result. No separate requests or offline event forwarding. This header stays out of the day document.
+- **Retention.** Beside the server database, `health-receipts/<installation UUID>/` holds up to 512 files per installation (directory 0700, files 0600). Receipts expire after 72 hours. Startup removes expired receipts and resumes expiry timers. Count distinct sync IDs per installation, since a single wake can send several days. Client-reported trigger and state describe the pass, without proving what woke the process.
 - **Path parameter:**
   - `YYYY-MM-DD`: strict ISO calendar date (`^\d{4}-\d{2}-\d{2}$`). Returns `422` if invalid.
 - **Request body:**

@@ -124,10 +124,16 @@ func (a *API) putHealthDay(w http.ResponseWriter, r *http.Request) {
 	if id == "" {
 		return
 	}
+	receipt, ok := parseHealthReceipt(r.Header, a.now())
+	if ok {
+		defer func() { a.healthReceipts.record(id, receipt) }()
+	}
+	receipt.Outcome = "storage_error"
 	day := r.PathValue("day")
 	var d healthDay
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<20))
 	if err != nil || json.Unmarshal(raw, &d) != nil || !d.valid(day) {
+		receipt.Outcome = "invalid_health_day"
 		fail(w, 422, "invalid_health_day")
 		return
 	}
@@ -137,6 +143,7 @@ func (a *API) putHealthDay(w http.ResponseWriter, r *http.Request) {
 	a.healthMu.Lock()
 	defer a.healthMu.Unlock()
 	if !a.stillEnrolled(r, id) {
+		receipt.Outcome = "revoked"
 		fail(w, 401, "invalid_token")
 		return
 	}
@@ -148,6 +155,7 @@ func (a *API) putHealthDay(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if code := d.merge(old); code != "" {
+			receipt.Outcome = code
 			reply(w, 409, map[string]any{"error": map[string]any{"code": code, "message": "Snapshot conflicts with stored day.", "currentExportedAt": old.ExportedAt, "currentDayComplete": *old.Complete}})
 			return
 		}
@@ -169,6 +177,7 @@ func (a *API) putHealthDay(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, "storage_error")
 		return
 	}
+	receipt.Outcome = "stored"
 	reply(w, 200, map[string]any{"day": day, "exportedAt": d.ExportedAt, "dayComplete": *d.Complete, "metricsCount": len(d.Data.Metrics), "stored": true})
 }
 

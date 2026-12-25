@@ -23,10 +23,7 @@ struct HealthRefreshGate {
 }
 
 struct HealthSyncTiming: Codable {
-    enum Trigger: String, Codable {
-        case launch, hk_observer, bg_refresh, foreground, manual_settings, onboarding_complete
-        case protected_data_unlocked, follow_up, other
-    }
+    typealias Trigger = HealthUploadContext.Trigger
     enum Outcome: String, Codable {
         case started, joined, uploadedToday, completed, failed, locked, expired, unavailable
         case deliveryFailed, scheduleFailed
@@ -565,6 +562,7 @@ final class HealthSyncManager {
         bearerToken: String,
         namespace: String
     ) async -> Bool {
+        let syncID = UUID()
         var overallSuccess = true
         var currentReason = initialReason
         var passCount = 0
@@ -581,7 +579,11 @@ final class HealthSyncManager {
             unlockRetry.beginPass()
             record(currentReason, .started)
             let passResult = await performSingleSyncPass(
-                reason: currentReason,
+                context: HealthUploadContext(
+                    build: UInt32(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 0,
+                    syncID: syncID, trigger: currentReason,
+                    state: UIApplication.shared.applicationState == .background ? .background : .foreground
+                ),
                 expectedGeneration: expectedGeneration,
                 client: client,
                 baseURL: baseURL,
@@ -617,7 +619,7 @@ final class HealthSyncManager {
     }
 
     private func performSingleSyncPass(
-        reason: HealthSyncTiming.Trigger,
+        context: HealthUploadContext,
         expectedGeneration: UInt64,
         client: SkirosAPIClient,
         baseURL: URL,
@@ -721,7 +723,7 @@ final class HealthSyncManager {
                         allSucceeded = false
                         break dayLoop
                     }
-                    let uploadResult = try await client.uploadHealthDay(day: day, payload: mergedDocument)
+                    let uploadResult = try await client.uploadHealthDay(day: day, payload: mergedDocument, context: context)
                     // Recheck generation immediately AFTER network upload BEFORE persisting any ACK/watermark.
                     guard configGeneration == expectedGeneration else {
                         allSucceeded = false
@@ -738,7 +740,7 @@ final class HealthSyncManager {
                             now: now,
                             timeZone: timeZone
                         )
-                        if day == today { record(reason, .uploadedToday) }
+                        if day == today { record(context.trigger, .uploadedToday) }
                         saveCachedDocument(mergedDocument, for: day, namespace: namespace)
                         pruneCachedDocuments(keeping: Set(syncState.uploadedDays.keys), namespace: namespace)
                         lastExportDate = syncState.lastExportDate
