@@ -92,13 +92,13 @@ The phone keeps the last 64 timing events locally to distinguish missed wakeups 
 
 - **Input.** Use only the phone in the private pin file. Never pick one by scanning uploads. Another phone needs a deliberate change.
 - **Rows.** Add completed days from 17 December 2026 onward, one row per day in the old LifeBase format. Skip a missing or partial day and add it once a complete export arrives. Existing LifeBase rows stay as they are. A later correction may replace a row this job wrote.
-- **Schedule.** Run daily at 10:00 Asia/Tbilisi and after a missed run. "Yesterday" follows the phone's time zone. Commit only when a row changes. Routine runs use no LLM.
+- **Schedule.** Run daily at 10:00 Asia/Tbilisi and after a missed run. "Yesterday" follows the phone's time zone. Commit only when a row or raw file changes. Routine runs use no LLM.
 - **Files.** Change only `Logs/HealthLog-YYYY-MM.md` and the raw exports described below. Any other path, a deletion or a shorter log stops the run before a commit.
 - **Git.** Work in a private clone that only this job uses, never in `/root/me`. Never force a push. If someone pushes first, fetch and generate again, up to five times.
 - **Human edits.** If a person changed, duplicated or removed a row this job wrote, publish nothing and report `conflict`. Restore the row, or have an agent remove that date from `days` in `ownership/owned.json` to leave the row to people. An edited or deleted raw export is also a conflict. Restore it. A raw file this job did not write is kept only if it matches the phone's export.
 - **Interrupted runs.** Record the pushed commit before pushing. The next run confirms ownership against that exact commit before it generates anything, so later human edits are never claimed as generated.
 
-**Raw Health archive · direct user approval via relay, 25 Dec 2026. Implemented in source. Not live. Rollout waits for an independent review.** Andrey approved keeping the raw completed Automation exports in the private `me` repository. The same daily run and commit add `Archive/Health/YYYY/HealthAutoExport-YYYY-MM-DD.json`.
+**Raw Health archive · direct user approval via relay, 25 Dec 2026. Live since 25 Dec 2026 at 16:31 Tbilisi time, after an independent review.** Andrey approved keeping the raw completed Automation exports in the private `me` repository. The same daily run and commit add `Archive/Health/YYYY/HealthAutoExport-YYYY-MM-DD.json`. The first run added 17–24 December in one commit and changed no HealthLog row. All eight files on GitHub matched the phone's uploads byte for byte. A second run changed nothing.
 
 - **Exact copies.** Store the bytes the selected phone uploaded, from 17 December 2026 onward. Check them against the object Git will store. Never archive a partial day or anything from the old exporter.
 - **One version per run.** Copy the uploads to a private folder first. An upload during the run waits for the next one.
