@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 // MARK: - Clock & Injectable Protocols
 
@@ -3563,6 +3564,8 @@ public actor VoiceSessionEngine {
     private var photoTask: Task<Void, Never>?
     private var photoWake: Task<Void, Never>?
     private var photoAuthPaused = false
+    private var photoPathMonitor: NWPathMonitor?
+    private var photoPathGeneration = 0
     private var photoRevision = 0
     private var photoEdits = Set<String>()
     private var reviewedPhotos = Set<String>()
@@ -3611,7 +3614,35 @@ public actor VoiceSessionEngine {
         } catch { await reportPhotoError("Couldn’t update the saved photo. Try again.") }
     }
 
+    // An offline phone can stay that way for hours. Wait for a path event
+    // instead of consuming the retry budget while the network is down.
+    private func watchPhotoConnection() {
+        guard photoPathMonitor == nil else { return }
+        let monitor = NWPathMonitor()
+        photoPathMonitor = monitor
+        let generation = photoPathGeneration
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard path.status == .satisfied else { return }
+            Task { await self?.photoConnectionAvailable(generation: generation) }
+        }
+        monitor.start(queue: DispatchQueue(label: "mobile.photo.connection"))
+    }
+
+    private func photoConnectionAvailable(generation: Int) {
+        guard generation == photoPathGeneration else { return }
+        stopPhotoConnectionWatch()
+        // Keep the jitter delay if a path exists but this server isn't reachable.
+        resumePhotos()
+    }
+
+    private func stopPhotoConnectionWatch() {
+        photoPathGeneration &+= 1
+        photoPathMonitor?.cancel()
+        photoPathMonitor = nil
+    }
+
     private func stopPhotos() {
+        stopPhotoConnectionWatch()
         photoTask?.cancel()
         photoTask = nil
         photoWake?.cancel()
@@ -3620,7 +3651,10 @@ public actor VoiceSessionEngine {
 
     public func resumePhotos(reconnected: Bool = false) {
         guard hasStartedT3Observer, photoScope != nil else { return }
-        if reconnected { photoBackoff.removeAll() }
+        if reconnected {
+            stopPhotoConnectionWatch()
+            photoBackoff.removeAll()
+        }
         photoRevision += 1
         photoWake?.cancel()
         photoWake = nil
@@ -3644,6 +3678,7 @@ public actor VoiceSessionEngine {
                 var seen = Set<String>()
                 var wake: Date?
                 var changed = false
+                var waitingForPath = false
                 for item in items where seen.insert(item.botID).inserted {
                     let id = item.messageID
                     guard !photoEdits.contains(id), let bot = bots.first(where: { $0.id == item.botID }) else { continue }
@@ -3656,6 +3691,9 @@ public actor VoiceSessionEngine {
                         try await photoOutbox.setFailed(true, for: item)
                         await reportPhotoError("A saved photo needs review before sending.")
                     } else if photoAuthPaused {
+                        continue
+                    } else if photoPathMonitor != nil {
+                        waitingForPath = true
                         continue
                     } else if let deadline = [photoBackoff[id], item.retryAfter].compactMap({ $0 }).max(), deadline > clock.now {
                         wake = min(wake ?? deadline, deadline)
@@ -3677,6 +3715,7 @@ public actor VoiceSessionEngine {
                     break
                 }
                 if changed { continue }
+                if !waitingForPath, photoPathMonitor != nil { stopPhotoConnectionWatch() }
                 if let wake {
                     let delay = wake.timeIntervalSince(clock.now)
                     photoWake = Task { [weak self, clock] in
@@ -3739,8 +3778,9 @@ public actor VoiceSessionEngine {
             ?? (code.map(network.contains) ?? (error is DecodingError || error is CancellationError))
         let id = item.messageID
         let attempt = photoAttempts[id, default: 0]
+        if let deadline = http?.retryAfter { try await photoOutbox.setRetryAfter(deadline, for: item) }
         if transient, attempt < 5 {
-            if let deadline = http?.retryAfter { try await photoOutbox.setRetryAfter(deadline, for: item) }
+            if code == .notConnectedToInternet { watchPhotoConnection() }
             photoAttempts[id] = attempt + 1
             photoBackoff[id] = clock.now.addingTimeInterval(pow(2, Double(attempt)) * Double.random(in: 1...1.5))
         } else {

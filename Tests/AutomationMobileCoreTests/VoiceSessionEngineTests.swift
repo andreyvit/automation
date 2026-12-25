@@ -464,6 +464,7 @@ private actor FakeT3Transport: T3VoiceTransport, BotLiveHistorySource {
     var shouldFailDispatch = false
     var photoFailure: (any Error)?
     func failPhotoOnce(_ error: any Error) { photoFailure = error }
+    var consumedPhotoFailure: Bool { photoFailure == nil }
     var shouldFailReconnect = false
     var shouldFailSubscribe = false
     var shouldFailSync = false
@@ -953,7 +954,7 @@ final class VoiceSessionEngineTests: XCTestCase {
         await h.transport.snapshot(rows, fresh: ["a", "b", "c", "d", "e", "f", "g"])
         for _ in 0..<6 {
             await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
-            await h.clock.advance(by: 0.2)
+            await h.clock.advance(by: 0.12)
         }
         await h.clock.waitUntil { await h.engine.currentState().phase == .idle }
         let calls = await h.tts.calls
@@ -5021,6 +5022,21 @@ extension VoiceSessionEngineTests {
         await h.clock.waitUntil { await h.transport.dispatched.count == 1 }
         let sent = await h.transport.dispatched
         XCTAssertNotEqual(sent.first?.commandId, old.commandID)
+    }
+
+    func testPhotoOfflineResumesOriginalItemOnReconnect() async throws {
+        let store = photoStore()
+        let h = await EngineHarness.make(outbox: store)
+        defer { Task { await h.engine.shutdown() } }
+        await h.transport.failPhotoOnce(URLError(.notConnectedToInternet))
+        try await h.engine.sendPhoto(jpeg: Data([1, 2, 3]), botID: EngineHarness.chiefBot.id, routeID: "RouteA")
+        await h.clock.waitUntil { await h.transport.consumedPhotoFailure }
+        await h.clock.waitUntil { await h.engine.currentState().photoStatuses.values.contains(.pending) }
+        let saved = try await store.items(scope: "test")
+        await h.transport.emit(.reconnected)
+        await h.clock.waitUntil { await h.transport.dispatched.count == 1 }
+        let sent = await h.transport.dispatched
+        XCTAssertEqual(sent.first?.messageId, saved.first?.messageID)
     }
 
     func testPhotoRetryAfterSurvivesReconnect() async throws {
