@@ -786,8 +786,6 @@ public struct SkirosAPIClient: Sendable {
             return "Server config contains a duplicate thread ID."
         case .invalidBotField:
             return "Server config contains an invalid bot profile."
-        case .invalidMaxWords:
-            return "Server config contains an invalid maxWords value."
         case .invalidPairingInput:
             return "Server config contains invalid pairing data."
         }

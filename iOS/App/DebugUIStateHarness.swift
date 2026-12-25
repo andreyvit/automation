@@ -147,8 +147,7 @@ enum DebugUIStateHarness {
             skirosToken: "tok_synthetic_preview",
             elevenLabsKey: "el_synthetic_preview",
             jevKey: "jev_synthetic_preview",
-            bots: syntheticBots,
-            maxWords: 80
+            bots: syntheticBots
         )
     }
 

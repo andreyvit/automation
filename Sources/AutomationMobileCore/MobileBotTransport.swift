@@ -286,7 +286,15 @@ extension MobileBotTransport {
     // Consume complete leading blocks only. XML in the transcript belongs to the user.
     private static func historyUserText(_ text: String) -> String {
         var body = text[...]
-        for tags in [["mobile_voice", "voice_mode"], ["voice_context"]] {
+        let header = #/\$mobile-voice-message [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}[+-][0-9]{2}:[0-9]{2}(\r\n|\n){2}/#
+        let tagsToStrip: [[String]]
+        if let match = body.prefixMatch(of: header) {
+            body = body[match.range.upperBound...]
+            tagsToStrip = [["voice_context"]]
+        } else {
+            tagsToStrip = [["mobile_voice", "voice_mode"], ["voice_context"]]
+        }
+        for tags in tagsToStrip {
             let start = body.drop(while: { $0.isWhitespace })
             guard let tag = tags.first(where: { start.hasPrefix("<\($0)>") }),
                   let end = start.range(of: "</\(tag)>") else { continue }

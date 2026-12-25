@@ -3,7 +3,7 @@ import XCTest
 @testable import AutomationMobileCore
 
 final class MobileConfigTests: XCTestCase {
-    func testSetupBundleDecodingDefaultsMaxWordsTo80() throws {
+    func testSetupBundleDecoding() throws {
         let json = """
         {
           "t3BaseURL": "https://example-host.ts.net",
@@ -37,14 +37,13 @@ final class MobileConfigTests: XCTestCase {
         """
 
         let bundle = try SetupBundle.decodeJSON(json)
-        XCTAssertEqual(bundle.maxWords, 80)
         XCTAssertEqual(bundle.t3OriginURL?.absoluteString, "https://example-host.ts.net")
         XCTAssertEqual(bundle.pinnedBots.map(\.id), ["chief"])
         XCTAssertEqual(bundle.overflowBots.map(\.id), ["coach"])
         XCTAssertEqual(bundle.bots[1].turnPolicy, .patient)
     }
 
-    func testSetupBundleValidationErrors() {
+    func testSetupBundleValidationErrors() throws {
         let missingBotsJSON = """
         {
           "t3BaseURL": "https://example-host.ts.net",
@@ -68,7 +67,7 @@ final class MobileConfigTests: XCTestCase {
             XCTAssertEqual(error as? MobileConfigError, .duplicateBotID("dup"))
         }
 
-        let badMaxWordsJSON = """
+        let legacyJSON = """
         {
           "t3BaseURL": "https://example-host.ts.net",
           "maxWords": 0,
@@ -77,9 +76,9 @@ final class MobileConfigTests: XCTestCase {
           ]
         }
         """
-        XCTAssertThrowsError(try SetupBundle.decodeJSON(badMaxWordsJSON)) { error in
-            XCTAssertEqual(error as? MobileConfigError, .invalidMaxWords(0))
-        }
+
+        let legacy = try SetupBundle.decodeJSON(legacyJSON)
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(legacy), as: UTF8.self).contains("maxWords"))
 
         let slashBotIDJSON = """
         {

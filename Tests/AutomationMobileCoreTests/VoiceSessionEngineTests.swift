@@ -1217,7 +1217,7 @@ final class VoiceSessionEngineTests: XCTestCase {
     }
 
     /// Scenario 1: Happy turn — ready earcon -> draft builds across Scribe auto-commit ->
-    /// tap sends with <mobile_voice> -> sent earcon -> reply arrives ->
+    /// tap sends with voice header -> sent earcon -> reply arrives ->
     /// pre-speech beep >= 120 ms before TTS -> auto-listen!
     func testScenario1_HappyTurnWithAutoCommitPreSpeechBeepAndAutoListen() async throws {
         let h = await EngineHarness.make()
@@ -1255,14 +1255,14 @@ final class VoiceSessionEngineTests: XCTestCase {
         XCTAssertEqual(stateDrafting.phase, .listening(hasDraft: true))
         XCTAssertEqual(stateDrafting.liveDraftText, "Check my afternoon calendar and tell me when I am free")
 
-        // Tap orb sends wrapped <mobile_voice> turn
+        // Tap orb sends wrapped voice turn
         await h.engine.tapOrb()
         await h.clock.settleTasks()
 
         let dispatched = await h.transport.dispatched
         XCTAssertEqual(dispatched.count, 1)
         XCTAssertEqual(dispatched[0].threadId, EngineHarness.chiefBot.threadId)
-        XCTAssertTrue(dispatched[0].text.contains("<mobile_voice>"))
+        XCTAssertTrue(dispatched[0].text.hasPrefix("$mobile-voice-message "))
         XCTAssertTrue(dispatched[0].text.hasSuffix("Check my afternoon calendar and tell me when I am free"))
 
         let stateWorking = await h.engine.currentState()
@@ -4255,7 +4255,6 @@ final class VoiceSessionEngineTests: XCTestCase {
         let h2 = await EngineHarness.make()
         defer { Task { await h2.engine.shutdown() } }
         await h2.engine.restorePreservedBotStates(exported)
-        await h2.engine.updateMaxWords(237)
         await h2.engine.tapOrb() // idle with draft -> starts listening preserving draft
         await h2.clock.settleTasks()
         await h2.engine.tapOrb() // sends existing draft using restored pendingDispatch IDs

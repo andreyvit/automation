@@ -426,7 +426,6 @@ public struct VoiceTimingConfig: Sendable, Equatable {
     public var finalCommitTimeout: TimeInterval
     public var maxScribeReconnectAttempts: Int
     public var t3ReconnectBackoffSeconds: [TimeInterval]
-    public var maxWords: Int
     public var hostDisplayName: String
 
     public init(
@@ -441,7 +440,6 @@ public struct VoiceTimingConfig: Sendable, Equatable {
         finalCommitTimeout: TimeInterval = 0.5,
         maxScribeReconnectAttempts: Int = 2,
         t3ReconnectBackoffSeconds: [TimeInterval] = [1.0, 2.0, 4.0],
-        maxWords: Int = SetupBundle.defaultMaxWords,
         hostDisplayName: String = "Host"
     ) {
         self.preSpeechBeepLeadTime = preSpeechBeepLeadTime
@@ -455,7 +453,6 @@ public struct VoiceTimingConfig: Sendable, Equatable {
         self.finalCommitTimeout = finalCommitTimeout
         self.maxScribeReconnectAttempts = max(0, maxScribeReconnectAttempts)
         self.t3ReconnectBackoffSeconds = t3ReconnectBackoffSeconds
-        self.maxWords = maxWords
         let trimmedHost = hostDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
         self.hostDisplayName = trimmedHost.isEmpty ? "Host" : trimmedHost
     }
@@ -718,7 +715,7 @@ public actor VoiceSessionEngine {
     private let gatekeeper: any TurnEndGatekeeper
     private let playbackClassifier: (any PlaybackIntentClassifier)?
 
-    private var config: VoiceTimingConfig
+    private let config: VoiceTimingConfig
     private var bots: [BotProfile]
     private var actionButtonDefaultBotId: String?
     private var foreground = true
@@ -1216,10 +1213,6 @@ public actor VoiceSessionEngine {
         if restoredAny {
             publishState()
         }
-    }
-
-    public func updateMaxWords(_ maxWords: Int) {
-        config.maxWords = max(1, maxWords)
     }
 
     public func updateBots(_ newBots: [BotProfile]) async {
@@ -3513,7 +3506,7 @@ public actor VoiceSessionEngine {
                 commandId: "cmd-\(UUID().uuidString.lowercased())",
                 messageId: messageId,
                 text: draftText,
-                wrappedText: VoicePromptBuilder.wrapUserMessage(prefix + draftText, maxWords: config.maxWords),
+                wrappedText: VoicePromptBuilder.wrapUserMessage(prefix + draftText),
                 expectedRevision: currentState.draft.revision,
                 committedSegmentCount: currentState.draft.committedSegments.count,
                 inFlight: true

@@ -50,6 +50,10 @@ private final class BotProtocol: URLProtocol, @unchecked Sendable {
             let texts = [
                 VoicePromptBuilder.wrapUserMessage(context + "First"),
                 context + "Second",
+                "<mobile_voice>\n$mobile-voice-message\n2026-12-25T10:00+04:00\nmaxWords=80\n</mobile_voice>\n\n" + context + "Legacy",
+                "$mobile-voice-message 2026-12-25T10:00-03:30\r\n\r\n  Indented",
+                "$mobile-voice-message example\n\nKeep",
+                VoicePromptBuilder.wrapUserMessage("<mobile_voice>quoted</mobile_voice>"),
                 "  <voice_mode>Legacy <screen_only>text</screen_only></voice_mode>\r\n\r\nThird",
                 "Explain <voice_context>quoted</voice_context> and <mobile_voice>x</mobile_voice>",
                 "<voice_context>unfinished",
@@ -167,7 +171,8 @@ final class MobileBotTransportTests: XCTestCase {
         let client = MobileBotTransport(origin: URL(string: "https://example.test")!, token: "fixture", configuration: config)
         let history = try await client.history(botId: "history")
         XCTAssertEqual(history.map(\.fullText), [
-            "First", "Second", "Third",
+            "First", "Second", "Legacy", "  Indented", "$mobile-voice-message example\n\nKeep",
+            "<mobile_voice>quoted</mobile_voice>", "Third",
             "Explain <voice_context>quoted</voice_context> and <mobile_voice>x</mobile_voice>",
             "<voice_context>unfinished", "Fourth\n\n<voice_mode>quoted</voice_mode>"
         ])

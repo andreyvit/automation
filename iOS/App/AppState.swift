@@ -63,7 +63,6 @@ final class AppState {
     private enum DefaultsKey {
         static let onboardingCompleted = "mobile.onboardingCompleted"
         static let selectedBotId = "mobile.selectedBotId"
-        static let maxWords = "mobile.maxWords"
         static let keepScreenOnWhileCharging = "mobile.keepScreenOnWhileCharging"
         static let voiceBargeInEnabled = "mobile.voiceBargeInEnabled"
         static let lastConfigSyncDate = "mobile.lastConfigSyncDate"
@@ -113,14 +112,6 @@ final class AppState {
     private var voiceEngineRebuildGeneration: UInt64 = 0
     private var pendingVoiceEngineRebuild: Bool = false
     private var installedVoiceEngineBundle: SetupBundle?
-
-    var maxWords: Int {
-        didSet {
-            UserDefaults.standard.set(maxWords, forKey: DefaultsKey.maxWords)
-            let updated = maxWords
-            Task { await voiceEngine?.updateMaxWords(updated) }
-        }
-    }
 
     var keepScreenOnWhileCharging: Bool {
         didSet {
@@ -224,8 +215,6 @@ final class AppState {
         let savedCompleted = defaults.bool(forKey: DefaultsKey.onboardingCompleted)
         self.onboardingCompleted = savedCompleted && storedBundle != nil
 
-        let savedMaxWords = defaults.integer(forKey: DefaultsKey.maxWords)
-        self.maxWords = savedMaxWords > 0 ? savedMaxWords : (storedBundle?.maxWords ?? SetupBundle.defaultMaxWords)
         self.keepScreenOnWhileCharging = defaults.bool(forKey: DefaultsKey.keepScreenOnWhileCharging)
 
         let savedBotId = defaults.string(forKey: DefaultsKey.selectedBotId)
@@ -264,7 +253,6 @@ final class AppState {
         self.activeRouteDescription = "Phone Speaker"
         self.voiceBargeInEnabled = true
         self.onboardingCompleted = true
-        self.maxWords = SetupBundle.defaultMaxWords
         self.keepScreenOnWhileCharging = true
         self.voiceState = VoiceUIState.empty()
         self.isDebugFixtureMode = debugFixturePlaceholder
@@ -363,7 +351,6 @@ final class AppState {
         case .faster: setVoiceSpeed(currentSpeed + 1)
         case .slower: setVoiceSpeed(currentSpeed - 1)
         case .speed(let value): setVoiceSpeed(value)
-        case .length(let value): maxWords = value
         case .interrupt(let enabled): setVoiceBargeInEnabled(enabled)
         case .screen(let enabled): keepScreenOnWhileCharging = enabled
         case .output(let preference): selectAudioRoute(preference)
@@ -676,7 +663,6 @@ final class AppState {
         try keychain.saveSetupBundle(bundle)
         keychainError = nil
         setupBundle = bundle
-        maxWords = bundle.maxWords
 
         if let completedPending = completedPendingEnrollment,
            pendingEnrolledCredentials == completedPending {
@@ -930,7 +916,6 @@ final class AppState {
             initialBotId: selectedBotId,
             draftStore: VoiceDraftStore(server: skirosURL.absoluteString, installation: pushRegistrationManager.installationID),
             actionButtonDefaultBotId: bundle.pinnedBots.first?.id ?? bundle.bots.first?.id,
-            config: VoiceTimingConfig(maxWords: maxWords),
             scribeFactory: scribeFactory,
             transport: client,
             ttsClient: ttsClient,

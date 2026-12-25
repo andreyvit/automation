@@ -121,7 +121,6 @@ final class MobileEnrollmentTests: XCTestCase {
           \(tokenField)
           "elevenLabsKey": "synthetic-elevenlabs-key",
           "jevKey": "synthetic-jev-key",
-          "maxWords": 80,
           "bots": [
             {
               "id": "planner",
@@ -771,7 +770,6 @@ final class MobileEnrollmentTests: XCTestCase {
           "skirosToken": "\(syntheticToken)",
           "elevenLabsKey": "synthetic-elevenlabs-key",
           "jevKey": "synthetic-jev-key",
-          "maxWords": 80,
           "bots": []
         }
         """

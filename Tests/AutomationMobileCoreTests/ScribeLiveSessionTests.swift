@@ -237,34 +237,21 @@ final class ScribeLiveSessionTests: XCTestCase {
         await session.stop()
     }
 
-    func testVoicePromptBuilderWrapsMessageWithConfigurableMaxWords() {
-        let body = "<voice_context>Interrupted</voice_context>\nMove lunch to Friday"
-        let wrapped = VoicePromptBuilder.wrapUserMessage(body, maxWords: 60,
+    func testVoicePromptBuilderPreservesContextAndWhitespace() {
+        let body = "<voice_context>Interrupted</voice_context>\nMove lunch to Friday  \n"
+        let wrapped = VoicePromptBuilder.wrapUserMessage(body,
             now: Date(timeIntervalSince1970: 0), timeZone: TimeZone(identifier: "Asia/Tbilisi")!)
-        XCTAssertEqual(wrapped, """
-        <mobile_voice>
-        $mobile-voice-message
-        1970-01-01T04:00+04:00
-        maxWords=60
-        </mobile_voice>
-
-        \(body)
-        """)
+        XCTAssertEqual(wrapped, "$mobile-voice-message 1970-01-01T04:00+04:00\n\n\(body)")
     }
 
-    func testVoicePromptDefaultsAndMinutePrecision() {
+    func testVoicePromptOffsetsAndMinutePrecision() {
         let now = Date(timeIntervalSince1970: 59)
         let utc = TimeZone(secondsFromGMT: 0)!
-        XCTAssertEqual(VoicePromptBuilder.wrapUserMessage("", now: now, timeZone: utc), """
-        <mobile_voice>
-        $mobile-voice-message
-        1970-01-01T00:00+00:00
-        maxWords=80
-        </mobile_voice>
-        """)
-        let wrapped = VoicePromptBuilder.wrapUserMessage("Hello", maxWords: 0, now: now,
+        XCTAssertEqual(VoicePromptBuilder.wrapUserMessage("", now: now, timeZone: utc),
+                       "$mobile-voice-message 1970-01-01T00:00+00:00\n\n")
+        let wrapped = VoicePromptBuilder.wrapUserMessage("Hello", now: now,
             timeZone: TimeZone(secondsFromGMT: -12600)!)
-        XCTAssertTrue(wrapped.contains("1969-12-31T20:30-03:30\nmaxWords=1\n"))
+        XCTAssertEqual(wrapped, "$mobile-voice-message 1969-12-31T20:30-03:30\n\nHello")
     }
 
     func testAudioDroppedWhileIdleOrAfterUnexpectedDisconnect() async throws {
