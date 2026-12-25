@@ -612,6 +612,8 @@ enum MeetingWindowTitlePicker {
         "zoom workplace",
         "zoom.us",
         "zoom cloud meetings",
+        "zoom share statusbar window",
+        "zoom client healthcheck",
         "zoom workplace - free account",
         "zoom workplace - pro account",
         "zoom workplace - licensed",
@@ -679,6 +681,7 @@ enum MeetingWindowTitlePicker {
         "zoom apps",
         "zoom settings",
         "zoom preferences",
+        "zoom share statusbar",
     ]
 
     private static let meetingKeywords: [String] = [
@@ -813,7 +816,10 @@ final class MeetingMonitor {
 
     private var workspaceObservers: [NSObjectProtocol] = []
     private var processListListener: AudioObjectPropertyListenerBlock?
+    private var devicesListListener: AudioObjectPropertyListenerBlock?
+    private var serviceRestartedListener: AudioObjectPropertyListenerBlock?
     private var processListeners: [AudioObjectID: [AudioObjectPropertySelector: AudioObjectPropertyListenerBlock]] = [:]
+    private var inputDeviceListeners: [AudioObjectID: AudioObjectPropertyListenerBlock] = [:]
 
     convenience init() {
         self.init(
@@ -1115,6 +1121,47 @@ final class MeetingMonitor {
 
     private func installCoreAudioListenersLocked() {
         guard #available(macOS 14.2, *) else { return }
+        // 1. Hardware device list changes (plug/unplug AirPods, USB mics, Studio Display).
+        var devicesAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let devicesBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self, self.isRunning else { return }
+            self.refreshInputDeviceListenersLocked()
+            self.evaluateLocked()
+        }
+        if AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &devicesAddr,
+            queue,
+            devicesBlock
+        ) == noErr {
+            devicesListListener = devicesBlock
+        }
+
+        // 2. coreaudiod restart recovery: reinstall all listeners automatically.
+        var restartAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyServiceRestarted,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let restartBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self, self.isRunning else { return }
+            self.reinstallCoreAudioListenersLocked()
+            self.evaluateLocked()
+        }
+        if AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &restartAddr,
+            queue,
+            restartBlock
+        ) == noErr {
+            serviceRestartedListener = restartBlock
+        }
+
+        // 3. Process object list changes (new audio clients appearing/disappearing).
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyProcessObjectList,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -1136,7 +1183,41 @@ final class MeetingMonitor {
         } else {
             log.warning("Failed to subscribe to Core Audio process list: \(status)")
         }
+
+        // 4. Per-input-device DeviceIsRunningSomewhere listeners (fires reliably on macOS 14-26
+        // whenever any app opens/closes any microphone, unlike kAudioProcessPropertyIsRunningInput).
+        refreshInputDeviceListenersLocked()
         refreshAudioProcessListenersLocked()
+    }
+
+    private func refreshInputDeviceListenersLocked() {
+        let currentDevices = Self.readInputAudioDeviceIDs()
+        let currentSet = Set(currentDevices)
+
+        for (deviceID, block) in inputDeviceListeners where !currentSet.contains(deviceID) {
+            var address = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            _ = AudioObjectRemovePropertyListenerBlock(deviceID, &address, queue, block)
+            inputDeviceListeners.removeValue(forKey: deviceID)
+        }
+
+        for deviceID in currentDevices where inputDeviceListeners[deviceID] == nil {
+            var address = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                guard let self, self.isRunning else { return }
+                self.evaluateLocked()
+            }
+            if AudioObjectAddPropertyListenerBlock(deviceID, &address, queue, block) == noErr {
+                inputDeviceListeners[deviceID] = block
+            }
+        }
     }
 
     private func refreshAudioProcessListenersLocked() {
@@ -1186,6 +1267,36 @@ final class MeetingMonitor {
 
     private func removeCoreAudioListenersLocked() {
         guard #available(macOS 14.2, *) else { return }
+        if let block = devicesListListener {
+            var address = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDevices,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            _ = AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, queue, block)
+            devicesListListener = nil
+        }
+
+        if let block = serviceRestartedListener {
+            var address = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyServiceRestarted,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            _ = AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, queue, block)
+            serviceRestartedListener = nil
+        }
+
+        for (deviceID, block) in inputDeviceListeners {
+            var address = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            _ = AudioObjectRemovePropertyListenerBlock(deviceID, &address, queue, block)
+        }
+        inputDeviceListeners.removeAll()
+
         if let block = processListListener {
             var address = AudioObjectPropertyAddress(
                 mSelector: kAudioHardwarePropertyProcessObjectList,
@@ -1253,6 +1364,50 @@ final class MeetingMonitor {
             if let ownBundle, bundleID == ownBundle { return false }
             if let pid = int32Property(objectID, selector: kAudioProcessPropertyPID), pid == ownPID { return false }
             return MeetingSignalMatcher.isCandidateAudioBundle(bundleID)
+        }
+    }
+
+    private static func readInputAudioDeviceIDs() -> [AudioObjectID] {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            0,
+            nil,
+            &dataSize
+        ) == noErr, dataSize > 0 else {
+            return []
+        }
+        let stride = MemoryLayout<AudioObjectID>.size
+        let count = Int(dataSize) / stride
+        guard count > 0 else { return [] }
+
+        var deviceIDs = [AudioObjectID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            0,
+            nil,
+            &dataSize,
+            &deviceIDs
+        ) == noErr else {
+            return []
+        }
+
+        let actualCount = min(count, Int(dataSize) / stride)
+        return deviceIDs.prefix(actualCount).filter { deviceID in
+            var streamAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyStreams,
+                mScope: kAudioDevicePropertyScopeInput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var streamSize: UInt32 = 0
+            return AudioObjectGetPropertyDataSize(deviceID, &streamAddr, 0, nil, &streamSize) == noErr && streamSize > 0
         }
     }
 

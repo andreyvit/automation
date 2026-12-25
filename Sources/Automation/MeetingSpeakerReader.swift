@@ -200,6 +200,7 @@ enum ZoomNameFilter {
         "phone audio",
         "dial-in audio muted",
         "dial-in audio unmuted",
+        "no audio connected",
         "no audio",
         "connecting to audio",
         "connecting audio",
@@ -262,6 +263,8 @@ enum ZoomNameFilter {
         "zoom workplace",
         "zoom.us",
         "zoom cloud meetings",
+        "zoom share statusbar window",
+        "zoom client healthcheck",
         "chat",
         "team chat",
         "zoom chat",
@@ -300,6 +303,7 @@ enum ZoomNameFilter {
         "zoom docs",
         "zoom settings",
         "zoom preferences",
+        "zoom share statusbar",
     ]
 
     /// Classifies whether a Zoom window title belongs to an active meeting/webinar/participants window
@@ -444,6 +448,8 @@ enum ZoomNameFilter {
             || lower == "zoom meeting"
             || lower == "zoom webinar"
             || lower == "zoom workplace"
+            || lower == "zoom share statusbar window"
+            || lower.contains("share statusbar")
             || lower == "meeting"
     }
 

@@ -8,6 +8,7 @@ final class MeetingCoordinator {
     let store: MeetingStore
     private let recorder = MeetingRecorder()
     private let monitor = MeetingMonitor()
+    private let calendarMonitor = CalendarMeetingMonitor()
     private let speakerReader = MeetingSpeakerReader()
     let t3MCP: T3MCPClient
     private let pipeline: MeetingPipeline
@@ -21,6 +22,9 @@ final class MeetingCoordinator {
     private var isStarting = false
     private var cancelPendingStart = false
     private var pendingTerminateSender: NSApplication?
+    private let calendarPromptModel = CalendarMeetingPromptModel()
+    private var calendarPromptPanel: CalendarMeetingPromptPanel?
+    private var suppressStartPromptUntil: Date?
     private var startPromptState: MeetingStartPromptStateMachine
     private let startPromptModel = MeetingStartPromptModel()
     private var startPromptPanel: MeetingStartPromptPanel?
@@ -79,6 +83,13 @@ final class MeetingCoordinator {
         }
         monitor.start()
 
+        calendarMonitor.onChange = { [weak self] upcoming in
+            Task { @MainActor [weak self] in
+                self?.handleUpcomingCalendarMeeting(upcoming)
+            }
+        }
+        calendarMonitor.start()
+
         // Recover any orphaned Live/<id>/ sessions from an abrupt crash off-main.
         Task.detached(priority: .utility) { [weak self] in
             let recovered = MeetingRecorder.recoverOrphanedLiveSessions()
@@ -95,9 +106,11 @@ final class MeetingCoordinator {
     }
 
     func stop() {
+        dismissCalendarPrompt()
         cancelStartPrompt()
         cancelStopTimersAndPrompt()
         speakerReader.stopSampling()
+        calendarMonitor.stop()
         monitor.stop()
     }
 
@@ -129,6 +142,9 @@ final class MeetingCoordinator {
         store.onConnectT3 = { [weak self] in self?.connectT3() }
         store.onRefreshT3Status = { [weak self] in self?.refreshT3Status() }
         store.onOpenRecordings = { [weak self] in self?.openRecordingsHandler() }
+        calendarPromptModel.onIgnore = { [weak self] in self?.ignoreCalendarPrompt() }
+        calendarPromptModel.onJoinAndRecord = { [weak self] in self?.joinCalendarMeeting(record: true) }
+        calendarPromptModel.onJoinWithoutRecording = { [weak self] in self?.joinCalendarMeeting(record: false) }
         startPromptModel.onIgnore = { [weak self] in self?.ignoreCurrentMeeting() }
         startPromptModel.onRecord = { [weak self] in
             guard let self else { return }
@@ -154,8 +170,14 @@ final class MeetingCoordinator {
                 stopProposalTask = nil
                 applyStopPromptAction(stopPromptState.meetingDetected())
                 if store.recordingMeeting == nil || store.recordingMeeting?.bundleIdentifier == meeting.bundleIdentifier {
-                    store.recordingMeeting = meeting
-                    attachMeetingInfoToActiveRecording(meeting)
+                    var updated = meeting
+                    if let existingTitle = store.recordingMeeting?.title,
+                       !ZoomNameFilter.isGenericMeetingTitle(existingTitle),
+                       ZoomNameFilter.isGenericMeetingTitle(meeting.title) {
+                        updated.title = existingTitle
+                    }
+                    store.recordingMeeting = updated
+                    attachMeetingInfoToActiveRecording(updated)
                 }
                 if meeting.bundleIdentifier == "us.zoom.xos", let recId = activeRecordingId {
                     startZoomSpeakerSampling(recordingId: recId, pid: meeting.pid)
@@ -163,6 +185,10 @@ final class MeetingCoordinator {
                     stopZoomSpeakerSampling()
                 }
             } else if !isStarting {
+                if let suppressUntil = suppressStartPromptUntil, now() < suppressUntil {
+                    store.ignoredMeetingKey = meeting.key
+                    suppressStartPromptUntil = nil
+                }
                 let action = startPromptState.meetingDetected(
                     meeting,
                     isRecording: false,
@@ -224,6 +250,52 @@ final class MeetingCoordinator {
             log.notice("Starting meeting recording from start prompt (trigger=\(trigger.rawValue, privacy: .public))")
             startRecording(trigger: trigger)
         }
+    }
+
+    private func handleUpcomingCalendarMeeting(_ upcoming: UpcomingCalendarMeeting?) {
+        guard let upcoming else {
+            dismissCalendarPrompt()
+            return
+        }
+        calendarPromptModel.meeting = upcoming
+        if showPromptPanel {
+            let panel = calendarPromptPanel ?? CalendarMeetingPromptPanel(model: calendarPromptModel)
+            calendarPromptPanel = panel
+            panel.showCentered()
+        }
+    }
+
+    private func dismissCalendarPrompt() {
+        calendarPromptPanel?.orderOut(nil)
+        calendarPromptModel.meeting = nil
+    }
+
+    private func ignoreCalendarPrompt() {
+        guard let meeting = calendarPromptModel.meeting else { return }
+        dismissCalendarPrompt()
+        calendarMonitor.dismiss(meetingID: meeting.id)
+        log.notice("Ignored upcoming calendar meeting: \(meeting.title, privacy: .public)")
+    }
+
+    private func joinCalendarMeeting(record: Bool) {
+        guard let meeting = calendarPromptModel.meeting else { return }
+        dismissCalendarPrompt()
+        calendarMonitor.dismiss(meetingID: meeting.id)
+        CalendarMeetingURL.open(provider: meeting.provider, url: meeting.joinURL)
+        if record {
+            if !store.isRecording && !isStarting {
+                startRecording(trigger: .manual, preferredTitle: meeting.title)
+            } else {
+                updateActiveRecordingTitle(meeting.title)
+            }
+        } else {
+            suppressStartPromptUntil = now().addingTimeInterval(90)
+            if let active = store.activeMeeting {
+                store.ignoredMeetingKey = active.key
+            }
+            cancelStartPrompt()
+        }
+        log.notice("Joined calendar meeting \(meeting.title, privacy: .public) (provider=\(meeting.provider.displayName, privacy: .public), record=\(record))")
     }
 
     private func cancelStartPrompt() {
@@ -359,7 +431,7 @@ final class MeetingCoordinator {
 
     // MARK: - Start / Stop Recording (Non-Toggle)
 
-    func startRecording(trigger: MeetingTrigger = .manual) {
+    func startRecording(trigger: MeetingTrigger = .manual, preferredTitle: String? = nil) {
         cancelStartPrompt()
         guard !store.isRecording, !isStarting else {
             log.notice("Start recording ignored: already recording or starting")
@@ -370,6 +442,7 @@ final class MeetingCoordinator {
         let startedAt = Date()
         let destination = MeetingPaths.makeRecordingFolder(startedAt: startedAt)
         let meeting = store.activeMeeting
+        let initialTitle = preferredTitle ?? meeting?.title
 
         let manifest = LiveRecordingManifest(
             id: id,
@@ -379,7 +452,7 @@ final class MeetingCoordinator {
             trigger: trigger,
             appName: meeting?.appName,
             bundleIdentifier: meeting?.bundleIdentifier,
-            meetingTitle: meeting?.title,
+            meetingTitle: initialTitle,
             speakers: []
         )
 
@@ -393,7 +466,7 @@ final class MeetingCoordinator {
                 trigger: trigger,
                 appName: meeting?.appName,
                 bundleIdentifier: meeting?.bundleIdentifier,
-                meetingTitle: meeting?.title
+                meetingTitle: initialTitle
             )
             try? MeetingStorage.writeAtomicJSON(initialMetadata, to: destination.appendingPathComponent("metadata.json"))
             do {
