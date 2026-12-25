@@ -80,9 +80,25 @@ The phone and server paths were implemented. Physical navigation and the full ra
 
 The phone keeps the last 64 timing events locally to distinguish missed wakeups from failed uploads. Each event contains only the trigger, timestamp and outcome. No Health values, metric names or error text. This change adds no permission or widget.
 
-**Upload timing · Mobile replacement check, 25 Dec 2026. Implemented in source. Deployment and device delivery unverified.** To check whether the phone uploads without opening the app, each existing day upload can carry the build, a random ID shared by one sync’s uploads, the pass trigger and whether the pass started in the background. The server privately keeps up to 512 receipts per installation for 72 hours, including server time and outcome. Count distinct sync IDs to measure cadence. A missing receipt cannot distinguish a missed wake from an offline or locked phone. Those events stay on the phone. No extra requests, Health values or metric names enter this journal.
+**Upload timing · Mobile replacement check, 25 Dec 2026. Server live 25 Dec 2026. No receipt from the phone verified yet.** To check whether the phone uploads without opening the app, each existing day upload can carry the build, a random ID shared by one sync’s uploads, the pass trigger and whether the pass started in the background. The server privately keeps up to 512 receipts per installation for 72 hours, including server time and outcome. Count distinct sync IDs to measure cadence. A missing receipt cannot distinguish a missed wake from an offline or locked phone. Those events stay on the phone. No extra requests, Health values or metric names enter this journal.
 
-**Still open.** LifeBase still used its previous writer at the last verified handoff. Check coverage, competing writers and corrections to already logged days before changing the input.
+**Daily HealthLog on Skiros · relayed decision, 25 Dec 2026. Implemented in source. Dry run only. Live pushes stay off until the old LifeBase writer is stopped.** Move the daily HealthLog batch from LifeBase to Skiros, where phone uploads already arrive. Old LifeBase never moved past two missing days in October, so the log silently stopped. The new job skips missing days and reports a stalled phone.
+
+- **Input.** Use only the phone in the private pin file. Never pick one by scanning uploads. Another phone needs a deliberate change.
+- **Rows.** Add completed days from 17 December 2026 onward, one row per day in the old LifeBase format. Skip a missing or partial day and add it once a complete export arrives. Existing LifeBase rows stay as they are. A later correction may replace a row this job wrote.
+- **Schedule.** Run daily at 10:00 Asia/Tbilisi and after a missed run. "Yesterday" follows the phone's time zone. Commit only when a row changes. Routine runs use no LLM.
+- **Files.** Change only `Logs/HealthLog-YYYY-MM.md`. Any other path, a deletion or a shorter log stops the run before a commit.
+- **Git.** Work in a private clone that only this job uses, never in `/root/me`. Never force a push. If someone pushes first, fetch and generate again, up to five times.
+- **Human edits.** If a person changed, duplicated or removed a row this job wrote, publish nothing and report `conflict`. Restore the row, or have an agent remove that date from `ownership/owned.json` to leave the row to people.
+- **Interrupted runs.** Record the pushed commit before pushing. The next run confirms ownership against that exact commit before it generates anything, so later human edits are never claimed as generated.
+
+`health_import.py` writes the rows. `health_log_sync.py` handles Git, checks and recovery. Run `scripts/install_health_log_sync.sh` from the Mac to install both on Skiros. It neither enables the timer nor turns on pushes.
+
+**Check it.** A failed run leaves `health-log.service` failed on Skiros. After live runs, `/var/lib/health-log/status.json` holds the last attempt, last success, last change and one error code. Output contains only codes and line counts. Nobody is alerted automatically. `stale_source` means the newest complete day is at least three days behind yesterday. Any available rows were still published.
+
+**Go live, in this order.** Stop the old LifeBase HealthLog writer. Run `systemctl start health-log.service` and check the dry run in its journal. Add a drop-in with `Environment=HEALTH_LOG_MODE=--push`. Start the service once and check the commit. Then run `systemctl enable --now health-log.timer`. To stop, disable the timer and remove the drop-in.
+
+**Still open.** LifeBase still used its previous writer at the last verified handoff. Filling 7 October to 16 December from the old exporter's archive is a separate decision. The old exporter has no files for 5 and 6 October.
 
 ## PHN-8 · Diagnose voice failures privately
 

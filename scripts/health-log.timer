@@ -1,0 +1,9 @@
+[Unit]
+Description=Publish completed Health days once a day
+
+[Timer]
+OnCalendar=*-*-* 10:00:00 Asia/Tbilisi
+Persistent=true
+
+[Install]
+WantedBy=timers.target

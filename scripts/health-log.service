@@ -1,0 +1,23 @@
+[Unit]
+Description=Publish completed Health days to HealthLog
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Safe by default. Going live adds a drop-in that sets --push. See PHN-7.
+Environment=HEALTH_LOG_MODE=--dry-run
+ExecStart=/usr/bin/python3 -B /usr/local/lib/health-log/health_log_sync.py $HEALTH_LOG_MODE
+TimeoutStartSec=900
+StateDirectory=health-log
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=read-only
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LimitCORE=0
