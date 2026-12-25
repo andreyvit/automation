@@ -70,7 +70,6 @@ struct VoiceScreenView: View {
     @State private var activeEnrollmentConfirmation: MobileEnrollInput?
 
     @ScaledMetric(relativeTo: .title2) private var replyFontSize: CGFloat = 24
-    @ScaledMetric(relativeTo: .body) private var userFontSize: CGFloat = 16
     @ScaledMetric(relativeTo: .headline) private var orbLabelFontSize: CGFloat = 16
     @ScaledMetric(relativeTo: .title) private var emptyTitleFontSize: CGFloat = 30
 
@@ -919,27 +918,11 @@ struct VoiceScreenView: View {
                             .padding(.top, hasActiveUrgentAlert ? 8 : 24)
                     }
 
-                    let latestUser = voiceState.liveDraftPreview.isEmpty
-                        ? voiceState.currentSessionTurns.last(where: { $0.role == .user })?.id : nil
                     ForEach(voiceState.currentSessionTurns) { turn in
                         if turn.role == .user {
-                            let sending = turn.id == voiceState.sendingMessageID
-                            let sent = turn.id == voiceState.lastAcceptedMessageID && voiceState.sendingMessageID == nil
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(turn.fullText)
-                                    .font(.system(size: turn.id == latestUser ? replyFontSize : userFontSize, weight: .regular))
-                                    .foregroundStyle(Color.white.opacity(sending ? 0.78 : turn.id == latestUser ? 1 : 0.55))
-                                    .lineSpacing(4)
-                                if sending || sent {
-                                    Label(sending ? "Sending…" : "Sent", systemImage: sending ? "clock" : "checkmark")
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.top, 4)
-                                .transition(.identity)
-                                .transaction { $0.animation = nil }
+                            DictationText(source: turn.fullText, fontSize: replyFontSize,
+                                          delivery: turn.id == voiceState.sendingMessageID ? .sending
+                                              : turn.id == voiceState.lastAcceptedMessageID ? .accepted : .history)
                                 .id(turn.id)
                         } else {
                             botReplyRow(turn)
@@ -949,14 +932,7 @@ struct VoiceScreenView: View {
 
 
                     if !voiceState.liveDraftPreview.isEmpty {
-                        Text(voiceState.liveDraftPreview)
-                            .font(.system(size: replyFontSize, weight: .regular))
-                            .foregroundStyle(Color.white)
-                            .lineSpacing(4)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.top, 4)
-                            .transition(.identity)
-                            .transaction { $0.animation = nil }
+                        DictationText(source: voiceState.liveDraftPreview, fontSize: replyFontSize, delivery: .draft)
                             .id("live-draft")
                     }
 
@@ -1042,8 +1018,6 @@ struct VoiceScreenView: View {
         return VStack(alignment: .leading, spacing: 6) {
             AssistantReplyText(source: turn.fullText) { copyConfirmation = UUID() }
                 .font(.system(size: replyFontSize))
-                .foregroundStyle(Color.white.opacity(0.96))
-                .tint(.cyan)
                 .lineSpacing(5)
                 .frame(maxWidth: .infinity, alignment: .leading)
 

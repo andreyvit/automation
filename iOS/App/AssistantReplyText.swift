@@ -58,6 +58,8 @@ struct AssistantReplyText: View {
     var body: some View {
         let reply = AssistantReply(source)
         Text(reply.text)
+            .foregroundStyle(Color(red: 0.66, green: 0.87, blue: 1))
+            .tint(.cyan)
             .environment(\.openURL, OpenURLAction { url in
                 reply.open(url, copy: copy)
             })
@@ -72,5 +74,63 @@ struct AssistantReplyText: View {
         UIPasteboard.general.string = value
         UIAccessibility.post(notification: .announcement, argument: "Copied")
         didCopy()
+    }
+}
+
+struct DictationText: View {
+    enum Delivery {
+        case draft, sending, accepted, history
+
+        var status: String {
+            switch self {
+            case .draft: "Draft"
+            case .sending: "Sending"
+            case .accepted: "Accepted by server"
+            case .history: ""
+            }
+        }
+    }
+
+    let source: String
+    let fontSize: CGFloat
+    let delivery: Delivery
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let opacity: Double = switch delivery {
+        case .draft, .history: 0
+        case .sending: 0.55
+        case .accepted: 1
+        }
+        Line(source: source, fontSize: fontSize, opacity: opacity)
+            .animation(reduceMotion || delivery != .accepted ? nil : .easeOut(duration: 0.25), value: delivery)
+            .accessibilityLabel(Text(verbatim: source))
+            .accessibilityValue(Text(verbatim: delivery.status))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 4)
+            .transition(.identity)
+            .transaction { $0.animation = nil }
+    }
+
+    // Keep the same trailing glyph even in the draft so the last word never
+    // rewraps on send. Interpolate only its opacity, never the dictation.
+    private struct Line: View, Animatable {
+        let source: String
+        let fontSize: CGFloat
+        var opacity: Double
+        nonisolated var animatableData: Double {
+            get { opacity }
+            set { opacity = newValue }
+        }
+
+        var body: some View {
+            let check = Text(verbatim: "\u{202F}✓")
+                .font(.system(size: fontSize * 0.65, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(opacity))
+            Text("\(Text(verbatim: source))\(check)")
+                .font(.system(size: fontSize))
+                .foregroundStyle(.white)
+                .lineSpacing(4)
+        }
     }
 }
