@@ -378,7 +378,15 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
     private var isAudioSessionActive = false
     private var previewID: UUID?
     private var isPlayingTTS = false
-    private var tapMode: TapMode = .none
+    private var tapMode: TapMode = .none {
+        didSet {
+            if oldValue == .capture && tapMode != .capture { resetUSBMonitorLocked() }
+        }
+    }
+    private var usbSignal = USBMicSignal()
+    private var monitoredUSB: String?
+    private var usbGeneration: UInt64 = 0
+    private var usbTimeout: DispatchWorkItem?
     private var activeConverterTap: PCM16kConverterTap?
     private var activeCaptureSink: (@Sendable (Data) -> Void)?
     private var activeBargeInConfirmedHandler: (@Sendable ([Data]) -> Void)?
@@ -453,6 +461,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
         queue.async { [self] in
             guard routing.active != active else { return }
             routing.setActive(active)
+            if !active { resetUSBMonitorLocked() }
             pendingChoice = nil
             // Silent Play can start well before the first AVAudioSession activation.
             observedRoute = active ? actualChoice() : nil
@@ -524,6 +533,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                        let existingConverter = activeConverterTap,
                        let activeEngine = engine,
                        activeEngine.isRunning {
+                        let capture = monitoredSinkLocked(liveSink)
                         analysisQueue.sync {
                             bargeInGeneration &+= 1
                             confirmTimeoutWorkItem?.cancel()
@@ -542,7 +552,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                             }
                             existingConverter.switchSink(
                                 chunkBytes: PCM16kConverterTap.defaultChunkBytes,
-                                onChunk: liveSink
+                                onChunk: capture
                             )
                         }
                         activeCaptureSink = liveSink
@@ -572,7 +582,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                     let tapConverter = try PCM16kConverterTap(
                         sourceFormat: inputFormat,
                         chunkBytes: PCM16kConverterTap.defaultChunkBytes,
-                        onChunk: liveSink
+                        onChunk: monitoredSinkLocked(liveSink)
                     )
                     inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { buffer, _ in
                         tapConverter.process(inputBuffer: buffer)
@@ -606,6 +616,63 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                 continuation.resume()
             }
         }
+    }
+
+    // MARK: - USB signal loss during live capture
+
+    private func suspendUSBMonitorLocked() {
+        usbGeneration &+= 1
+        usbTimeout?.cancel()
+        usbTimeout = nil
+        usbSignal.rebuild()
+    }
+
+    private func resetUSBMonitorLocked() {
+        suspendUSBMonitorLocked()
+        usbSignal = USBMicSignal()
+        monitoredUSB = nil
+    }
+
+    private func monitoredSinkLocked(_ sink: @escaping @Sendable (Data) -> Void) -> @Sendable (Data) -> Void {
+        guard let mic = actualChoice()?.mic, mic.kind == .usbAudio else { return sink }
+        if monitoredUSB != mic.uid {
+            resetUSBMonitorLocked()
+            monitoredUSB = mic.uid
+        }
+        let generation = usbGeneration
+        return { [weak self] chunk in
+            let changing = USBMicSignal.varies(chunk)
+            let now = ProcessInfo.processInfo.systemUptime
+            self?.queue.async { [weak self] in
+                guard let self, self.usbGeneration == generation, self.canWarnAboutUSB else { return }
+                self.usbSignal.observe(changing: changing, now: now)
+                self.scheduleUSBTimeoutLocked()
+            }
+            sink(chunk)
+        }
+    }
+
+    private var canWarnAboutUSB: Bool {
+        routing.active && isAudioSessionActive && tapMode == .capture && !outputLossPending && !isPlayingTTS
+    }
+
+    private func scheduleUSBTimeoutLocked() {
+        guard usbTimeout == nil, let deadline = usbSignal.deadline else { return }
+        let generation = usbGeneration
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.usbGeneration == generation else { return }
+            self.usbTimeout = nil
+            guard self.canWarnAboutUSB, let route = self.actualChoice(),
+                  route.mic?.uid == self.monitoredUSB,
+                  self.observedRoute?.output.matchesOutput(route.output) == true else { return }
+            if self.usbSignal.check(now: ProcessInfo.processInfo.systemUptime) {
+                self.playRouteCueLocked()
+            } else {
+                self.scheduleUSBTimeoutLocked()
+            }
+        }
+        usbTimeout = work
+        queue.asyncAfter(deadline: .now() + max(0, deadline - ProcessInfo.processInfo.systemUptime), execute: work)
     }
 
     // MARK: - Two-Stage Voice Barge-In Monitoring
@@ -1308,6 +1375,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
             self?.queue.async { [weak self] in
                 guard let self, self.isAudioSessionActive else { return }
                 self.isAudioSessionActive = false
+                self.resetUSBMonitorLocked()
                 self.pendingChoice = nil
                 self.observedRoute = nil
                 self.outputLossPending = true
@@ -1383,6 +1451,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
     private func pauseForOutputLossLocked() {
         guard !outputLossPending else { return }
         outputLossPending = true
+        resetUSBMonitorLocked()
         pendingChoice = nil
         observedRoute = nil
         earconPlayerNode?.stop()
@@ -1425,6 +1494,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
 
         case .capture:
             guard let sink = activeCaptureSink else { return }
+            suspendUSBMonitorLocked()
             activeEngine.inputNode.removeTap(onBus: 0)
             activeConverterTap = nil
 
@@ -1437,7 +1507,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                 let converter = try PCM16kConverterTap(
                     sourceFormat: inputFormat,
                     chunkBytes: PCM16kConverterTap.defaultChunkBytes,
-                    onChunk: sink
+                    onChunk: monitoredSinkLocked(sink)
                 )
                 activeEngine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { buffer, _ in
                     converter.process(inputBuffer: buffer)
@@ -1531,11 +1601,28 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
         let old = routing.choice
         let actual = actualChoice()
         if !starting && !checkOutputLocked() { return }
+        // Input inventory and route notifications can arrive in either order.
+        // A receiver may disappear after its transmitter has already gone silent.
+        let lostUSB = monitoredUSB.map { id in
+            old?.mic?.uid == id && !inputs.contains { $0.uid == id }
+        } ?? false
         let next = routing.update(inputs: inputs, output: actual?.output)
         if starting || old == nil {
             applyLocked(next)
         } else if old?.matches(next) == false || actual?.matches(next) == false && observedRoute != actual {
-            requestLocked(next, cue: !disconnected && old?.matches(next) == false)
+            if lostUSB {
+                let warn = canWarnAboutUSB && usbSignal.disconnect()
+                let previousOutput = observedRoute?.output
+                resetUSBMonitorLocked()
+                // A detach may already have stopped the engine. Restore the tap
+                // before sounding the cue, and only on the surviving output.
+                requestLocked(next, cue: false)
+                if warn, let previousOutput, actualChoice()?.output.matchesOutput(previousOutput) == true {
+                    playRouteCueLocked()
+                }
+            } else {
+                requestLocked(next, cue: !disconnected && old?.matches(next) == false)
+            }
         }
         callbacks.onRouteChanged?(makeRouteSnapshotLocked())
     }
@@ -1568,7 +1655,8 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
 
     @discardableResult
     private func playRouteCueLocked() -> TimeInterval {
-        guard routing.active, isAudioSessionActive, engine?.isRunning == true,
+        guard routing.active, isAudioSessionActive, !outputLossPending, engine?.isRunning == true,
+              let output = actualChoice()?.output, privacy.allows(output),
               let node = earconPlayerNode, Date().timeIntervalSince(lastCue) > 0.35 else { return 0 }
         lastCue = Date()
         let buffer = AudioCuePlayer.buffer(for: .routeChanged)

@@ -60,6 +60,10 @@ Current mic order is USB, wired headset, phone, then wireless. Output order is w
 | Stop progress and stopped | Distinguish the gesture in progress from a completed stop. The old timed hold is gone. |
 | Device change | A short, distinctive mic-like sound during a session only. Try the previous output first. It may already be gone. |
 
+**USB mic warning · Mobile §4776, 25 Dec 2026, 15:52.** A wireless mic can stop sending sound while its USB receiver stays connected. During Listening, play the device change sound once if the active USB mic disappears or its signal seems lost. Keep private output private. A suspected loss alone must not switch mics or imply a dead battery.
+
+**Implementation · pending device verification.** After one second of changing samples, warn on two seconds of digitally flat input or missing audio callbacks. Even tiny changes count as sound. One second of changing samples arms the warning again. A noise gate can mimic signal loss. A receiver that keeps sending noise can hide it.
+
 **Relayed decision · 25 Dec 2026.** An update followed immediately by an answer gets two pre-speech cues. A long answer split into several audio chunks gets one. A screen-only message gets none. Keep playback continuous, without a mic restart or Ready sound between queued messages. See [what happens after the last message](voice-modes-and-chat.md#vc5--what-happened-to-my-request). Device verification is pending.
 
 **App choices · Mobile §2341, 2939, 3260, 3745, 4018, 4198.** Stop ticks for new dictation or approval. Avoid double send sounds on acknowledgment or retry. Other-chat progress lights the unread dot silently. The final answer sounds. Replace sparse irregular ticks and canned “Working on it” with steady ticks and meaningful agent speech. Let the action happen while its confirmation plays. Exact sound design and timing beyond the requested rhythm can change.
