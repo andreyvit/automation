@@ -111,17 +111,6 @@ final class BargeInControllerTests: XCTestCase {
 
     // MARK: - AudioRoutePreference & AudioInput Seam Tests
 
-    func testUSBReceiverWinsOverAirPodsMicUnlessSpeakerOrCarExplicitlySelected() {
-        let pods = AudioPortDescriptor(uid: "bt", name: "AirPods Pro", kind: .bluetoothHFP)
-        let receiver = AudioPortDescriptor(uid: "usb", name: "Wireless Receiver", kind: .usbAudio)
-        let inputs = [pods, receiver]
-        XCTAssertEqual(AudioRouteClassifier.automaticExternalMic(inputs: inputs, override: nil), receiver)
-        XCTAssertEqual(AudioRouteClassifier.automaticExternalMic(inputs: inputs, override: .airpods), receiver)
-        XCTAssertNil(AudioRouteClassifier.automaticExternalMic(inputs: inputs, override: .phone))
-        XCTAssertNil(AudioRouteClassifier.automaticExternalMic(inputs: inputs, override: .car))
-        XCTAssertNil(AudioRouteClassifier.automaticExternalMic(inputs: [pods], override: nil))
-    }
-
     func testAudioRoutePreferenceCodableAndCaseIterable() throws {
         XCTAssertEqual(AudioRoutePreference.allCases, [.phone, .car, .airpods])
 
@@ -699,6 +688,19 @@ final class BargeInControllerTests: XCTestCase {
         XCTAssertEqual(afterInterruptPhase, .listening(hasDraft: false))
     }
 
+    func testOutputLossBetweenRepliesEndsPlay() async {
+        let harness = BargeInEngineHarness()
+        await harness.engine.startPlayMode()
+        let waiting = await harness.engine.currentState()
+        XCTAssertTrue(waiting.isPlayMode)
+        XCTAssertEqual(waiting.phase, .idle)
+        await harness.engine.handleAudioRouteDisconnected()
+        let stopped = await harness.engine.currentState()
+        XCTAssertFalse(stopped.isPlayMode)
+        XCTAssertFalse(stopped.isCapturing)
+        await harness.engine.shutdown()
+    }
+
     func testAudioRouteDisconnectedPausesListeningPreservingDraftAndStopsSpeakingCleanly() async {
         let harness = BargeInEngineHarness()
         await harness.engine.startObservingTransport()
@@ -1236,37 +1238,6 @@ final class BargeInControllerTests: XCTestCase {
         XCTAssertEqual(pausedJournal.phase, .paused(hasDraft: true, undoDiscardDeadline: nil))
         XCTAssertEqual(pausedJournal.liveDraftText, "Parked journal thought")
         XCTAssertEqual(deactivatesAfter, deactivatesBefore + 1, "Entering .paused after announcement MUST deactivate audio & remote commands")
-    }
-
-    /// Finding #11: `AudioRouteOverrideTracker` separates persisted default from temporary override
-    /// and clears the override ONLY when the actual connected hardware port set changes.
-    func testAudioRouteOverrideTrackerLifetimeAcrossCategoryVsHardwareChanges() {
-        let builtIn = AudioPortDescriptor(uid: "mic-1", name: "iPhone Microphone", kind: .builtInMic)
-        let speaker = AudioPortDescriptor(uid: "spk-1", name: "Speaker", kind: .builtInSpeaker)
-        let airpods = AudioPortDescriptor(uid: "ap-1", name: "AirPods Pro", kind: .bluetoothHFP)
-        let car = AudioPortDescriptor(uid: "car-1", name: "Car Audio", kind: .carAudio)
-
-        var tracker = AudioRouteOverrideTracker(
-            defaultPreference: .phone,
-            initialHardwarePorts: [builtIn, speaker, airpods]
-        )
-        XCTAssertEqual(tracker.effectivePreference, .phone)
-
-        // User picks AirPods from route menu -> temporary override sticks!
-        tracker.applyTemporaryOverride(.airpods)
-        XCTAssertEqual(tracker.effectivePreference, .airpods)
-        XCTAssertEqual(tracker.defaultPreference, .phone)
-
-        // Category reconfiguration with identical hardware ports -> temporary override MUST stick!
-        let changedOnCategoryReconfig = tracker.updateConnectedPorts([builtIn, speaker, airpods])
-        XCTAssertFalse(changedOnCategoryReconfig)
-        XCTAssertEqual(tracker.effectivePreference, .airpods)
-
-        // Actual hardware change (AirPods unplugged or Car plugged in) -> temporary override clears back to `.phone`!
-        let changedOnHardwareChange = tracker.updateConnectedPorts([builtIn, speaker, car])
-        XCTAssertTrue(changedOnHardwareChange)
-        XCTAssertNil(tracker.temporaryOverride)
-        XCTAssertEqual(tracker.effectivePreference, .phone)
     }
 }
 

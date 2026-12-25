@@ -2,7 +2,7 @@ import Foundation
 
 public enum VoiceCommand: Equatable, Sendable {
     case discardDictation, sendAndStop, stopAfterReply
-    case reconnect, retryConfig, discardEnrollment, importBundle, onboarding, defaultRoute(AudioRoutePreference), pause, previous
+    case reconnect, retryConfig, discardEnrollment, importBundle, onboarding, pause, previous
     case help, stop, settings, close, audio, sync, health, push, readAlert, dismissAlert
     case faster, slower, speed(Int), length(Int), interrupt(Bool), screen(Bool)
     case mic(AudioPortKind?), output(AudioRoutePreference), agent(String), replay, setup
@@ -128,18 +128,12 @@ public enum VoiceCommand: Equatable, Sendable {
                   ["use airpods microphone", "используй микрофон airpods"]),
         ]),
         ("Audio output · Вывод звука", [
-            Entry(.output(.phone), "Switch to speakerphone · Включить громкую связь",
+            Entry(.output(.phone), "Temporarily use speakerphone · Временно включить громкую связь",
                   ["use speakerphone", "включи громкую связь"]),
-            Entry(.output(.airpods), "Switch to AirPods · Переключиться на AirPods",
+            Entry(.output(.airpods), "Temporarily use AirPods · Временно переключиться на AirPods",
                   ["use airpods", "переключись на airpods"]),
-            Entry(.output(.car), "Switch to car audio · Переключиться на аудиосистему машины",
+            Entry(.output(.car), "Temporarily use car audio · Временно переключиться на аудиосистему машины",
                   ["use car audio", "включи звук в машине"]),
-            Entry(.defaultRoute(.phone), "Prefer the phone by default · По умолчанию использовать телефон",
-                  ["default to phone", "по умолчанию телефон"]),
-            Entry(.defaultRoute(.airpods), "Prefer AirPods by default · По умолчанию использовать AirPods",
-                  ["default to airpods", "по умолчанию airpods"]),
-            Entry(.defaultRoute(.car), "Prefer car audio by default · По умолчанию использовать аудиосистему машины",
-                  ["default to car audio", "по умолчанию машина"]),
         ]),
         ("Alerts & sync · Уведомления и синхронизация", [
             Entry(.readAlert, "Read the active urgent alert aloud · Озвучить срочное уведомление",
@@ -171,7 +165,12 @@ public enum VoiceCommand: Equatable, Sendable {
 
     private static let byPhrase = Dictionary(uniqueKeysWithValues: guide.flatMap { section in
         section.entries.flatMap { entry in entry.phrases.map { ($0, entry.command) } }
-    })
+    } + [
+        // Recognize the old phrases without advertising a saved preference.
+        ("default to phone", .output(.phone)), ("по умолчанию телефон", .output(.phone)),
+        ("default to airpods", .output(.airpods)), ("по умолчанию airpods", .output(.airpods)),
+        ("default to car audio", .output(.car)), ("по умолчанию машина", .output(.car)),
+    ])
 }
 
 extension VoiceCommand {

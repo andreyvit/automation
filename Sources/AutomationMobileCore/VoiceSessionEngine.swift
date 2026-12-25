@@ -19,7 +19,8 @@ public struct SystemVoiceClock: VoiceClock {
     }
 }
 
-public enum AudioEarcon: String, Sendable, Equatable {
+public enum AudioEarcon: String, Sendable, Equatable, CaseIterable {
+    case routeChanged
     case otherChatReply
     case ready
     case sent

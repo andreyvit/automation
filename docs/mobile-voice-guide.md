@@ -77,4 +77,10 @@ The phone recognizes exact phrases first. For short variations it asks Jev wheth
 
 ## Audio choices
 
-Tap the route label for connected combinations or drag up and release over one. Audio settings lists individual microphones and the system output picker. The label shows the actual route. If iOS does not honor a mixed route, select the output in the system picker and then the microphone.
+The app picks the best available mic and output when it launches and after 10 minutes without a voice session. Play counts as a session, even between replies. With AirPods, you normally hear replies in the AirPods and speak into the iPhone. A USB mic takes priority over the iPhone mic. Wired headphones take priority over AirPods.
+
+Tap the route label or drag up and release over a choice. Your choice is temporary. If you connect a better mic, only the mic changes. If you plug in headphones, only the output changes. If a device disconnects, the app replaces only the side you lost, or both if you used it for both.
+
+The label shows what iOS actually uses. If iOS won’t pair the mic and output you want, open Audio settings, choose the output in the system picker, then choose the mic. During a session, the app tries to play a short cue through the old output before switching. You may miss it if the device has already disconnected.
+
+In **Settings → Previews**, open **Sounds & Haptics** to try the cues. Open **Wake-up Alarm** and tap **Ring Test Alarm in 15 Seconds** to test the Lock Screen. The alarm rings once on this iPhone, even in Silent Mode or Focus. It sends no page and acknowledges none.

@@ -384,7 +384,15 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
     private var activeMonitorGeneration: UInt64 = 0
     private var playbackGeneration: UInt64 = 0
     private var duckRampGeneration: UInt64 = 0
-    private var routeOverrideTracker: AudioRouteOverrideTracker
+    private var routing = AudioRouting()
+    private var privacy = AudioOutputPrivacy()
+    private var outputLossPending = false
+    private var inputsObserver: NSObjectProtocol?
+    private var splitBluetooth = false
+    private var knownHeadsets: [AudioPortDescriptor] = []
+    private var pendingChoice: AudioRouteChoice?
+    private var observedRoute: AudioRouteChoice?
+    private var lastCue = Date.distantPast
     private var interruptionObserver: NSObjectProtocol?
     private var routeChangeObserver: NSObjectProtocol?
     private var engineConfigObserver: NSObjectProtocol?
@@ -404,16 +412,12 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
         AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
     }()
 
-    init(initialRoutePreference: AudioRoutePreference = .phone) {
-        let initialPorts = Self.currentSessionPortDescriptors().inputs
-        self.routeOverrideTracker = AudioRouteOverrideTracker(
-            defaultPreference: initialRoutePreference,
-            initialHardwarePorts: initialPorts
-        )
+    init(initialRoutePreference _: AudioRoutePreference = .phone) {
         installRouteChangeObserver()
     }
 
     deinit {
+        if let inputsObserver { NotificationCenter.default.removeObserver(inputsObserver) }
         if let observer = interruptionObserver { NotificationCenter.default.removeObserver(observer) }
         if let observer = routeChangeObserver {
             NotificationCenter.default.removeObserver(observer)
@@ -444,32 +448,33 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
         }
     }
 
-    /// Sets the persisted default route preference (e.g. `.phone`).
-    func setDefaultRoutePreference(_ preference: AudioRoutePreference) {
+    func setVoiceSessionActive(_ active: Bool) {
         queue.async { [self] in
-            routeOverrideTracker.setDefaultPreference(preference)
-            if isAudioSessionActive && routeOverrideTracker.temporaryOverride == nil {
-                applyAudioRouteLocked()
-                rebuildActiveAudioPipelinesForCurrentFormatLocked()
-            }
-            callbacks.onRouteChanged?(makeRouteSnapshotLocked())
+            guard routing.active != active else { return }
+            routing.setActive(active)
+            pendingChoice = nil
+            // Silent Play can start well before the first AVAudioSession activation.
+            observedRoute = active ? actualChoice() : nil
+            privacy.select(routing.manualSpeaker ? nil : observedRoute?.output)
+            if active && isAudioSessionActive { refreshLocked(starting: true) }
         }
     }
 
-    /// Applies a temporary route override from the route menu that sticks until the actual
-    /// connected hardware port set (`kind:uid`) changes.
+    func refreshAudioRoute() {
+        queue.async { [self] in
+            if isAudioSessionActive { refreshLocked() }
+        }
+    }
+
     func selectRouteOverride(_ preference: AudioRoutePreference) {
         queue.async { [self] in
-            if preferredMicID != nil {
-                preferredMicID = nil
-                try? AVAudioSession.sharedInstance().setPreferredInput(nil)
+            let inputs = routeInputs()
+            if preference == .phone {
+                selectLocked(.init(mic: inputs.first { $0.kind == .builtInMic }, output: AudioRouteChoice.speaker))
+            } else if let port = AudioRouteClassifier.resolveInput(for: preference, from: inputs).selectedInput,
+                      port.kind != .builtInMic {
+                selectLocked(.init(mic: port, output: port))
             }
-            routeOverrideTracker.applyTemporaryOverride(preference)
-            if isAudioSessionActive {
-                applyAudioRouteLocked()
-                rebuildActiveAudioPipelinesForCurrentFormatLocked()
-            }
-            callbacks.onRouteChanged?(makeRouteSnapshotLocked())
         }
     }
 
@@ -1035,6 +1040,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                         activeEngine.prepare()
                         try activeEngine.start()
                     }
+                    guard checkOutputLocked() else { throw CancellationError() }
                     endPlaybackLocked()
                     let gen = playbackGeneration
                     playbackClock = SpeechPlaybackClock()
@@ -1195,7 +1201,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                         activeEngine.prepare()
                         try activeEngine.start()
                     }
-                    guard let node = earconPlayerNode else {
+                    guard checkOutputLocked(), let node = earconPlayerNode else {
                         continuation.resume()
                         return
                     }
@@ -1242,6 +1248,9 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                 speechTempo = nil
                 earconPlayerNode = nil
                 isAudioSessionActive = false
+                if outputLossPending { privacy.select(nil) }
+                outputLossPending = false
+                pendingChoice = nil
                 remoteMedia.deactivateAll()
                 try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
                 continuation.resume()
@@ -1260,11 +1269,21 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
             self?.queue.async { [weak self] in
                 guard let self, self.isAudioSessionActive else { return }
                 self.isAudioSessionActive = false
+                self.pendingChoice = nil
+                self.observedRoute = nil
+                self.outputLossPending = true
+                self.earconPlayerNode?.stop()
                 self.stopBargeInMonitoringLocked()
                 self.endPlaybackLocked()
                 self.remoteMedia.deactivateAll()
                 self.callbacks.onRouteDisconnected?()
             }
+        }
+        inputsObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.availableInputsChangeNotification,
+            object: AVAudioSession.sharedInstance(), queue: nil
+        ) { [weak self] _ in
+            self?.refreshAudioRoute()
         }
         routeChangeObserver = NotificationCenter.default.addObserver(
             forName: AVAudioSession.routeChangeNotification,
@@ -1273,41 +1292,66 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
         ) { [weak self] notification in
             let reasonRaw = (notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue
             let reason = reasonRaw.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))
-            self?.handleRouteChange(reason: reason)
+            let previous = notification.userInfo?[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription
+            self?.handleRouteChange(reason: reason, previous: previous?.outputs.first.map(Self.makePortDescriptor))
         }
     }
 
-    private func handleRouteChange(reason: AVAudioSession.RouteChangeReason?) {
+    private func handleRouteChange(reason: AVAudioSession.RouteChangeReason?, previous: AudioPortDescriptor?) {
         VoiceDiagnostics.record("audio.routeChange", String(reason?.rawValue ?? 0))
         queue.async { [self] in
-            // Track ONLY connected hardware inputs (`availableInputs`), NOT the currently selected
-            // output route, so switching between Speaker and already-connected AirPods keeps the
-            // temporary route override intact!
-            let connectedHardwareInputs = Self.currentSessionPortDescriptors().inputs
-            let hardwareChanged = routeOverrideTracker.updateConnectedPorts(connectedHardwareInputs)
-
-            switch reason {
-            case .oldDeviceUnavailable:
-                // Earbud/headset disconnected: clear override only if hardware set changed,
-                // tear down barge-in analyzer, disable remote targets, and pause cleanly.
-                stopBargeInMonitoringLocked()
-                endPlaybackLocked()
-                remoteMedia.deactivateAll()
-                callbacks.onRouteChanged?(makeRouteSnapshotLocked())
-                callbacks.onRouteDisconnected?()
-
-            default:
-                if isAudioSessionActive {
-                    if hardwareChanged || reason == .newDeviceAvailable {
-                        applyAudioRouteLocked()
-                    }
-                    if hardwareChanged || lastRoute != Self.activeRouteIDs() || reason == .routeConfigurationChange {
-                        rebuildActiveAudioPipelinesForCurrentFormatLocked()
-                    }
-                }
-                callbacks.onRouteChanged?(makeRouteSnapshotLocked())
+            let actual = actualChoice()
+            if reason == .oldDeviceUnavailable,
+               let lost = previous ?? observedRoute?.output,
+               isAudioSessionActive || observedRoute?.output.matchesOutput(lost) == true,
+               actual?.output.matchesOutput(lost) != true,
+               ![.builtInSpeaker, .builtInReceiver].contains(lost.kind),
+               isAudioSessionActive || routing.active {
+                pauseForOutputLossLocked()
+                return
             }
+            guard isAudioSessionActive else { return }
+            if reason == .newDeviceAvailable || reason == .oldDeviceUnavailable {
+                refreshLocked(disconnected: reason == .oldDeviceUnavailable)
+            } else if pendingChoice == nil, let actual, let observedRoute,
+                      !actual.output.matchesOutput(observedRoute.output),
+                      reason == .override || reason == .routeConfigurationChange {
+                // The system picker can change both sides of an HFP route.
+                let changed = routing.choice?.matches(actual) == false
+                if reason == .override && previous == observedRoute.output { privacy.select(actual.output) }
+                guard checkOutputLocked() else { return }
+                routing.select(actual)
+                if splitBluetooth != actual.useA2DP { applyLocked(actual) }
+                if changed && actual.output.kind != .builtInSpeaker { playRouteCueLocked() }
+            }
+            observedRoute = actualChoice()
+            if lastRoute != Self.activeRouteIDs() || reason == .routeConfigurationChange {
+                rebuildActiveAudioPipelinesForCurrentFormatLocked()
+            }
+            callbacks.onRouteChanged?(makeRouteSnapshotLocked())
         }
+    }
+
+    private func checkOutputLocked() -> Bool {
+        guard !outputLossPending else { return false }
+        guard privacy.allows(actualChoice()?.output) else {
+            pauseForOutputLossLocked()
+            return false
+        }
+        return true
+    }
+
+    private func pauseForOutputLossLocked() {
+        guard !outputLossPending else { return }
+        outputLossPending = true
+        pendingChoice = nil
+        observedRoute = nil
+        earconPlayerNode?.stop()
+        stopBargeInMonitoringLocked()
+        endPlaybackLocked()
+        remoteMedia.deactivateAll()
+        callbacks.onRouteChanged?(makeRouteSnapshotLocked())
+        callbacks.onRouteDisconnected?()
     }
 
     private static func activeRouteIDs() -> [String] {
@@ -1330,9 +1374,9 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
         lastRoute = Self.activeRouteIDs()
         coldStart = true
         guard playbackGraphIsIntactLocked() else { return }
-        if !activeEngine.inputNode.isVoiceProcessingEnabled && !isPlayingTTS {
+        if activeEngine.inputNode.isVoiceProcessingEnabled == splitBluetooth && !isPlayingTTS {
             if activeEngine.isRunning { activeEngine.stop() }
-            enableVoiceProcessingLocked(on: activeEngine)
+            configureVoiceProcessingLocked(on: activeEngine)
         }
 
         updateVoiceProcessingBypass(activeEngine)
@@ -1398,142 +1442,161 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
     }
 
     private func activateAudioSessionLocked() throws {
+        guard !outputLossPending else { throw CancellationError() }
         guard !isAudioSessionActive else { return }
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(
-            .playAndRecord,
-            mode: .voiceChat,
-            options: [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP]
-        )
+        if !routing.manualSpeaker { privacy.observe(actualChoice()?.output) }
+        let resumeSplit = routing.choice?.useA2DP == true && splitBluetooth
+        try configureRouteModeLocked(split: resumeSplit)
+        try? session.setPrefersInterruptionOnRouteDisconnect(true)
         try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
         try session.setActive(true)
         isAudioSessionActive = true
-        applyAudioRouteLocked()
+        if !checkOutputLocked() {
+            isAudioSessionActive = false
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            throw CancellationError()
+        }
+        refreshLocked(starting: true)
+        guard checkOutputLocked() else { throw CancellationError() }
         lastRoute = Self.activeRouteIDs()
         callbacks.onRouteChanged?(makeRouteSnapshotLocked())
     }
 
     // Only publish levels while a foreground view subscribes. Never retain PCM here.
     let micMeter = MicMeter()
-    private var preferredMicID: String?
+
+    private func actualChoice() -> AudioRouteChoice? {
+        let route = AVAudioSession.sharedInstance().currentRoute
+        guard let output = route.outputs.first else { return nil }
+        return .init(mic: route.inputs.first.map(Self.makePortDescriptor), output: Self.makePortDescriptor(output))
+    }
+
+    // A2DP-only mode hides HFP inputs. Keep the paired mic available for the
+    // explicit headset choice while its matching output is still in use.
+    private func routeInputs() -> [AudioPortDescriptor] {
+        var inputs = Self.currentSessionPortDescriptors().inputs
+        if splitBluetooth, let output = actualChoice()?.output {
+            for port in knownHeadsets where port.matchesOutput(output) && !inputs.contains(port) {
+                inputs.append(port)
+            }
+        }
+        return inputs
+    }
+
+    private func refreshLocked(starting: Bool = false, disconnected: Bool = false) {
+        let inputs = routeInputs()
+        guard !inputs.isEmpty else { return }
+        if !splitBluetooth { knownHeadsets = inputs.filter(\.isWirelessHeadset) }
+        let old = routing.choice
+        let actual = actualChoice()
+        if !starting && !checkOutputLocked() { return }
+        let next = routing.update(inputs: inputs, output: actual?.output)
+        if starting || old == nil {
+            applyLocked(next)
+        } else if old?.matches(next) == false || actual?.matches(next) == false && observedRoute != actual {
+            requestLocked(next, cue: !disconnected && old?.matches(next) == false)
+        }
+        callbacks.onRouteChanged?(makeRouteSnapshotLocked())
+    }
 
     func selectQuickRoute(_ choice: QuickAudioRoute) {
-        if choice.mic == nil { selectRouteOverride(.phone); return }
+        guard let id = choice.mic else { selectRouteOverride(.phone); return }
         queue.async { [self] in
-            let session = AVAudioSession.sharedInstance()
-            guard let mic = session.availableInputs?.first(where: { $0.uid == choice.mic }) else { return }
-            let headset = session.availableInputs?.first { $0.uid == choice.headset }
-            guard choice.headset == nil || headset != nil else { return }
-            if let headset {
-                let category = AudioRouteClassifier.classifyPort(Self.makePortDescriptor(headset))
-                routeOverrideTracker.applyTemporaryOverride(category == .car ? .car : .airpods)
-            } else if choice.useSpeaker {
-                routeOverrideTracker.applyTemporaryOverride(.phone)
-            }
-            preferredMicID = mic.uid
-            if isAudioSessionActive {
-                do {
-                    if let headset {
-                        try session.overrideOutputAudioPort(.none)
-                        if headset.uid != mic.uid { try session.setPreferredInput(headset) }
-                    } else if choice.useSpeaker {
-                        try session.overrideOutputAudioPort(.speaker)
-                    }
-                    try session.setPreferredInput(mic)
-                } catch {
-                    preferredMicID = nil
-                    VoiceDiagnostics.record("audio.error", String((error as NSError).code))
-                }
-            }
-            callbacks.onRouteChanged?(makeRouteSnapshotLocked())
+            let inputs = routeInputs()
+            guard let mic = inputs.first(where: { $0.uid == id }) else { return }
+            let output = choice.useSpeaker ? AudioRouteChoice.speaker :
+                (choice.headset == nil ? actualChoice()?.output : inputs.first { $0.uid == choice.headset })
+            if let output { selectLocked(.init(mic: mic, output: output)) }
         }
     }
 
     func selectMicrophone(_ uid: String?) {
         queue.async { [self] in
-            let session = AVAudioSession.sharedInstance()
-            let input = session.availableInputs?.first { $0.uid == uid }
-            guard uid == nil || input != nil else { return }
-            do {
-                try session.setPreferredInput(input)
-                preferredMicID = uid
-                if uid == nil { applyAudioRouteLocked() }
-            } catch {
-                VoiceDiagnostics.record("audio.error", String((error as NSError).code))
-                Self.logger.warning("Microphone selection failed")
-            }
-            callbacks.onRouteChanged?(makeRouteSnapshotLocked())
+            guard var next = routing.choice ?? actualChoice() else { return }
+            next.mic = uid == nil ? routing.bestMic : routeInputs().first { $0.uid == uid }
+            guard let mic = next.mic else { return }
+            if mic.isWirelessHeadset || AudioRouteClassifier.classifyPort(mic) == .car { next.output = mic }
+            selectLocked(next)
         }
     }
 
-    private func applyAudioRouteLocked() {
-        let session = AVAudioSession.sharedInstance()
-        if let preferredMicID, let mic = session.availableInputs?.first(where: { $0.uid == preferredMicID }) {
-            if session.preferredInput?.uid != mic.uid { try? session.setPreferredInput(mic) }
-            return
+    private func selectLocked(_ next: AudioRouteChoice) {
+        routing.select(next)
+        if isAudioSessionActive { requestLocked(next, cue: actualChoice()?.matches(next) == false) }
+    }
+
+    @discardableResult
+    private func playRouteCueLocked() -> TimeInterval {
+        guard routing.active, isAudioSessionActive, engine?.isRunning == true,
+              let node = earconPlayerNode, Date().timeIntervalSince(lastCue) > 0.35 else { return 0 }
+        lastCue = Date()
+        let buffer = AudioCuePlayer.buffer(for: .routeChanged)
+        node.scheduleBuffer(buffer)
+        node.play()
+        return Double(buffer.frameLength) / buffer.format.sampleRate
+    }
+
+    private func requestLocked(_ next: AudioRouteChoice, cue: Bool) {
+        guard pendingChoice != next else { return }
+        pendingChoice = next
+        // iOS may have switched before it notified us. In that case only
+        // allow a cue on a newly selected private output.
+        let safe = actualChoice().map {
+            observedRoute?.output.matchesOutput($0.output) == true ||
+                ($0.output.matchesOutput(next.output) && !AudioRouteClassifier.needsEchoProtection(outputs: [$0.output]))
+        } ?? false
+        let delay = cue && safe ? playRouteCueLocked() : 0
+        let finish: @Sendable () -> Void = { [weak self] in
+            guard let self, self.pendingChoice == next, self.isAudioSessionActive else { return }
+            self.pendingChoice = nil
+            self.applyLocked(next)
+            guard self.checkOutputLocked() else { return }
+            if self.lastRoute != Self.activeRouteIDs() { self.rebuildActiveAudioPipelinesForCurrentFormatLocked() }
+            self.callbacks.onRouteChanged?(self.makeRouteSnapshotLocked())
         }
-        preferredMicID = nil
-        // Keep the playback route chosen by iOS. Selecting the AirPods HFP
-        // input or forcing speaker output would displace the USB receiver.
-        let candidates = session.availableInputs ?? []
-        if let external = AudioRouteClassifier.automaticExternalMic(
-            inputs: candidates.map(Self.makePortDescriptor), override: routeOverrideTracker.temporaryOverride
-        ), let usb = candidates.first(where: { $0.uid == external.uid }) {
-            if session.preferredInput?.uid != usb.uid {
-                do { try session.setPreferredInput(usb) }
-                catch { Self.logger.warning("USB microphone unavailable") }
-            }
-            return
-        }
-        // Do not force a connected headset back onto the loudspeaker merely
-        // because Phone is the default. An explicit route-menu choice wins.
-        if Self.hasHeadphoneOutput,
-           routeOverrideTracker.effectivePreference == .airpods ||
-           (routeOverrideTracker.temporaryOverride == nil && routeOverrideTracker.defaultPreference == .phone) {
-            return
-        }
-        let avInputs = session.availableInputs ?? []
-        let descriptors = avInputs.map(Self.makePortDescriptor)
-        let resolution = AudioRouteClassifier.resolveInput(
-            for: routeOverrideTracker.effectivePreference,
-            from: descriptors
+        if delay > 0 { queue.asyncAfter(deadline: .now() + delay, execute: finish) }
+        else { finish() }
+    }
+
+    private func configureRouteModeLocked(split: Bool) throws {
+        // HFP outranks A2DP when both are enabled. Voice chat also enables HFP.
+        try AVAudioSession.sharedInstance().setCategory(
+            .playAndRecord, mode: split ? .default : .voiceChat,
+            options: split ? [.allowBluetoothA2DP] : [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP]
         )
+        splitBluetooth = split
+    }
 
-        let selectedAVPort = resolution.selectedInput.flatMap { target in
-            avInputs.first(where: { $0.uid == target.uid && Self.mapPortKind($0.portType) == target.kind })
-        }
-
+    private func applyLocked(_ next: AudioRouteChoice) {
+        let session = AVAudioSession.sharedInstance()
+        if routing.manualSpeaker { privacy.select(next.output) }
+        else { privacy.observe(next.output) }
+        defer { observedRoute = actualChoice() }
         do {
-            switch resolution.effectiveRoute {
-            case .phone:
-                // Reapplying the current route can stop a newly started voice
-                // processing engine asynchronously during the first utterance.
-                if session.currentRoute.inputs.first?.uid != selectedAVPort?.uid {
-                    try session.setPreferredInput(selectedAVPort)
-                }
+            if splitBluetooth != next.useA2DP { try configureRouteModeLocked(split: next.useA2DP) }
+            if next.output.kind == .builtInSpeaker {
                 if session.currentRoute.outputs.first?.portType != .builtInSpeaker {
                     try session.overrideOutputAudioPort(.speaker)
                 }
-            case .car, .airpods:
+            } else if actualChoice()?.output.matchesOutput(next.output) != true {
                 try session.overrideOutputAudioPort(.none)
-                try session.setPreferredInput(selectedAVPort)
+                if !splitBluetooth, let port = session.availableInputs?.first(where: { $0.uid == next.output.uid }) {
+                    try session.setPreferredInput(port)
+                }
+            }
+            if let mic = session.availableInputs?.first(where: { $0.uid == next.mic?.uid }),
+               session.currentRoute.inputs.first?.uid != mic.uid || session.preferredInput?.uid != mic.uid {
+                try session.setPreferredInput(mic)
             }
         } catch {
-            Self.logger.warning("Audio route selection failed: \(error.localizedDescription, privacy: .public)")
-        }
-    }
-
-    private static var hasHeadphoneOutput: Bool {
-        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
-        return !outputs.isEmpty && outputs.allSatisfy {
-            $0.portType != .builtInReceiver &&
-            !AudioRouteClassifier.needsEchoProtection(outputs: [makePortDescriptor($0)])
+            VoiceDiagnostics.record("audio.error", String((error as NSError).code))
         }
     }
 
     private func makeRouteSnapshotLocked() -> AudioRouteSnapshot {
         let session = AVAudioSession.sharedInstance()
-        let ports = Self.currentSessionPortDescriptors()
+        let ports = (inputs: routeInputs(), outputs: session.currentRoute.outputs.map(Self.makePortDescriptor))
         var available = AudioRouteClassifier.availableRoutes(
             inputs: ports.inputs,
             outputs: ports.outputs
@@ -1541,12 +1604,13 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
 
         let route = session.currentRoute
         let outputs = route.outputs
-        let headset = Self.hasHeadphoneOutput
-        if headset && !available.contains(.airpods) { available.append(.airpods) }
-        let effectivePref: AudioRoutePreference = headset ? .airpods : routeOverrideTracker.effectivePreference
+        let category = outputs.first.map { AudioRouteClassifier.classifyPort(Self.makePortDescriptor($0)) }
+        let effectivePref: AudioRoutePreference = category == .car ? .car :
+            (category == .airpods || outputs.first.map { Self.makePortDescriptor($0).isWirelessHeadset } == true ? .airpods : .phone)
+        if !available.contains(effectivePref) { available.append(effectivePref) }
         let inputKind = route.inputs.first.map { Self.mapPortKind($0.portType).rawValue } ?? "none"
         let outputKind = outputs.first.map { Self.mapPortKind($0.portType).rawValue } ?? "none"
-        Self.logger.info("Requested \(effectivePref.rawValue, privacy: .public), input \(inputKind, privacy: .public), output \(outputKind, privacy: .public)")
+        Self.logger.info("Active \(effectivePref.rawValue, privacy: .public), input \(inputKind, privacy: .public), output \(outputKind, privacy: .public)")
         let activeDescription: String
         if let primaryOutput = outputs.first {
             switch primaryOutput.portType {
@@ -1574,7 +1638,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
             activeOutput: outputs.first.map(Self.makePortDescriptor),
             inputs: ports.inputs,
             activeInput: route.inputs.first.map(Self.makePortDescriptor),
-            preferredInputID: preferredMicID
+            preferredInputID: session.preferredInput?.uid
         )
     }
 
@@ -1623,10 +1687,10 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
         }
     }
 
-    private func enableVoiceProcessingLocked(on engine: AVAudioEngine) {
-        guard !engine.isRunning, !engine.inputNode.isVoiceProcessingEnabled else { return }
+    private func configureVoiceProcessingLocked(on engine: AVAudioEngine) {
+        guard !engine.isRunning, engine.inputNode.isVoiceProcessingEnabled == splitBluetooth else { return }
         do {
-            try engine.inputNode.setVoiceProcessingEnabled(true)
+            try engine.inputNode.setVoiceProcessingEnabled(!splitBluetooth)
         } catch {
             Self.logger.warning(
                 "Hardware AEC (VoiceProcessing) unavailable; acoustic barge-in disabled: \(error.localizedDescription, privacy: .public)"
@@ -1636,19 +1700,19 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
 
     private func ensureEngineLocked() throws -> AVAudioEngine {
         if let existing = engine {
-            if !isPlayingTTS, tapMode == .none, !existing.inputNode.isVoiceProcessingEnabled, existing.isRunning {
+            if !isPlayingTTS, tapMode == .none, existing.inputNode.isVoiceProcessingEnabled == splitBluetooth, existing.isRunning {
                 existing.stop()
             }
             if !existing.isRunning {
                 coldStart = true
-                enableVoiceProcessingLocked(on: existing)
+                configureVoiceProcessingLocked(on: existing)
             }
             updateVoiceProcessingBypass(existing)
             return existing
         }
         let newEngine = AVAudioEngine()
         coldStart = true
-        enableVoiceProcessingLocked(on: newEngine)
+        configureVoiceProcessingLocked(on: newEngine)
         updateVoiceProcessingBypass(newEngine)
 
         let ttsNode = AVAudioPlayerNode()
@@ -1717,7 +1781,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
         let box = SendablePCMBufferBox(buffer)
         return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
             queue.async { [self] in
-                guard playbackGeneration == generation, playbackGraphIsIntactLocked(), let node = ttsPlayerNode else {
+                guard playbackGeneration == generation, checkOutputLocked(), playbackGraphIsIntactLocked(), let node = ttsPlayerNode else {
                     continuation.resume(returning: false)
                     return
                 }

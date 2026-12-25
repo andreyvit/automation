@@ -2,6 +2,23 @@ import XCTest
 @testable import AutomationMobileCore
 
 final class VoiceGuideTests: XCTestCase {
+    func testRouteChoicesAreTemporaryInBothLanguages() throws {
+        let entries = VoiceCommand.guide.flatMap(\.entries)
+        for (route, english, russian) in [
+            (AudioRoutePreference.phone, "default to phone", "по умолчанию телефон"),
+            (.airpods, "default to airpods", "по умолчанию airpods"),
+            (.car, "default to car audio", "по умолчанию машина"),
+        ] {
+            let entry = try XCTUnwrap(entries.first { $0.command == .output(route) })
+            XCTAssertTrue(entry.effect.contains("Temporarily"))
+            XCTAssertTrue(entry.effect.contains("Временно"))
+            for alias in [english, russian] {
+                XCTAssertEqual(VoiceCommand.parse(alias), .output(route))
+                XCTAssertFalse(entries.contains { $0.phrases.contains(alias) })
+            }
+        }
+    }
+
     func testGuideMatchesRecognizer() {
         let bots = ["chief", "therapy"].map {
             BotProfile(id: $0, name: $0.capitalized, threadId: "", environmentId: "",

@@ -27,6 +27,19 @@ struct SettingsView: View {
                     }
                 }
 
+                Section("Previews") {
+                    NavigationLink {
+                        SoundPreviewView(appState: appState)
+                    } label: {
+                        Label("Sounds & Haptics", systemImage: "speaker.wave.2")
+                    }
+                    NavigationLink {
+                        AlarmPreviewView().environment(appState)
+                    } label: {
+                        Label("Wake-up Alarm", systemImage: "alarm")
+                    }
+                }
+
                 Section("Server Config") {
                     LabeledContent("Server", value: enrolledServerHostDisplay)
                     LabeledContent("Last Synced", value: lastConfigSyncDisplay)
@@ -105,19 +118,12 @@ struct SettingsView: View {
 
                 AudioDeviceControls(appState: appState)
                 Section("Audio & Voice") {
-                    Picker(
-                        "Default Audio Route",
-                        selection: Binding(
-                            get: { appState.defaultAudioRoutePreference },
-                            set: { appState.setDefaultAudioRoute($0) }
-                        )
-                    ) {
-                        ForEach(AudioRoutePreference.allCases) { route in
-                            Text(route.displayName).tag(route)
-                        }
+                    VStack(alignment: .leading, spacing: 4) {
+                        LabeledContent("Active Route", value: appState.activeRouteDescription)
+                        Text("USB and wired mics come first. With AirPods, Automation prefers the iPhone mic. After 10 minutes idle, it picks devices again.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
                     }
-
-                    LabeledContent("Active Route", value: appState.activeRouteDescription)
 
                     Toggle(
                         isOn: Binding(

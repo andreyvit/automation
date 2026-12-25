@@ -116,14 +116,6 @@ public struct AudioRouteResolution: Sendable, Equatable {
 /// Never matches substrings like `"audi"` inside `"audio"`, and never falls back from `.airpods`
 /// to a car Bluetooth device (falls back explicitly to `.phone` when the requested device is absent).
 public enum AudioRouteClassifier {
-    /// A receiver can expose both an input and an output. Only select its
-    /// input. Explicit speaker and car selections still take precedence.
-    public static func automaticExternalMic(inputs: [AudioPortDescriptor],
-                                            override: AudioRoutePreference?) -> AudioPortDescriptor? {
-        guard override == nil || override == .airpods else { return nil }
-        return inputs.first { $0.kind == .usbAudio }
-    }
-
     /// Use actual outputs. A USB mic or a paired headset alone says nothing about echo.
     public static func needsEchoProtection(outputs: [AudioPortDescriptor]) -> Bool {
         outputs.isEmpty || outputs.contains { port in
@@ -257,71 +249,6 @@ public enum AudioRouteClassifier {
             }
         }
         return false
-    }
-}
-
-/// Separates the persisted `defaultPreference` (e.g. `.phone`) from a user's `temporaryOverride`
-/// selected from the route menu. The temporary override sticks across category reconfigurations
-/// and clears ONLY when the actual connected hardware port set (`kind:uid`) changes.
-public struct AudioRouteOverrideTracker: Sendable, Equatable {
-    public private(set) var defaultPreference: AudioRoutePreference
-    public private(set) var temporaryOverride: AudioRoutePreference?
-    public private(set) var connectedHardwarePortIDs: Set<String>
-    private var hasInitializedHardwareSet: Bool
-
-    public init(
-        defaultPreference: AudioRoutePreference = .phone,
-        initialHardwarePorts: [AudioPortDescriptor]? = nil
-    ) {
-        self.defaultPreference = defaultPreference
-        self.temporaryOverride = nil
-        if let initialHardwarePorts {
-            self.connectedHardwarePortIDs = Self.portIdentities(initialHardwarePorts)
-            self.hasInitializedHardwareSet = true
-        } else {
-            self.connectedHardwarePortIDs = []
-            self.hasInitializedHardwareSet = false
-        }
-    }
-
-    public var effectivePreference: AudioRoutePreference {
-        temporaryOverride ?? defaultPreference
-    }
-
-    public mutating func setDefaultPreference(_ preference: AudioRoutePreference) {
-        defaultPreference = preference
-    }
-
-    public mutating func applyTemporaryOverride(_ preference: AudioRoutePreference) {
-        temporaryOverride = preference
-    }
-
-    public mutating func clearTemporaryOverride() {
-        temporaryOverride = nil
-    }
-
-    /// Updates the tracked connected hardware ports.
-    /// Clears `temporaryOverride` ONLY if the actual set of connected hardware port IDs changed
-    /// (never on category reconfiguration or identical port lists).
-    /// Returns `true` if the connected hardware set actually changed.
-    @discardableResult
-    public mutating func updateConnectedPorts(_ ports: [AudioPortDescriptor]) -> Bool {
-        let newIDs = Self.portIdentities(ports)
-        if !hasInitializedHardwareSet {
-            connectedHardwarePortIDs = newIDs
-            hasInitializedHardwareSet = true
-            return false
-        }
-        if newIDs != connectedHardwarePortIDs {
-            connectedHardwarePortIDs = newIDs
-            temporaryOverride = nil
-            return true
-        }
-        return false
-    }
-
-    private static func portIdentities(_ ports: [AudioPortDescriptor]) -> Set<String> {
-        Set(ports.map(\.hardwareIdentity))
     }
 }
 

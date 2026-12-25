@@ -65,7 +65,6 @@ final class AppState {
         static let selectedBotId = "mobile.selectedBotId"
         static let maxWords = "mobile.maxWords"
         static let keepScreenOnWhileCharging = "mobile.keepScreenOnWhileCharging"
-        static let audioRoutePreference = "mobile.audioRoutePreference"
         static let voiceBargeInEnabled = "mobile.voiceBargeInEnabled"
         static let lastConfigSyncDate = "mobile.lastConfigSyncDate"
     }
@@ -97,7 +96,6 @@ final class AppState {
     var unreadUrgentAlertBotIds: Set<String> = []
     var alertOpen = UrgentAlertOpen()
     private var urgentAlertStore = UrgentAlertStore()
-    var defaultAudioRoutePreference: AudioRoutePreference
     var audioRoutePreference: AudioRoutePreference
     var availableAudioRoutes: [AudioRoutePreference]
     var microphoneRoute: AudioRouteSnapshot?
@@ -150,18 +148,15 @@ final class AppState {
         let pushManager = PushRegistrationManager(keychain: keychain)
         self.pushRegistrationManager = pushManager
         let defaults = UserDefaults.standard
-        let savedRoute = defaults.string(forKey: DefaultsKey.audioRoutePreference)
-            .flatMap(AudioRoutePreference.init(rawValue:)) ?? .phone
         let savedBargeIn = defaults.object(forKey: DefaultsKey.voiceBargeInEnabled) == nil
             ? true
             : defaults.bool(forKey: DefaultsKey.voiceBargeInEnabled)
 
-        let audioSession = LiveAudioSession(initialRoutePreference: savedRoute)
+        let audioSession = LiveAudioSession()
         self.liveAudioSession = audioSession
         self.audioCuePlayer = AudioCuePlayer(audioSession: audioSession)
-        self.defaultAudioRoutePreference = savedRoute
-        self.audioRoutePreference = savedRoute
         let initialRouteSnapshot = audioSession.currentRouteSnapshot()
+        self.audioRoutePreference = initialRouteSnapshot.preference
         self.availableAudioRoutes = initialRouteSnapshot.availableRoutes
         self.activeRouteDescription = initialRouteSnapshot.activeDescription
         self.microphoneRoute = initialRouteSnapshot
@@ -261,10 +256,9 @@ final class AppState {
         self.keychain = keychain
         self.healthSyncManager = HealthSyncManager()
         self.pushRegistrationManager = PushRegistrationManager(debugPreview: true)
-        let audioSession = LiveAudioSession(initialRoutePreference: .phone)
+        let audioSession = LiveAudioSession()
         self.liveAudioSession = audioSession
         self.audioCuePlayer = AudioCuePlayer(audioSession: audioSession)
-        self.defaultAudioRoutePreference = .phone
         self.audioRoutePreference = .phone
         self.availableAudioRoutes = AudioRoutePreference.allCases
         self.activeRouteDescription = "Phone Speaker"
@@ -360,7 +354,6 @@ final class AppState {
     private func performVoiceCommand(_ command: VoiceCommand) async {
         switch command {
         case .help, .settings, .close, .audio, .setup, .discardEnrollment, .importBundle, .onboarding: voicePresentation = command
-        case .defaultRoute(let route): setDefaultAudioRoute(route)
         case .reconnect: await connectToServer()
         case .retryConfig:
             if pendingEnrolledCredentials != nil && !isEnrolling {
@@ -406,6 +399,7 @@ final class AppState {
     }
 
     func setVoiceForeground(_ active: Bool) {
+        if active { liveAudioSession.refreshAudioRoute() }
         guard voiceForeground != active else { return }
         voiceForeground = active
         Task { [voiceEngine] in await voiceEngine?.setForeground(active) }
@@ -428,14 +422,7 @@ final class AppState {
 
     func selectAudioRoute(_ preference: AudioRoutePreference) {
         VoiceDiagnostics.record("route", preference.rawValue)
-        audioRoutePreference = preference
         liveAudioSession.selectRouteOverride(preference)
-    }
-
-    func setDefaultAudioRoute(_ preference: AudioRoutePreference) {
-        defaultAudioRoutePreference = preference
-        UserDefaults.standard.set(preference.rawValue, forKey: DefaultsKey.audioRoutePreference)
-        liveAudioSession.setDefaultRoutePreference(preference)
     }
 
     func setVoiceBargeInEnabled(_ enabled: Bool) {
@@ -906,10 +893,12 @@ final class AppState {
             Task { await previousEngine.shutdown() }
         }
 
-        guard let bundle = setupBundle else {
+        guard let bundle = setupBundle,
+              let skirosURL = try? SetupBundle.normalizeOriginURL(bundle.skirosBaseURL),
+              skirosURL.scheme == "https", !bundle.skirosToken.isEmpty else {
             voiceEngine = nil
             installedVoiceEngineBundle = nil
-            voiceState = VoiceUIState.empty()
+            applyVoiceState(.empty())
             liveAudioSession.setCallbacks(
                 onRemotePlayPause: nil,
                 onRouteDisconnected: nil,
@@ -920,15 +909,10 @@ final class AppState {
                 }
             )
             updateIdleTimer()
+            if setupBundle != nil { connectionStatus = .error("Enroll with Automation Server") }
             return
         }
 
-        let skirosURL = try? SetupBundle.normalizeOriginURL(bundle.skirosBaseURL)
-        guard let skirosURL, skirosURL.scheme == "https", !bundle.skirosToken.isEmpty else {
-            voiceEngine = nil
-            connectionStatus = .error("Enroll with Automation Server")
-            return
-        }
         let client = MobileBotTransport(origin: skirosURL, token: bundle.skirosToken, photos: { PhonePhotos() }, probeHandler: { url in
             let schemes = Bundle.main.object(forInfoDictionaryKey: "LSApplicationQueriesSchemes") as? [String] ?? []
             guard let scheme = url.scheme?.lowercased(), schemes.contains(scheme) else { return "unknown" }
@@ -975,7 +959,7 @@ final class AppState {
         self.voiceEngine = engine
         self.installedVoiceEngineBundle = bundle
         if preserved.isEmpty {
-            self.voiceState = VoiceUIState.empty(bots: bundle.bots, selectedBotId: selectedBotId)
+            applyVoiceState(.empty(bots: bundle.bots, selectedBotId: selectedBotId))
         }
 
         liveAudioSession.setCallbacks(
@@ -1002,7 +986,7 @@ final class AppState {
             let stream = await engine.makeStateStream()
             for await snapshot in stream {
                 if Task.isCancelled { break }
-                self.voiceState = snapshot
+                self.applyVoiceState(snapshot)
                 self.refreshWalk()
                 if let activeId = snapshot.activeBot?.id, self.selectedBotId != activeId {
                     self.selectedBotId = activeId
@@ -1015,6 +999,15 @@ final class AppState {
                     break
                 }
             }
+        }
+    }
+
+    private func applyVoiceState(_ snapshot: VoiceUIState) {
+        let wasActive = isVoiceSessionActive
+        voiceState = snapshot
+        // Play can be silent between replies. Audio teardown does not end the session.
+        if wasActive != isVoiceSessionActive {
+            liveAudioSession.setVoiceSessionActive(isVoiceSessionActive)
         }
     }
 
@@ -1369,7 +1362,7 @@ extension AppState {
                 throw EchoProbe.Failure.microphonePermission
             }
             if CommandLine.arguments.contains("--route-check") {
-                let audio = LiveAudioSession(initialRoutePreference: .phone)
+                let audio = LiveAudioSession()
                 let bytes = OSAllocatedUnfairLock(initialState: 0)
                 let session = AVAudioSession.sharedInstance()
                 func report(_ stage: String) {
@@ -1422,7 +1415,7 @@ extension AppState {
             }
             let probe = EchoProbe(key: bundle.elevenLabsKey, voice: voice)
             if CommandLine.arguments.contains("--capture-background") {
-                let audio = LiveAudioSession(initialRoutePreference: .phone)
+                let audio = LiveAudioSession()
                 do {
                     try await audio.startCapture { _ in }
                     EchoProbe.log("switch")
@@ -1541,7 +1534,7 @@ private struct EchoProbe: Sendable {
         var inconclusive = 0
         var detected = false
         for pair in 1...2 {
-            let audio = LiveAudioSession(initialRoutePreference: .phone)
+            let audio = LiveAudioSession()
             do {
                 let trials = ["cold", "warm"] + (external && pair == 2 ? ["external"] : [])
                 for trial in trials {

@@ -1,7 +1,6 @@
 import AutomationMobileCore
 import AVFAudio
 import Foundation
-import UIKit
 
 /// Plays short PCM cues and wraps on-device `AVSpeechSynthesizer` for narrator lines.
 final class AudioCuePlayer: AudioCueSink, @unchecked Sendable {
@@ -16,68 +15,54 @@ final class AudioCuePlayer: AudioCueSink, @unchecked Sendable {
     private let audioSession: LiveAudioSession
     private let narrator: OnDeviceNarrator
 
-    private let countdownBuffer = AudioCuePlayer.synthesizeSingleTone(frequency: 830, duration: 0.070, amplitude: 0.18)
-    private let stoppedBuffer = AudioCuePlayer.synthesizeTwoTone(freq1: 660, duration1: 0.08, freq2: 330, duration2: 0.13, amplitude: 0.21)
-    private let waitingBuffer = AudioCuePlayer.synthesizeTwoTone(freq1: 988, duration1: 0.045, freq2: 740, duration2: 0.065, amplitude: 0.14)
-    private let otherChatReplyBuffer = AudioCuePlayer.synthesizeOtherChatReply()
-    private let readyBuffer: AVAudioPCMBuffer
-    private let sentBuffer: AVAudioPCMBuffer
-    private let preSpeechBeepBuffer: AVAudioPCMBuffer
-    private let errorBuffer: AVAudioPCMBuffer
-    private let softTickBuffer: AVAudioPCMBuffer
-
     @MainActor
     init(audioSession: LiveAudioSession) {
         self.audioSession = audioSession
         self.narrator = OnDeviceNarrator()
-        self.readyBuffer = Self.synthesizeTwoTone(
-            freq1: 523.25, duration1: 0.075,
-            freq2: 659.25, duration2: 0.095,
-            amplitude: 0.22
-        )
-        self.sentBuffer = Self.synthesizeTwoTone(
-            freq1: 659.25, duration1: 0.055,
-            freq2: 880.0, duration2: 0.065,
-            amplitude: 0.20
-        )
-        self.preSpeechBeepBuffer = Self.synthesizeSingleTone(
-            frequency: 587.33,
-            duration: 0.090,
-            amplitude: 0.22
-        )
-        self.errorBuffer = Self.synthesizeTwoTone(
-            freq1: 329.63, duration1: 0.105,
-            freq2: 246.94, duration2: 0.125,
-            amplitude: 0.24
-        )
-        self.softTickBuffer = Self.synthesizeSingleTone(
-            frequency: 440.0,
-            duration: 0.045,
-            amplitude: 0.10
-        )
     }
 
     func playEarcon(_ earcon: AudioEarcon) async {
-        let buffer: AVAudioPCMBuffer
-        switch earcon {
-        case .stopCountdown: buffer = countdownBuffer
-        case .sessionStopped: buffer = stoppedBuffer
-        case .replyWaiting: buffer = waitingBuffer
-        case .otherChatReply: buffer = otherChatReplyBuffer
-        case .ready:
-            buffer = readyBuffer
-        case .sent:
-            buffer = sentBuffer
-        case .preSpeechBeep:
-            buffer = preSpeechBeepBuffer
-        case .error:
-            buffer = errorBuffer
-        }
-        await audioSession.playEarconBuffer(buffer)
+        await audioSession.playEarconBuffer(Self.buffer(for: earcon))
     }
 
     func playSoftTick() async {
-        await audioSession.playEarconBuffer(softTickBuffer)
+        await audioSession.playEarconBuffer(Self.softTickBuffer)
+    }
+
+    // Fully synthesize each buffer before publishing it. Playback only reads its samples.
+    private final class Sounds: @unchecked Sendable {
+        let cues = Dictionary(uniqueKeysWithValues: AudioEarcon.allCases.map { ($0, synthesize($0)) })
+        let tick = synthesizeSingleTone(frequency: 440, duration: 0.045, amplitude: 0.10)
+    }
+
+    private static let sounds = Sounds()
+    static var softTickBuffer: AVAudioPCMBuffer { sounds.tick }
+
+    static func buffer(for earcon: AudioEarcon) -> AVAudioPCMBuffer {
+        sounds.cues[earcon]!
+    }
+
+    private static func synthesize(_ earcon: AudioEarcon) -> AVAudioPCMBuffer {
+        switch earcon {
+        case .routeChanged:
+            synthesizeRouteChange()
+        case .stopCountdown:
+            synthesizeSingleTone(frequency: 830, duration: 0.070, amplitude: 0.18)
+        case .sessionStopped:
+            synthesizeTwoTone(freq1: 660, duration1: 0.08, freq2: 330, duration2: 0.13, amplitude: 0.21)
+        case .replyWaiting:
+            synthesizeTwoTone(freq1: 988, duration1: 0.045, freq2: 740, duration2: 0.065, amplitude: 0.14)
+        case .otherChatReply:
+            synthesizeOtherChatReply()
+        case .ready:
+            synthesizeTwoTone(freq1: 523.25, duration1: 0.075, freq2: 659.25, duration2: 0.095, amplitude: 0.22)
+        case .sent:
+            synthesizeTwoTone(freq1: 659.25, duration1: 0.055, freq2: 880, duration2: 0.065, amplitude: 0.20)
+        case .preSpeechBeep:
+            synthesizeSingleTone(frequency: 587.33, duration: 0.090, amplitude: 0.22)
+        case .error:
+            synthesizeTwoTone(freq1: 329.63, duration1: 0.105, freq2: 246.94, duration2: 0.125, amplitude: 0.24)
+        }
     }
 
     func speakNarrator(_ text: String) async {
@@ -89,6 +74,24 @@ final class AudioCuePlayer: AudioCueSink, @unchecked Sendable {
     }
 
     // MARK: - Pure PCM Earcon Synthesis
+
+    /// A mic switch clicks open, followed by a short, rising hint of feedback.
+    private static func synthesizeRouteChange() -> AVAudioPCMBuffer {
+        let frames = Int(0.185 * sampleRate)
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames))!
+        buffer.frameLength = AVAudioFrameCount(frames)
+        let samples = buffer.floatChannelData![0]
+        for i in 0..<frames {
+            let t = Double(i) / sampleRate
+            let click = 0.09 * sin(2 * .pi * 2180 * t) * exp(-t / 0.005)
+            let thump = 0.17 * sin(2 * .pi * 275 * t) * exp(-t / 0.019)
+            let u = max(0, t - 0.026)
+            let phase = 2 * Double.pi * (1130 * u - 23 * (1 - exp(-u / 0.036)))
+            let ring = 0.15 * sin(phase) * (1 - exp(-u / 0.012)) * exp(-u / 0.059)
+            samples[i] = Float(click + thump + ring) * envelope(index: i, total: frames, ramp: 48)
+        }
+        return buffer
+    }
 
     /// A soft, hollow knock. The pitch settles quickly and the upper resonance fades first.
     private static func synthesizeOtherChatReply() -> AVAudioPCMBuffer {
@@ -175,7 +178,7 @@ final class AudioCuePlayer: AudioCueSink, @unchecked Sendable {
 /// Continuations are keyed by `ObjectIdentifier(utterance)` so a delayed delegate callback from
 /// an earlier cancelled utterance can never prematurely resume a newer utterance.
 @MainActor
-private final class OnDeviceNarrator: NSObject, AVSpeechSynthesizerDelegate {
+final class OnDeviceNarrator: NSObject, AVSpeechSynthesizerDelegate {
     private let synthesizer = AVSpeechSynthesizer()
     private var continuationsByUtterance: [ObjectIdentifier: CheckedContinuation<Void, Never>] = [:]
 
