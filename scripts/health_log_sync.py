@@ -1,4 +1,4 @@
-"""Publish completed Health days to the monthly HealthLog files in Git.
+"""Publish completed Health days to Git as HealthLog rows and raw exports.
 
 health_import.py decides what the files say. This wrapper gives it a clean
 private checkout, checks which files it changed, and pushes without force.
@@ -7,6 +7,7 @@ Runs unattended on Skiros. Prints result codes and line counts only.
 import argparse
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -29,6 +30,8 @@ GENERATOR = Path(__file__).resolve().with_name("health_import.py")
 
 DAY = re.compile(r"HealthAutoExport-([0-9]{4}-[0-9]{2}-[0-9]{2})\.json")
 LOG = re.compile(r"Logs/HealthLog-([0-9]{4}-(?:0[1-9]|1[0-2]))\.md")
+RAW = re.compile(r"Archive/Health/([0-9]{4})/(HealthAutoExport-(\1-[0-9]{2}-[0-9]{2})\.json)")
+FIRST_DAY = "2026-12-17"  # Earlier days belong to LifeBase and the old exporter.
 MAX_BYTES = 16 << 20  # Same ceiling as the upload endpoint.
 ATTEMPTS = 5
 STALE_DAYS = 3
@@ -94,27 +97,41 @@ def selected_source(source, pin):
     return source / device
 
 
-def read_day(path):
+def read_file(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= MAX_BYTES:
+            raise ValueError
+        raw = f.read(st.st_size + 1)
+        if len(raw) != st.st_size:
+            raise ValueError
+        return raw
+
+
+def read_day(raw, day):
+    """Return whether the day is complete and its time zone, or None for a bad export."""
     try:
-        with path.open("rb") as f:
-            st = os.fstat(f.fileno())
-            if path.is_symlink() or not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= MAX_BYTES:
-                raise ValueError
-            doc = json.loads(f.read(MAX_BYTES))
-        return doc["dayComplete"] is True, ZoneInfo(doc["timeZone"])
+        doc = json.loads(raw)
+        if doc["day"] != day or type(doc["dayComplete"]) is not bool:
+            return None
+        return doc["dayComplete"], ZoneInfo(doc["timeZone"])
     except Exception:  # Untrusted JSON. The generator reports the bad day.
         return None
 
 
 def survey(folder, now):
-    """Return the last day to log, months that may change, and the newest complete day."""
+    """Return the last day to publish and the newest complete day."""
     try:
         days = sorted((m[1] for m in map(DAY.fullmatch, os.listdir(folder)) if m), reverse=True)
     except OSError:
         days = []
     zone = complete = None
     for day in days:
-        found = read_day(folder / ("HealthAutoExport-" + day + ".json"))
+        try:
+            found = read_day(read_file(folder / ("HealthAutoExport-" + day + ".json")), day)
+        except (OSError, ValueError):
+            continue
         if found:
             zone = zone or found[1]
             if found[0]:
@@ -122,17 +139,31 @@ def survey(folder, now):
                 break
     if zone is None:
         raise Failure("no_matching_phone")
-    through = now.astimezone(zone).date() - dt.timedelta(days=1)
-    return through, {day[:7] for day in days}, complete
+    return now.astimezone(zone).date() - dt.timedelta(days=1), complete
+
+
+def freeze(folder, root, through):
+    """Copy the days in scope, so an upload during the run cannot mix two versions."""
+    shutil.rmtree(root / "source", ignore_errors=True)
+    copy = root / "source" / folder.name  # The generator checks the phone in the folder name.
+    copy.mkdir(mode=0o700, parents=True)
+    try:
+        for name in sorted(os.listdir(folder)):
+            match = DAY.fullmatch(name)
+            if match and FIRST_DAY <= match[1] <= through:
+                (copy / name).write_bytes(read_file(folder / name))
+    except (OSError, ValueError):
+        raise Failure("source") from None
+    return copy
 
 
 class Sync:
-    def __init__(self, root, remote, folder, generator, through, months):
+    def __init__(self, root, remote, folder, generator, through):
         self.root, self.repo = root, root / "repo"
         self.state = private_dir(root / "ownership")
         self.pending = root / "pending.json"
         self.remote, self.folder, self.generator = remote, folder, generator
-        self.through, self.months = through, months
+        self.through = through
 
     def prepare(self):
         if not self.repo.exists() and not self.repo.is_symlink():
@@ -180,7 +211,7 @@ class Sync:
         if result != 0:
             raise Failure("confirm" if confirm else "generator")
 
-    def recover(self):
+    def recover(self, live):
         """Finish a run that stopped between its push and its confirmation."""
         try:
             pending = json.loads(self.pending.read_text())
@@ -193,36 +224,66 @@ class Sync:
             # Later edits by people must not be recorded as ours.
             self.checkout(commit)
             self.generate(through, confirm=True)
-        self.pending.unlink()
+        if live:
+            self.pending.unlink()
+
+    def raw_blob(self, name, day):
+        """Return the Git object ID the archived copy of this export must have."""
+        try:
+            raw = (self.folder / name).read_bytes()
+        except OSError:
+            raise Failure("unexpected_change") from None
+        found = read_day(raw, day)
+        if not found or not found[0]:
+            raise Failure("unexpected_change")
+        return hashlib.sha1(b"blob %d\0" % len(raw) + raw).hexdigest()
 
     def changes(self):
-        """Stage the generated files. Return their paths and line counts."""
-        paths = []
+        """Stage the generated files. Return the counts of logs, raw exports and log lines."""
+        logs, raws = [], {}
+        first, last = FIRST_DAY[:7], self.through[:7]
         for entry in git(self.repo, "status", "--porcelain", "-z", "--no-renames",
                          "--untracked-files=all", "--ignored").split("\0")[:-1]:
             kind, path = entry[:2], entry[3:]
-            match = LOG.fullmatch(path)
-            if kind not in (" M", "??") or not match or match[1] not in self.months:
+            log, raw = LOG.fullmatch(path), RAW.fullmatch(path)
+            if kind not in (" M", "??"):
+                raise Failure("unexpected_change")
+            if log and first <= log[1] <= last:
+                logs.append(path)
+            elif raw and FIRST_DAY <= raw[3] <= self.through:
+                raws[path] = self.raw_blob(raw[2], raw[3])
+            else:
                 raise Failure("unexpected_change")
             st = os.lstat(self.repo / path)
             if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o111 or st.st_nlink != 1:
                 raise Failure("unexpected_change")
-            paths.append(path)
-        if not paths:
-            return [], 0, 0
-        git(self.repo, "add", "--", *paths)
+        if not logs and not raws:
+            return 0, 0, 0, 0
+        git(self.repo, "add", "--", *logs, *raws)
+        # Check what Git will store. Attributes could rewrite the bytes on the way in.
+        staged = {}
+        for entry in git(self.repo, "ls-files", "--stage", "-z", "--", *logs, *raws).split("\0")[:-1]:
+            info, path = entry.split("\t", 1)
+            mode, blob, _ = info.split(" ")
+            if mode != "100644":
+                raise Failure("unexpected_change")
+            staged[path] = blob
+        if staged.keys() != {*logs, *raws} or any(staged[path] != blob for path, blob in raws.items()):
+            raise Failure("unexpected_change")
         added = removed = 0
-        for line in git(self.repo, "diff", "--cached", "--numstat", "--no-renames").splitlines():
+        # Raw exports are one line of any length. Line counts only protect the logs.
+        for line in (git(self.repo, "diff", "--cached", "--numstat", "--no-renames", "--", *logs).splitlines()
+                     if logs else []):
             plus, minus, _ = line.split("\t", 2)
             # A correction replaces a line. Nothing here should ever shorten a log.
             if "-" in (plus, minus) or int(minus) > int(plus):
                 raise Failure("unexpected_change")
             added, removed = added + int(plus), removed + int(minus)
-        return paths, added, removed
+        return len(logs), len(raws), added, removed
 
     def push(self, base):
         git(self.repo, "-c", "user.name=Automation HealthLog", "-c", "user.email=health-log@skiros.invalid",
-            "-c", "commit.gpgSign=false", "commit", "--quiet", "--no-verify", "-m", "Update Health log")
+            "-c", "commit.gpgSign=false", "commit", "--quiet", "--no-verify", "-m", "Update Health days")
         commit = git(self.repo, "rev-parse", "HEAD").strip()
         write_json(self.pending, {"commit": commit, "through": self.through})
         try:
@@ -241,33 +302,32 @@ class Sync:
     def run(self, live):
         self.prepare()
         self.fetch()
-        if live:
-            self.recover()
-        else:
-            # The generator saves its plan here. Keep the live plan for recovery.
+        if not live:
+            # Keep the live ownership and plan. A dry run confirms and replaces only this copy.
             copy = self.root / "ownership.dry-run"
             shutil.rmtree(copy, ignore_errors=True)
             shutil.copytree(self.state, copy)
             self.state = copy
+        self.recover(live)
         for attempt in range(ATTEMPTS):
             if attempt:
                 time.sleep(attempt)
             base = self.fetch()
             self.checkout(base)
             self.generate(self.through)
-            paths, added, removed = self.changes()
+            counts = self.changes()
             if not live:
                 self.checkout(base)
                 shutil.rmtree(self.state)
-                return paths, added, removed
-            if paths:
+                return counts
+            if any(counts):
                 try:
                     self.push(base)
                 except PushRace:
                     continue
             self.generate(self.through, confirm=True)
             self.pending.unlink(missing_ok=True)
-            return paths, added, removed
+            return counts
         raise Failure("push_race")
 
 
@@ -290,9 +350,9 @@ def sync(live, root=ROOT, source=SOURCE, pin=PIN, remote=REMOTE, generator=GENER
         counts, error = None, None
         try:
             folder = selected_source(source, pin)
-            through, months, complete = survey(folder, now)
-            paths, added, removed = Sync(root, remote, folder, generator, through.isoformat(), months).run(live)
-            counts = "files={} added={} removed={}".format(len(paths), added, removed)
+            through, complete = survey(folder, now)
+            frozen = freeze(folder, root, through.isoformat())
+            counts = Sync(root, remote, frozen, generator, through.isoformat()).run(live)
             # Everything available was published. Still report a phone that stopped uploading.
             if complete is None or (through - complete).days >= STALE_DAYS:
                 error = "stale_source"
@@ -300,9 +360,11 @@ def sync(live, root=ROOT, source=SOURCE, pin=PIN, remote=REMOTE, generator=GENER
             error = str(failure)
         except Exception:  # Details may contain private data.
             error = "internal"
+        shutil.rmtree(root / "source", ignore_errors=True)
         if live:
-            record(root / "status.json", now, error, bool(counts and paths))
-        print(" ".join(filter(None, ["result=" + (error or ("ok" if live else "dry_run")), counts])))
+            record(root / "status.json", now, error, any(counts or ()))
+        summary = "logs={} raw={} added={} removed={}".format(*counts) if counts else None
+        print(" ".join(filter(None, ["result=" + (error or ("ok" if live else "dry_run")), summary])))
         return CONFLICT if error == "conflict" else int(bool(error))
     finally:
         os.close(lock)
