@@ -14,8 +14,33 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
-// Only active pages retain lock-screen text. Keep the latest status per
-// incident indefinitely so a delayed retry cannot restart a finished page.
+// Keep the cancellation reason until dispatch, without the original title or body.
+var pendingStops = []byte("mobile.pages.pendingStops")
+
+type pageStop struct {
+	Job    pageJob
+	Reason string
+}
+
+// The old service must finish its wake before the pager takes ownership.
+func checkLegacyWake(db *bolt.DB, now time.Time) error {
+	return db.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte("wake-v1"))
+		if b == nil {
+			return nil
+		}
+		raw := b.Get([]byte{0})
+		if raw == nil {
+			return nil
+		}
+		var wake struct{ Until time.Time }
+		if json.Unmarshal(raw, &wake) != nil || wake.Until.IsZero() || now.Before(wake.Until) {
+			return errors.New("legacy wake active or unreadable: resume previous server and drain before pager upgrade")
+		}
+		return nil
+	})
+}
+
 var activePages = []byte("mobile.pages.active")
 var pageStatuses = []byte("mobile.pages.status")
 var pageIDPattern = regexp.MustCompile("^[0-9a-f]{32}$")
@@ -132,6 +157,12 @@ func (j *pageJob) finish(tx *bolt.Tx, state, reason string, at time.Time) error 
 	j.State = state
 	if err := j.save(tx); err != nil {
 		return err
+	}
+	if state == "canceled" {
+		stop := pageStop{Job: pageJob{PageStatus: j.PageStatus, BotID: j.BotID}, Reason: reason}
+		if err := pagePut(tx, pendingStops, j.PageID, stop); err != nil {
+			return err
+		}
 	}
 	return enqueuePageEvent(tx, state, j.ID, j.PageID, j.Level, j.BotID, reason, at)
 }
@@ -357,7 +388,7 @@ func (a *API) lookupPage(w http.ResponseWriter, r *http.Request, cancel bool) {
 	}
 	var v struct{ AlertID, PageID, Reason string }
 	raw, err := readPush(r)
-	if err != nil || json.Unmarshal(raw, &v) != nil || !nonempty(v.AlertID) || strings.ContainsRune(v.AlertID, 0) || cancel && (!nonempty(v.Reason) || v.PageID != "" && !pageIDPattern.MatchString(v.PageID)) {
+	if err != nil || json.Unmarshal(raw, &v) != nil || !nonempty(v.AlertID) || strings.ContainsRune(v.AlertID, 0) || cancel && (!nonempty(v.Reason) || !pageIDPattern.MatchString(v.PageID)) {
 		fail(w, 422, "invalid_page")
 		return
 	}
@@ -369,7 +400,7 @@ func (a *API) lookupPage(w http.ResponseWriter, r *http.Request, cancel bool) {
 		if err == nil && s.ID == "" {
 			_, s, err = legacyReceipt(tx, v.AlertID)
 		}
-		if err != nil || !cancel || s.State != "active" || v.PageID != "" && v.PageID != s.PageID {
+		if err != nil || !cancel || s.State != "active" || v.PageID != s.PageID {
 			return err
 		}
 		for _, j := range jobs {
@@ -396,7 +427,7 @@ func (a *API) lookupPage(w http.ResponseWriter, r *http.Request, cancel bool) {
 		fail(w, 404, "page_not_found")
 		return
 	}
-	if cancel && v.PageID != "" && v.PageID != s.PageID {
+	if cancel && v.PageID != s.PageID {
 		fail(w, 409, "page_id_mismatch")
 		return
 	}

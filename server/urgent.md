@@ -47,9 +47,9 @@ it with its current `pageId` and a reason. After a timeout check
 - `mobile_page_status(alertId)` reads the latest attempt. States are
   `active`, `acknowledged`, `canceled` and `expired`. APNs acceptance does
   not prove delivery. Acknowledgment records interaction.
-- `mobile_page_cancel(alertId, reason, pageId?)` stops retries and requests
-  a silent visible update naming who took over or why. Supply the observed
-  `pageId` to protect a replacement. An in-flight push can still arrive.
+- `mobile_page_cancel(alertId, reason, pageId)` stops retries and requests
+  a silent visible update naming who took over or why. The observed
+  `pageId` is required. Omission returns 422. An in-flight push can still arrive.
 - Chief of Staff receives acknowledgment, cancellation and expiry events,
   plus `e1_15m_unanswered` if E1 remains active and unanswered at minute 15
   with `ttlSeconds > 900`. This includes E1 pages with `escalationBusy: true`.
@@ -61,6 +61,16 @@ attempt’s status (200 or 202). A missing page returns 404 and invalid input re
 An active downgrade to an unused level returns 409 `active_page_cancel_first`. A stale cancel
 guard returns 409 `page_id_mismatch`. The legacy alias keeps its environment and thread
 arguments and the existing `/v1/mobile/alerts` response.
+
+Before switching, let the old wake finish. Run the candidate with `-check`
+against the stopped service's database. If a legacy wake is active or unreadable,
+restart the previous binary immediately. The pager refuses to start in this case.
+An old notification already in transit can still sound.
+
+Skiros queues cancellation updates with the state change. Recovery sends
+pending stops by page ID. A crash after APNs accepts a stop but before
+the result commits can repeat the silent update. Delivery remains best effort.
+Chief callbacks use the global route even when hidden from the phone.
 
 Skiros saves the initial gentle push before dispatch. On restart it picks up
 unsent work. It reserves each push once just before contacting APNs. A crash

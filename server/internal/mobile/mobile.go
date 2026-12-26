@@ -47,6 +47,7 @@ type BotProfile struct {
 }
 
 type API struct {
+	chiefRoute        string // Global callback destination, independent of phone visibility.
 	routeKey          [32]byte
 	pageEventsChanged chan struct{}
 
@@ -84,12 +85,16 @@ func New(db *bolt.DB, b Bundle, routes map[string]string, client bridge.Client) 
 		}
 		allowed[bot.ID], threads[thread] = thread, true
 	}
+	if err := checkLegacyWake(db, time.Now()); err != nil {
+		return nil, err
+	}
 	key, err := routeKey(db)
 	if err != nil {
 		return nil, err
 	}
 	return &API{
 		routeKey:          key,
+		chiefRoute:        routes["chief"],
 		healthReceipts:    newHealthJournal(filepath.Join(filepath.Dir(db.Path()), "health-receipts")),
 		pageEventsChanged: make(chan struct{}, 1), wakeChanged: make(chan struct{}, 1),
 		db: db, routes: allowed, client: client, bundle: b, now: time.Now,

@@ -145,3 +145,89 @@ func TestPageDeepLinkEscaping(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestMissingCancelGuardCannotStopUpgrade(t *testing.T) {
+	p := newTestPager(t)
+	old := p.start("x", "E2", 600, 202)
+	fresh := p.start("x", "E1", 600, 202)
+	p.post("/cancel", `{"alertId":"x","reason":"resolved"}`, 422)
+	p.post("/cancel", `{"alertId":"x","reason":"resolved","pageId":"`+old.PageID+`"}`, 409)
+	if p.status("x") != fresh {
+		t.Fatal("replacement stopped")
+	}
+	p.step(60, 4)
+}
+
+func TestRecoverCommittedCancellation(t *testing.T) {
+	p := newTestPager(t)
+	old := p.start("x", "E2", 600, 202)
+	// Stop after the replacement transaction, before either APNs call.
+	replacement := pageJob{PageStatus: PageStatus{ID: "x", PageID: strings.Repeat("b", 32), Level: "E1", State: "active", Until: p.clock.Add(time.Hour)}, BotID: "planner", InitialPending: true}
+	var stopped pageJob
+	err := p.changePages(func(tx *bolt.Tx, jobs []pageJob, now time.Time) error {
+		stopped = jobs[0]
+		if err := stopped.finish(tx, "canceled", "replacement", now); err != nil {
+			return err
+		}
+		return replacement.save(tx)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := New(p.db, p.bundle, p.routes, p.client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.push.send = p.push.send
+	a.push.token = p.push.token
+	a.now = p.now
+	p.API = a
+	p.step(1, 3)
+	if p.pushes[1]["pageId"] != old.PageID || p.pushes[1]["canceled"] != true || p.pushes[2]["pageId"] != replacement.PageID {
+		t.Fatal("wrong recovery order")
+	}
+	if _, err := p.dispatchPage(t.Context(), &stopped, false, "replacement"); err != nil {
+		t.Fatal(err)
+	}
+	p.step(1, 3)
+	p.events("canceled")
+}
+
+func TestLegacyWakeBlocksUpgrade(t *testing.T) {
+	a := setup(t)
+	for _, active := range []bool{true, false} {
+		until := time.Now().Add(-time.Minute)
+		if active {
+			until = time.Now().Add(time.Minute)
+		}
+		if err := a.db.Update(func(tx *bolt.Tx) error { return pagePut(tx, []byte("wake-v1"), "\x00", map[string]any{"Until": until}) }); err != nil {
+			t.Fatal(err)
+		}
+		_, err := New(a.db, a.bundle, a.routes, a.client)
+		if (err != nil) != active {
+			t.Fatal(active, err)
+		}
+	}
+}
+
+func TestLateInitialNoAlarmPromise(t *testing.T) {
+	p := newTestPager(t)
+	j := pageJob{PageStatus: PageStatus{ID: "late", PageID: strings.Repeat("a", 32), Level: "E2", State: "active", Until: p.clock.Add(5 * time.Minute)}, BotID: "planner", InitialPending: true}
+	if err := p.db.Update(func(tx *bolt.Tx) error { return j.save(tx) }); err != nil {
+		t.Fatal(err)
+	}
+	p.step(240, 1)
+	if p.pushes[0]["aps"].(map[string]any)["alert"].(map[string]any)["subtitle"] != nil {
+		t.Fatal("impossible alarm promised")
+	}
+	p.step(60, 1)
+}
+
+func TestGoneLastPagerDevice(t *testing.T) {
+	p := newTestPager(t)
+	p.push.send = func(context.Context, registration, Alert, []byte) Result { return Result{Status: "unregistered_token"} }
+	s := p.start("x", "E1", 600, 202)
+	if !s.NoCapableDevice || s.Failed != 1 || p.status("x") != s {
+		t.Fatal(s)
+	}
+}

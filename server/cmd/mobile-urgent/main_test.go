@@ -28,7 +28,6 @@ func TestPagerTools(t *testing.T) {
 		{"mobile_page", "page", `{` + common + `,"level":"E2"}`, ""},
 		{"mobile_page_status", "page/status", `{"alertId":"incident"}`, ""},
 		{"mobile_page_cancel", "page/cancel", `{"alertId":"incident","reason":"Alex took over","pageId":"` + pageID + `"}`, ""},
-		{"mobile_page_cancel", "page/cancel", `{"alertId":"incident","reason":"Resolved"}`, ""},
 		{"mobile_urgent_alert", "alerts", `{` + common + `,"environmentId":"env","threadId":"thread"}`, `{` + common + `,"environmentId":"env","threadId":"thread","interruptionLevel":"time-sensitive"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

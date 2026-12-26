@@ -2,6 +2,8 @@ package mobile
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -44,8 +46,21 @@ func (a *API) ServeWake(ctx context.Context) {
 func (a *API) wakeStep(ctx context.Context) (time.Time, error) {
 	var due pageJob
 	var pending []pageJob
+	var stops []pageStop
 	var next time.Time
 	err := a.changePages(func(tx *bolt.Tx, jobs []pageJob, now time.Time) error {
+		if b := tx.Bucket(pendingStops); b != nil {
+			if err := b.ForEach(func(_, raw []byte) error {
+				var stop pageStop
+				if err := json.Unmarshal(raw, &stop); err != nil {
+					return err
+				}
+				stops = append(stops, stop)
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
 		for _, j := range jobs {
 			if j.InitialPending {
 				pending = append(pending, j)
@@ -64,7 +79,18 @@ func (a *API) wakeStep(ctx context.Context) (time.Time, error) {
 		}
 		return nil
 	})
-	if err == nil && due.ID != "" {
+	if err != nil {
+		return next, err
+	}
+	// A failed stop must not consume a reserved loud retry for another page.
+	var stopErr error
+	for i := range stops {
+		stop := &stops[i]
+		if _, err := a.dispatchPage(ctx, &stop.Job, false, stop.Reason); err != nil {
+			stopErr = err
+		}
+	}
+	if due.ID != "" {
 		_, err = a.dispatchPage(ctx, &due, true, "")
 	}
 	for i := range pending {
@@ -75,5 +101,5 @@ func (a *API) wakeStep(ctx context.Context) (time.Time, error) {
 		_, err = a.dispatchPage(ctx, j, false, "")
 		next = earlier(next, j.Next)
 	}
-	return next, err
+	return next, errors.Join(err, stopErr)
 }

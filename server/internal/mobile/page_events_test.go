@@ -22,7 +22,7 @@ func TestPageEventTransaction(t *testing.T) {
 	a := setup(t)
 	f := &fakeClient{}
 	a.client = f
-	a.routes["chief"] = "chief-thread"
+	a.chiefRoute = "chief-thread"
 	rollback := errors.New("rollback")
 	if err := a.db.Update(func(tx *bolt.Tx) error {
 		if err := queueTestPageEvent(tx, "expired"); err != nil {
@@ -93,11 +93,14 @@ func TestPageEventRecoveryAndWake(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := &pageTestBridge{calls: make(chan bridge.Message, 4), asleep: true}
-	a.bundle.Bots[0].ID = "chief"
+	// Chief is configured globally but absent from the phone picker.
 	a.routes["chief"] = "chief-thread"
 	restarted, err := New(a.db, a.bundle, a.routes, f)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if restarted.routes["chief"] != "" {
+		t.Fatal("hidden callback route exposed to phone")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	done := make(chan struct{})

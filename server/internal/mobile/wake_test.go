@@ -264,7 +264,7 @@ func TestPageOversizeRollsBackPreemption(t *testing.T) {
 		t.Fatal("invalid page preempted E2")
 	}
 	p.events("")
-	p.post("/cancel", `{"alertId":"a","reason":"`+strings.Repeat("x", 5000)+`"}`, 200)
+	p.post("/cancel", `{"alertId":"a","pageId":"`+old.PageID+`","reason":"`+strings.Repeat("x", 5000)+`"}`, 200)
 	p.events("canceled")
 	p.step(300, 2)
 }
@@ -281,7 +281,7 @@ func TestActivePageDowngradeAndLateRetry(t *testing.T) {
 	if p.status("a") != first {
 		t.Fatal("active E1 downgraded")
 	}
-	p.post("/cancel", `{"alertId":"a","reason":"Reassessed"}`, 200)
+	p.post("/cancel", `{"alertId":"a","pageId":"`+first.PageID+`","reason":"Reassessed"}`, 200)
 	second := p.start("a", "E2", 600, 202)
 	replay := p.start("a", "E1", 600, 200)
 	if replay.PageID != first.PageID || replay.State != "canceled" || p.status("a") != second {
@@ -328,6 +328,6 @@ func TestPageDeviceBuild(t *testing.T) {
 		t.Fatal(s)
 	}
 	p.step(60, 1)
-	p.post("/cancel", `{"alertId":"a","reason":"Handled"}`, 200)
+	p.post("/cancel", `{"alertId":"a","pageId":"`+s.PageID+`","reason":"Handled"}`, 200)
 	p.step(45, 1)
 }

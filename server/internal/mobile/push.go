@@ -185,7 +185,7 @@ func (j pageJob) payload(now time.Time, loud bool, reason string) []byte {
 		obj["wakeUntil"] = earlier(j.Until, now.Add(90*time.Second)).Unix()
 	default:
 		aps["sound"] = "default"
-		if j.escalating() {
+		if j.escalating() && (j.Next.IsZero() || j.Next.Before(j.Until)) {
 			alert["subtitle"] = "Alarm rings soon unless you open this"
 		}
 	}
@@ -252,7 +252,7 @@ func (a *API) dispatchPage(parent context.Context, j *pageJob, loud bool, reason
 		d  registration
 	}
 	var targets []target
-	capable := false
+	capable := 0
 	err := a.db.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket(registrations)
 		if b == nil {
@@ -265,7 +265,7 @@ func (a *API) dispatchPage(parent context.Context, j *pageJob, loud bool, reason
 			}
 			if d.DeviceToken != "" {
 				if supportsPager(d.AppVersion) {
-					capable = true
+					capable++
 				} else if loud || reason != "" {
 					return nil
 				}
@@ -276,6 +276,17 @@ func (a *API) dispatchPage(parent context.Context, j *pageJob, loud bool, reason
 	})
 	if err != nil {
 		return nil, err
+	}
+	if reason != "" {
+		// The request and recovery worker race under push.mu. Only one sends.
+		var pending bool
+		if err := a.db.View(func(tx *bolt.Tx) error {
+			b := tx.Bucket(pendingStops)
+			pending = b != nil && b.Get([]byte(j.PageID)) != nil
+			return nil
+		}); err != nil || !pending {
+			return nil, err
+		}
 	}
 	if !loud && reason == "" {
 		if err := parent.Err(); err != nil {
@@ -334,8 +345,11 @@ func (a *API) dispatchPage(parent context.Context, j *pageJob, loud bool, reason
 		if err != nil {
 			return err
 		}
-		for _, res := range results {
+		for resIndex, res := range results {
 			if res.Status == "unregistered_token" {
+				if supportsPager(targets[resIndex].d.AppVersion) {
+					capable--
+				}
 				if err := deactivate(tx.Bucket(registrations), res.ID); err != nil {
 					return err
 				}
@@ -347,9 +361,12 @@ func (a *API) dispatchPage(parent context.Context, j *pageJob, loud bool, reason
 			}
 		}
 		if reason != "" {
-			return nil
+			if ctx.Err() != nil && len(results) < len(targets) {
+				return ctx.Err()
+			}
+			return tx.Bucket(pendingStops).Delete([]byte(j.PageID))
 		}
-		s.NoCapableDevice = s.Level != "W" && !capable
+		s.NoCapableDevice = s.Level != "W" && capable == 0
 		if len(results) > 0 {
 			s.Attempts++
 		}

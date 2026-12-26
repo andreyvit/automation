@@ -40,7 +40,7 @@ type statusInput struct {
 
 type cancelInput struct {
 	AlertID string `json:"alertId"`
-	PageID  string `json:"pageId,omitempty" jsonschema:"Supply the observed pageId to avoid canceling a replacement attempt."`
+	PageID  string `json:"pageId" jsonschema:"Supply the observed pageId to avoid canceling a replacement attempt."`
 	Reason  string `json:"reason" jsonschema:"Who took over or why the page stopped. Visible on the lock screen."`
 }
 

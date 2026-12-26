@@ -54,6 +54,8 @@ Repeat the same incident and level to retrieve its receipt without sending again
 
 Chief receives acknowledgment, cancellation and expiry events, plus a 15-minute unanswered event for an E1 still active then, including a busy E1. Preserve events across restarts and retry while Chief is offline. Keep these events out of human chat history. A crash between reserving and sending the initial push can still lose it.
 
+**Server rehearsal S1–S6 · 26 Dec 2026 · Implemented in source, rollout held.** Require the observed `pageId` on every cancellation so a delayed request cannot stop a replacement. Recover pending cancellation updates on restart. A silent update can repeat if the server crashes after sending it. Keep Chief callbacks independent of the phone profile list. Drain legacy wakes before upgrading. Omit the alarm promise when the grace period reaches or exceeds the remaining time. Report loss of the last capable token in the same dispatch.
+
 ## URG-6 · Test the Lock Screen
 
 **User request · Mobile §4169. Build 10 choice · §4198, 4260–4297.** Settings → Previews → Wake-up Alarm offers one local ring. Warn that it can be loud even in Silent Mode or Focus. End the voice session to start. Give the user time to lock the phone. The app chose 15 seconds after permission, within the user's suggested range. Show the scheduled time, explain denied access, and allow cancellation or stopping even if a voice session starts later.
