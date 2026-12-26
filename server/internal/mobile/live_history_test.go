@@ -57,7 +57,7 @@ func TestLiveHistoryWire(t *testing.T) {
 				t.Fatal("remote thread hash")
 			}
 			c.updates <- bridge.HistorySnapshot{}
-			c.updates <- bridge.HistorySnapshot{Messages: []bridge.HistoryMessage{{RawRunID: "hidden-run", ID: "a", Role: "assistant", Text: "Hello", CreatedAt: "2026-12-21T01:00:00Z"}}, NewAssistantIDs: []string{"a"}}
+			c.updates <- bridge.HistorySnapshot{Working: true, Messages: []bridge.HistoryMessage{{RawRunID: "hidden-run", ID: "a", Role: "assistant", Text: "Hello", CreatedAt: "2026-12-21T01:00:00Z"}}, NewAssistantIDs: []string{"a"}}
 			srv := httptest.NewServer(a.Handler())
 			defer srv.Close()
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
@@ -77,7 +77,7 @@ func TestLiveHistoryWire(t *testing.T) {
 			if d.Decode(&baseline) != nil || d.Decode(&snap) != nil {
 				t.Fatal("stream")
 			}
-			if len(baseline) != 3 || baseline["type"] != "snapshot" || len(baseline["messages"].([]any)) != 0 || len(baseline["newAssistantIds"].([]any)) != 0 {
+			if len(baseline) != 4 || baseline["working"] != false || snap["working"] != true || baseline["type"] != "snapshot" || len(baseline["messages"].([]any)) != 0 || len(baseline["newAssistantIds"].([]any)) != 0 {
 				t.Fatal(baseline)
 			}
 			m := snap["messages"].([]any)[0].(map[string]any)

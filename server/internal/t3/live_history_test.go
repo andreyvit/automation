@@ -76,7 +76,7 @@ func TestLiveHistory(t *testing.T) {
 			if newID != "" {
 				ids = []string{bridge.HistoryID("t", newID)}
 			}
-			if len(snap.Messages) != count || !slices.Equal(snap.NewAssistantIDs, ids) {
+			if snap.Working != p.working() || len(snap.Messages) != count || !slices.Equal(snap.NewAssistantIDs, ids) {
 				t.Fatal(snap)
 			}
 			for _, m := range snap.Messages {
@@ -191,6 +191,19 @@ func TestLiveHistory(t *testing.T) {
 		send(event("turn-item.updated", i))
 		receive(12+2*n, id)
 	}
+	// The transcript stays identical while a delegate starts and settles.
+	p.TurnItems = append(p.TurnItems, turnItem{ThreadID: "t", RunID: "r", Type: "subagent", Status: "running"})
+	send(event("turn-item.updated", p.TurnItems[len(p.TurnItems)-1]))
+	receive(16, "")
+	p.TurnItems[len(p.TurnItems)-1].Status = "completed"
+	send(event("turn-item.updated", p.TurnItems[len(p.TurnItems)-1]))
+	receive(16, "")
+	p.ProviderThreads = []historyProviderThread{{ID: "a", PendingBackgroundTasks: []backgroundTask{{Kind: "subagent", TaskID: "child"}}}}
+	send(event("provider-thread.updated", p.ProviderThreads[0]))
+	receive(16, "")
+	p.ProviderThreads = []historyProviderThread{{ID: "a"}}
+	send(event("provider-thread.updated", p.ProviderThreads[0]))
+	receive(16, "")
 	close(frames)
 	select {
 	case err := <-done:

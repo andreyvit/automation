@@ -37,12 +37,15 @@ func historyEvent(thread string, item streamItem) (historyChange, bool, error) {
 			return change, false, nil
 		}
 		return change, m.Role == "user" && m.human() || m.Role == "assistant" && m.Notification == nil, nil
-	case "runtime-request.updated":
+	case "runtime-request.updated", "provider-thread.updated", "thread.provider-switched", "run.background-work-cancelled":
 		return change, true, nil
 	case "turn-item.updated":
 		var i turnItem
 		if json.Unmarshal(e.Payload, &i) != nil || i.ThreadID != thread {
 			return change, false, ErrProtocol
+		}
+		if i.workSignal() {
+			return change, true, nil
 		}
 		if i.ParentItemID != "" {
 			return change, false, nil
@@ -51,13 +54,13 @@ func historyEvent(thread string, item streamItem) (historyChange, bool, error) {
 			change.streaming = i.Streaming
 			change.candidate = bridge.HistoryID(thread, i.MessageID)
 		}
-		return change, i.Type == "assistant_message" || i.Type == "user_message" || i.Type == "user_input_request", nil
+		return change, i.Type == "assistant_message" || i.Type == "user_message", nil
 	case "run.updated", "run.created":
 		var r run
 		if json.Unmarshal(e.Payload, &r) != nil || r.ThreadID != thread {
 			return change, false, ErrProtocol
 		}
-		return change, r.Status == "completed" || r.Status == "rolled_back", nil
+		return change, true, nil
 	case "thread.deleted":
 		return change, false, ErrRejected
 	}
@@ -144,6 +147,7 @@ type aheadReply struct {
 }
 
 type historyRead struct {
+	working  bool
 	question *bridge.Question
 	sequence int64
 	rows     []bridge.HistoryMessage
@@ -243,6 +247,7 @@ func (c *Client) WatchHistory(ctx context.Context, thread string, out chan<- bri
 					b = &historyWindow{}
 				}
 				r.rows, r.err = c.readHistory(readCtx, thread, ws.environment, b)
+				r.working = b.Projection.working()
 				r.question, _ = b.Projection.nextQuestion()
 				r.sequence = b.SnapshotSequence
 				ch <- r
@@ -281,9 +286,9 @@ func (c *Client) WatchHistory(ctx context.Context, thread string, out chan<- bri
 			}
 			newest = latest
 			ahead = nextAhead
-			if readingBaseline || len(ids) > 0 || !slices.Equal(previous, r.rows) || !sameQuestion(snapshot.Question, r.question) {
+			if readingBaseline || r.working != snapshot.Working || len(ids) > 0 || !slices.Equal(previous, r.rows) || !sameQuestion(snapshot.Question, r.question) {
 				previous = r.rows
-				snapshot = bridge.HistorySnapshot{Question: r.question, Messages: r.rows, NewAssistantIDs: ids}
+				snapshot = bridge.HistorySnapshot{Working: r.working, Question: r.question, Messages: r.rows, NewAssistantIDs: ids}
 				send = out
 			}
 		case send <- snapshot:

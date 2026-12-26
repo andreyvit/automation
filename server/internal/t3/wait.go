@@ -13,6 +13,7 @@ import (
 )
 
 type run struct {
+	Ordinal                             int64
 	ID, ThreadID, UserMessageID, Status string
 	SteerWhenReadyRunID                 string
 	QueueHeld                           bool
@@ -36,7 +37,8 @@ type runtimeRequest struct {
 
 type projection struct {
 	Messages        []transcriptMessage
-	Thread          struct{ ID string }
+	Thread          struct{ ID, ActiveProviderThreadID string }
+	ProviderThreads []historyProviderThread
 	Runs            []run
 	Nodes           []struct{ ID, ThreadID, RunID string }
 	RuntimeRequests []runtimeRequest

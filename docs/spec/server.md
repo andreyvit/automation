@@ -73,6 +73,8 @@ Distinguish submission, acceptance, progress and final outcome. A failed request
 
 ### SRV-07 · Refresh history without replaying it
 
+**Andrey via Mobile, 26 Dec 2026, 13:45 · Implemented for build 23.** Send a working flag even when the conversation text stays unchanged. Include unfinished delegates and awaited background work after the parent replies. Exclude detached monitors, held requests and prompts that need the user. This lets the phone resume waiting ticks after a spoken update.
+
 **Owner** (Mobile §1373, §3023, §3835, §3915) wants recent messages on relaunch, clean conversation text and fresh replies from other sources. **Current** (Server §836–857, §1046–1128, §1158–1261, Mobile §3855–4145).
 
 - For the visible foreground conversation, return the latest 20 visible messages by default, oldest first. Look past pages of scheduled activity. Subscribe to changes, combine bursts and stop when hidden or switched. Include settled progress, partial answers, distinct finals and later independent replies. Hide voice instructions, internal callbacks, scheduled prompts, tools and nested agent work.

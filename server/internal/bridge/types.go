@@ -24,6 +24,7 @@ func HistoryID(target, id string) string {
 }
 
 type HistorySnapshot struct {
+	Working         bool             `json:"working"`
 	Question        *Question        `json:"question,omitempty"`
 	Messages        []HistoryMessage `json:"messages"`
 	NewAssistantIDs []string         `json:"newAssistantIds"`
