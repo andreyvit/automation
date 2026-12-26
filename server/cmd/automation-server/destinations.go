@@ -119,3 +119,12 @@ func (d destinations) RouteEnvironment(target string) string {
 	}
 	return client.PairedEnvironment()
 }
+
+func (d destinations) AnswerQuestion(ctx context.Context, target, id, text string) (bool, error) {
+	dest := d[target]
+	responder, ok := dest.client.(bridge.QuestionResponder)
+	if !ok {
+		return false, t3.ErrRejected
+	}
+	return responder.AnswerQuestion(ctx, dest.thread, id, text)
+}

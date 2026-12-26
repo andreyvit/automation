@@ -81,6 +81,8 @@ Distinguish submission, acceptance, progress and final outcome. A failed request
 
 **Verified** (Server §1261). Initial, reconnect and older-client views matched, with no fresh replies on reconnect. The server check used synthetic events for new delivery. See [voice modes and chat](voice-modes-and-chat.md) for playback and drafts.
 
+**Mobile request, 26 Dec 2026 · Build 21 protocol.** Publish an open freeform question separately from history, including changes when the messages stay the same. Keep the run open for clients that opt in. Verify the conversation and exact current question before submitting the answer. For a block with several questions, put the complete response in the first field and refer back to it from the others. Never treat dictation as an approval, secret or restricted choice. Preserve existing behavior for older clients and Telegram.
+
 ## Integrations
 
 ### SRV-08 · Private events and scheduled work

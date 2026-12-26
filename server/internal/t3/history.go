@@ -39,16 +39,8 @@ func (c *Client) readHistory(ctx context.Context, thread, env string, snap *hist
 	if err != nil {
 		return nil, err
 	}
-	base := "/api/orchestration/threads/" + url.PathEscape(thread)
-	read := func(path, query string, out any) error {
-		proof, err := s.proof("GET", base+path, s.Token)
-		if err != nil {
-			return err
-		}
-		return c.request(ctx, "GET", base+path+query, nil, "", proof, s.Token, out)
-	}
 	if snap.Projection.Thread.ID == "" {
-		if err := read("/bounded", "", snap); err != nil {
+		if err := c.readHistoryPart(ctx, thread, s, "/bounded", "", snap); err != nil {
 			return nil, fmt.Errorf("snapshot: %w", err)
 		}
 	}
@@ -91,7 +83,7 @@ func (c *Client) readHistory(ctx context.Context, thread, env string, snap *hist
 				SourceThreadID string
 			}
 		}
-		if err := read("/history", "?view=conversation&cursor="+url.QueryEscape(cursor), &page); err != nil {
+		if err := c.readHistoryPart(ctx, thread, s, "/history", "?view=conversation&cursor="+url.QueryEscape(cursor), &page); err != nil {
 			return nil, fmt.Errorf("page: %w", err)
 		}
 		p.Messages = append(p.Messages, page.Messages...)
@@ -280,4 +272,14 @@ func (p *projection) addHistoryItem(i historyItem) {
 	}
 	p.Messages = append(p.Messages, m)
 	p.TurnItems = append(p.TurnItems, i.turnItem)
+}
+
+func (c *Client) readHistoryPart(ctx context.Context, thread string, s session, path, query string, out any) error {
+	base := "/api/orchestration/threads/" + url.PathEscape(thread)
+
+	proof, err := s.proof("GET", base+path, s.Token)
+	if err != nil {
+		return err
+	}
+	return c.request(ctx, "GET", base+path+query, nil, "", proof, s.Token, out)
 }

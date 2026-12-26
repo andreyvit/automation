@@ -225,6 +225,9 @@ func (a *API) stream(w http.ResponseWriter, r *http.Request) {
 	// answer. Disconnecting cancels only this observer, never the submitted turn.
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+	if r.Header.Get("X-Mobile-Questions") == "1" {
+		ctx = bridge.WithQuestions(ctx)
+	}
 	updates := make(chan event)
 	done := make(chan event, 1)
 	go func() {

@@ -58,6 +58,13 @@ func (a *API) liveHistory(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
+			if q := snap.Question; q != nil {
+				if route := a.routeID(bot, target); route != "" {
+					snap.Question = &bridge.Question{RequestID: route + "." + q.RequestID, Text: q.Text}
+				} else {
+					snap.Question = nil
+				}
+			}
 			snap.Messages = scopedHistory(snap.Messages, device, bot, target)
 			if snap.NewAssistantIDs == nil {
 				snap.NewAssistantIDs = []string{}

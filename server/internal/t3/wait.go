@@ -19,6 +19,8 @@ type run struct {
 }
 
 type turnItem struct {
+	RequestID                                                          string
+	Questions                                                          []inputQuestion
 	ToolName                                                           string
 	Input                                                              json.RawMessage
 	MessageID                                                          string
@@ -27,7 +29,10 @@ type turnItem struct {
 	Ordinal                                                            int64
 }
 
-type runtimeRequest struct{ NodeID, Status, Kind string }
+type runtimeRequest struct {
+	ID, NodeID, Status, Kind string
+	ResponseCapability       struct{ Type string }
+}
 
 type projection struct {
 	Messages        []transcriptMessage
@@ -149,6 +154,9 @@ func (p projection) result(thread, id string) (bridge.Result, error) {
 }
 
 func (p projection) runResult(thread, id string, mobile bool) (bridge.Result, error) {
+	return p.checkResult(thread, id, mobile, false)
+}
+func (p projection) checkResult(thread, id string, mobile, questions bool) (bridge.Result, error) {
 	var result bridge.Result
 	if p.Thread.ID != thread {
 		return result, ErrProtocol
@@ -177,7 +185,7 @@ func (p projection) runResult(thread, id string, mobile bool) (bridge.Result, er
 			result.Status = "needs_input"
 		}
 		for _, req := range p.RuntimeRequests {
-			if !req.blocked() {
+			if !req.blocked() || (questions && p.supportsQuestion(req.ID)) {
 				continue
 			}
 			for _, node := range p.Nodes {
@@ -187,7 +195,7 @@ func (p projection) runResult(thread, id string, mobile bool) (bridge.Result, er
 			}
 		}
 		for _, item := range p.TurnItems {
-			if item.ThreadID == thread && item.RunID == id && item.blocked() {
+			if item.ThreadID == thread && item.RunID == id && item.blocked() && !(questions && item.Type == "user_input_request" && p.supportsQuestion(item.RequestID)) {
 				result.Status = "needs_input"
 			}
 		}
@@ -333,7 +341,7 @@ func (c *Client) Wait(ctx context.Context, thread, id string, progress bridge.Pr
 			default:
 				return zero, ErrProtocol
 			}
-			result, err := p.runResult(thread, id, progress != nil)
+			result, err := p.checkResult(thread, id, progress != nil, bridge.SupportsQuestions(ctx))
 			if err != nil {
 				return zero, err
 			}

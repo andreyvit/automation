@@ -37,6 +37,8 @@ func historyEvent(thread string, item streamItem) (historyChange, bool, error) {
 			return change, false, nil
 		}
 		return change, m.Role == "user" && m.human() || m.Role == "assistant" && m.Notification == nil, nil
+	case "runtime-request.updated":
+		return change, true, nil
 	case "turn-item.updated":
 		var i turnItem
 		if json.Unmarshal(e.Payload, &i) != nil || i.ThreadID != thread {
@@ -49,7 +51,7 @@ func historyEvent(thread string, item streamItem) (historyChange, bool, error) {
 			change.streaming = i.Streaming
 			change.candidate = bridge.HistoryID(thread, i.MessageID)
 		}
-		return change, i.Type == "assistant_message" || i.Type == "user_message", nil
+		return change, i.Type == "assistant_message" || i.Type == "user_message" || i.Type == "user_input_request", nil
 	case "run.updated", "run.created":
 		var r run
 		if json.Unmarshal(e.Payload, &r) != nil || r.ThreadID != thread {
@@ -142,6 +144,7 @@ type aheadReply struct {
 }
 
 type historyRead struct {
+	question *bridge.Question
 	sequence int64
 	rows     []bridge.HistoryMessage
 	err      error
@@ -240,6 +243,7 @@ func (c *Client) WatchHistory(ctx context.Context, thread string, out chan<- bri
 					b = &historyWindow{}
 				}
 				r.rows, r.err = c.readHistory(readCtx, thread, ws.environment, b)
+				r.question, _ = b.Projection.nextQuestion()
 				r.sequence = b.SnapshotSequence
 				ch <- r
 			}(baseline, result)
@@ -277,9 +281,9 @@ func (c *Client) WatchHistory(ctx context.Context, thread string, out chan<- bri
 			}
 			newest = latest
 			ahead = nextAhead
-			if readingBaseline || len(ids) > 0 || !slices.Equal(previous, r.rows) {
+			if readingBaseline || len(ids) > 0 || !slices.Equal(previous, r.rows) || !sameQuestion(snapshot.Question, r.question) {
 				previous = r.rows
-				snapshot = bridge.HistorySnapshot{Messages: r.rows, NewAssistantIDs: ids}
+				snapshot = bridge.HistorySnapshot{Question: r.question, Messages: r.rows, NewAssistantIDs: ids}
 				send = out
 			}
 		case send <- snapshot:
