@@ -1061,9 +1061,10 @@ struct VoiceScreenView: View {
         voiceState.canTurnMicOn || voiceState.isCapturing
     }
 
-    private func micActionKey(compact: Bool, sendOnce: Bool = false) -> some View {
+    private func micActionKey(compact: Bool) -> some View {
         let micOn = voiceState.canTurnMicOn
-        let shape = sendOnce ? UnevenRoundedRectangle(topLeadingRadius: 16, bottomTrailingRadius: 26) : Keys.right
+        let sendOnce = voiceState.isCapturing && !voiceState.liveDraftText.isEmpty
+        let shape = Keys.right
         return Button {
             guard !agentTouches.blocked, !micActionPending, !isTimerPaused else { return }
             micActionPending = true
@@ -1085,6 +1086,8 @@ struct VoiceScreenView: View {
         .buttonStyle(TactileButtonStyle(shape: shape))
         .accessibilityLabel(micOn ? "Turn on microphone" : sendOnce ? "Send, mute microphone and read new messages aloud" : "Mute microphone and read new messages aloud")
         .disabled(isTimerPaused || micActionPending)
+        // A press that started on Mic off must not send if words arrive mid-press.
+        .id(micOn ? "micOn" : sendOnce ? "sendOnce" : "micOff")
     }
 
     private func orbZone(height: CGFloat, compact: Bool) -> some View {
@@ -1181,12 +1184,6 @@ struct VoiceScreenView: View {
         .overlay(alignment: .topTrailing) {
             if showsMicAction && clearDrag == nil {
                 micActionKey(compact: compact)
-                    .padding(.trailing, 12)
-            }
-        }
-        .overlay(alignment: .bottomTrailing) {
-            if voiceState.isCapturing && !voiceState.liveDraftText.isEmpty && clearDrag == nil {
-                micActionKey(compact: compact, sendOnce: true)
                     .padding(.trailing, 12)
             }
         }
