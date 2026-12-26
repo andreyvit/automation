@@ -252,6 +252,7 @@ private final class RemoteMediaControlBridge: @unchecked Sendable {
 
     func activateForPlayback(
         title: String,
+        playing: Bool = true,
         onPlayPause: @escaping @Sendable () -> Void
     ) {
         lock.withLock {
@@ -284,15 +285,9 @@ private final class RemoteMediaControlBridge: @unchecked Sendable {
         center.nowPlayingInfo = [
             MPMediaItemPropertyTitle: title,
             MPNowPlayingInfoPropertyIsLiveStream: true,
-            MPNowPlayingInfoPropertyPlaybackRate: 1.0,
+            MPNowPlayingInfoPropertyPlaybackRate: playing ? 1.0 : 0.0,
         ]
-        center.playbackState = .playing
-    }
-
-    func clearNowPlayingOnly() {
-        let center = MPNowPlayingInfoCenter.default()
-        center.nowPlayingInfo = nil
-        center.playbackState = .stopped
+        center.playbackState = playing ? .playing : .paused
     }
 
     func deactivateAll() {
@@ -354,7 +349,6 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
 
     // Owned exclusively on `queue`
     private var engine: AVAudioEngine?
-    static let speedKey = "mobile.speakingSpeedTenths"
     static let defaultSpeedTenths = 15
     private var speechTempo: AVAudioUnitTimePitch?
     private var requestedSpeed: Float?
@@ -461,6 +455,33 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
     func currentRouteSnapshot() -> AudioRouteSnapshot {
         queue.sync {
             makeRouteSnapshotLocked()
+        }
+    }
+
+    static var headsetOutput: Bool {
+        guard let output = AVAudioSession.sharedInstance().currentRoute.outputs.first,
+              [.bluetoothHFP, .bluetoothA2DP, .bluetoothLE].contains(output.portType) else { return false }
+        return AudioRouteClassifier.classifyPort(makePortDescriptor(output)) == .airpods
+    }
+
+    private var headsetMicOn: Bool?
+
+    func setHeadsetControls(micOn: Bool?) {
+        queue.async { [self] in
+            guard headsetMicOn != micOn else { return }
+            headsetMicOn = micOn
+            if !isPlayingTTS { updateHeadsetControlsLocked() }
+        }
+    }
+
+    private func updateHeadsetControlsLocked() {
+        guard let headsetMicOn, !outputLossPending, Self.headsetOutput else {
+            remoteMedia.deactivateAll()
+            return
+        }
+        remoteMedia.activateForPlayback(title: headsetMicOn ? "Automation · Mic on" : "Automation · Mic off",
+                                        playing: headsetMicOn) { [weak self] in
+            self?.callbacks.onRemotePlayPause?()
         }
     }
 
@@ -1251,7 +1272,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
         ttsPlayerNode?.stop()
         speechTempo?.reset()
         ttsPlayerNode?.volume = 1
-        remoteMedia.clearNowPlayingOnly()
+        updateHeadsetControlsLocked()
     }
 
     /// A reset can release scheduled buffers before the engine notification reaches our queue.
@@ -1422,7 +1443,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                 if outputLossPending { privacy.select(nil) }
                 outputLossPending = false
                 pendingChoice = nil
-                remoteMedia.deactivateAll()
+                updateHeadsetControlsLocked()
                 if previewID == nil {
                     try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
                 }
@@ -1486,7 +1507,10 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                 pauseForOutputLossLocked()
                 return
             }
-            guard isAudioSessionActive else { return }
+            guard isAudioSessionActive else {
+                if headsetMicOn != nil { updateHeadsetControlsLocked() }
+                return
+            }
             if reason == .newDeviceAvailable || reason == .oldDeviceUnavailable {
                 refreshLocked(disconnected: reason == .oldDeviceUnavailable)
             } else if pendingChoice == nil, let actual, let observedRoute,
@@ -1501,6 +1525,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
                 if changed && actual.output.kind != .builtInSpeaker { playRouteCueLocked(.observed) }
             }
             observedRoute = actualChoice()
+            if !isPlayingTTS { updateHeadsetControlsLocked() }
             if lastRoute != Self.activeRouteIDs() || reason == .routeConfigurationChange {
                 rebuildActiveAudioPipelinesForCurrentFormatLocked()
             }
@@ -1930,7 +1955,7 @@ final class LiveAudioSession: VoiceAudioIO, AudioInput, @unchecked Sendable {
         newEngine.attach(previewNode)
         // Adjust speech independently of the microphone and audio cues.
         let tempo = AVAudioUnitTimePitch()
-        let tenths = UserDefaults.standard.object(forKey: Self.speedKey) as? Int ?? Self.defaultSpeedTenths
+        let tenths = AgentSpeed.read(for: nil)
         tempo.rate = requestedSpeed ?? Float(min(20, max(5, tenths))) / 10
         newEngine.attach(tempo)
         newEngine.connect(ttsNode, to: tempo, format: pcm24kFloatFormat)

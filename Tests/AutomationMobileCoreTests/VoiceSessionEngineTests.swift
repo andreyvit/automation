@@ -466,9 +466,9 @@ private actor FakeT3Transport: T3VoiceTransport, BotLiveHistorySource, BotQuesti
         observed.append(botId)
     }
 
-    func snapshot(_ turns: [VoiceTurn], fresh: Set<String> = [], baseline: Bool = false) async {
+    func snapshot(_ turns: [VoiceTurn], fresh: Set<String> = [], baseline: Bool = false, working: Bool? = nil) async {
         guard let botId = turns.first?.botId else { return }
-        await observers[botId]?(.init(turns: turns, newAssistantIds: fresh, isBaseline: baseline))
+        await observers[botId]?(.init(turns: turns, newAssistantIds: fresh, isBaseline: baseline, working: working))
     }
 
     var historyCount = 0
@@ -878,6 +878,93 @@ final class VoiceSessionEngineTests: XCTestCase {
         return id
     }
 
+    func testSpeedFollowsAgentAndInheritsLegacyValue() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(13, forKey: "mobile.speakingSpeedTenths")
+        AgentSpeed.save(18, for: "chief", defaults: defaults)
+        XCTAssertEqual(AgentSpeed.read(for: "other", defaults: defaults), 13)
+        AgentSpeed.save(12, for: "other", defaults: defaults)
+        XCTAssertEqual(AgentSpeed.read(for: "chief", defaults: defaults), 18)
+        XCTAssertEqual(AgentSpeed.read(for: "other", defaults: defaults), 12)
+    }
+
+    func testHeadsetPreservesDraftWithoutSending() async throws {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.tapOrb()
+        await h.scribeFactory.latestSession?.emit(.partial("Keep this"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Keep this" }
+        await h.engine.toggleHeadsetMic()
+        let muted = await h.engine.currentState()
+        XCTAssertTrue(muted.isPlayMode)
+        XCTAssertFalse(muted.isCapturing)
+        await h.engine.toggleHeadsetMic()
+        let resumed = await h.engine.currentState()
+        XCTAssertTrue(resumed.isCapturing)
+        XCTAssertEqual(resumed.liveDraftText, "Keep this")
+        let sent = await h.transport.dispatched
+        XCTAssertTrue(sent.isEmpty)
+        await h.engine.stopSession()
+        await h.engine.toggleHeadsetMic()
+        let stopped = await h.engine.currentState()
+        XCTAssertFalse(stopped.isCapturing)
+    }
+
+    func testStopParksQueueAndSkipAllLeavesFutureSpeechEnabled() async throws {
+        for play in [true, false] {
+            let h = await EngineHarness.make()
+            defer { Task { await h.engine.shutdown() } }
+            if play { await h.engine.startPlayMode() } else { await h.engine.tapOrb() }
+            let rows = [historyRow("a","First"), historyRow("b","Second"), historyRow("c","Third")]
+            await h.transport.snapshot(rows, fresh: ["a","b","c"])
+            await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+            await h.clock.advance(by: 0.12)
+            await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+            await h.engine.stopSession()
+            await h.clock.advance(by: 1)
+            if play { await h.engine.startPlayMode() } else { await h.engine.tapOrb() }
+            await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+            await h.clock.advance(by: 0.12)
+            await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+            await h.engine.skipAllReplies(botID: EngineHarness.chiefBot.id)
+            await h.transport.snapshot(rows + [historyRow("d","Later")], fresh: ["d"])
+            await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+            await h.clock.advance(by: 0.12)
+            await h.clock.waitUntil { h.recorder.snapshot().filter { $0.kind == "ttsPlay:start" }.count == 3 }
+            let state = await h.engine.currentState()
+            XCTAssertEqual(state.lastSpokenTurnID, "history-d")
+            XCTAssertEqual(state.isPlayMode, play)
+        }
+    }
+
+    func testWorkingTicksAfterProgressAndDelegatedWork() async throws {
+        for play in [true, false] {
+            let h = await EngineHarness.make()
+            defer { Task { await h.engine.shutdown() } }
+            let owner = try await sendQuestion(h, play: play)
+            let thread = EngineHarness.chiefBot.threadId
+            let rows = [historyRow("a", "Checking")]
+            await h.transport.snapshot(rows, working: true)
+            await h.transport.emit(.commentary(threadId: thread, runId: "run", userMessageId: owner, messageId: "a", text: "Checking"))
+            await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+            await h.clock.advance(by: 0.12)
+            await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 5) }
+            await h.clock.advance(by: 5)
+            await h.clock.waitUntil { h.recorder.snapshot().contains { $0.kind == "softTick" } }
+            await h.transport.emit(.completed(threadId: thread, runId: "run", userMessageId: owner, answerText: "Delegated", messageId: "b"))
+            await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+            await h.clock.advance(by: 0.12)
+            await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 5) }
+            await h.clock.advance(by: 5)
+            await h.clock.waitUntil { h.recorder.snapshot().filter { $0.kind == "softTick" }.count == 2 }
+            await h.transport.snapshot(rows, working: false)
+            await h.clock.advance(by: 10)
+            XCTAssertEqual(h.recorder.snapshot().filter { $0.kind == "softTick" }.count, 2)
+        }
+    }
+
     func testAcceptedUpdateSurvivesSteerWithoutReplayingOldEventsOrFinals() async throws {
         for order in ["draft", "preparing", "historyFirst", "lostAck"] {
             let h = await EngineHarness.make()
@@ -943,7 +1030,7 @@ final class VoiceSessionEngineTests: XCTestCase {
         }
     }
 
-    func testUnstartedUpdateResumesOnlyAfterRouteLossInSameChat() async throws {
+    func testUnstartedUpdateResumesAfterRouteLossOrStopInSameChat() async throws {
         for action in ["route", "stop", "switch", "tap"] {
             let h = await EngineHarness.make()
             defer { Task { await h.engine.shutdown() } }
@@ -974,7 +1061,7 @@ final class VoiceSessionEngineTests: XCTestCase {
             let state = await h.engine.currentState()
             XCTAssertNil(state.playingTurnID)
             XCTAssertNil(state.lastSpokenTurnID)
-            if action == "route" {
+            if action == "route" || action == "stop" {
                 await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
                 await h.clock.advance(by: 0.12)
                 await h.clock.waitUntil { await h.engine.currentState().lastSpokenTurnID != nil }
@@ -982,7 +1069,7 @@ final class VoiceSessionEngineTests: XCTestCase {
                 await h.clock.advance(by: 1)
             }
             let calls = await h.tts.calls
-            XCTAssertEqual(calls.filter { $0.text == "Important progress" }.count, action == "route" ? 2 : 1, action)
+            XCTAssertEqual(calls.filter { $0.text == "Important progress" }.count, action == "route" || action == "stop" ? 2 : 1, action)
         }
     }
 

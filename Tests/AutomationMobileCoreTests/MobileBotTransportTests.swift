@@ -52,7 +52,7 @@ private final class BotProtocol: URLProtocol, @unchecked Sendable {
             }.joined(separator: ",")
             let baseline = """
             {}
-            {"type":"snapshot","question":{"requestId":"q1","text":"When?"},"messages":[\(user),\(rows),\(old)],"newAssistantIds":["old"]}
+            {"type":"snapshot","working":true,"question":{"requestId":"q1","text":"When?"},"messages":[\(user),\(rows),\(old)],"newAssistantIds":["old"]}
 
             """
             body = attempt == 1 ? baseline : baseline + """
@@ -208,6 +208,8 @@ final class MobileBotTransportTests: XCTestCase {
         var frames: [BotHistorySnapshot] = []
         for await snapshot in snapshots { frames.append(snapshot) }
         XCTAssertEqual(frames.first?.question, BotQuestion(requestId: "q1", text: "When?"))
+        XCTAssertEqual(frames.first?.working, true)
+        XCTAssertNil(frames.last?.working)
         XCTAssertNil(frames.last?.question)
         XCTAssertEqual(frames.first?.turns.count, 20)
         XCTAssertEqual(frames.first?.turns.first?.fullText, "<mobile_voice>quoted</mobile_voice>")

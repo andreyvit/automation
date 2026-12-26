@@ -90,12 +90,14 @@ protocol BotQuestionTransport: Sendable {
 }
 
 struct BotHistorySnapshot: Sendable {
+    let working: Bool?
     let question: BotQuestion?
     let turns: [VoiceTurn]
     let newAssistantIds: Set<String>
     let isBaseline: Bool
 
-    init(turns: [VoiceTurn], newAssistantIds: Set<String>, isBaseline: Bool = false, question: BotQuestion? = nil) {
+    init(turns: [VoiceTurn], newAssistantIds: Set<String>, isBaseline: Bool = false, question: BotQuestion? = nil, working: Bool? = nil) {
+        self.working = working
         self.question = question
         self.turns = turns
         self.newAssistantIds = newAssistantIds
@@ -439,6 +441,7 @@ extension MobileBotTransport {
         }
         let type: String?
         let question: BotQuestion?
+        let working: Bool?
         let newAssistantIds: [String]?
         let messages: [Message]
     }
@@ -523,7 +526,7 @@ extension MobileBotTransport {
                         suppressed.formUnion(fresh)
                     }
                     await receive(BotHistorySnapshot(turns: turns, newAssistantIds: fresh, isBaseline: isBaseline,
-                                                     question: snapshot.question))
+                                                     question: snapshot.question, working: snapshot.working))
                     isBaseline = false
                 }
                 guard !Task.isCancelled else { return }

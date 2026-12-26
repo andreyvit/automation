@@ -680,6 +680,7 @@ public actor VoiceSessionEngine {
             return ready
         }
         var pendingRepliesToSpeak: [VoiceTurn] = []
+        var stoppedReplies: [VoiceTurn] = []
         var activeRuns: [String: BotRunState] = [:]
         var activeRunOrder: [String] = []
         var acceptedUserMessageIds: Set<String> = []
@@ -845,6 +846,8 @@ public actor VoiceSessionEngine {
     private var actionButtonDefaultBotId: String?
     private var foreground = true
     private var historyGeneration = 0
+    private var historyWorking = false
+    private let historyWaitKey = "history:working"
     private var awaitingBaseline = false
     private var awaitingOwners = Set<String>()
     private var canPlay: Bool { isPlayMode && foreground }
@@ -887,6 +890,7 @@ public actor VoiceSessionEngine {
 
     private func cancelHistory() {
         cancelQuestionTimer()
+        clearHistoryWork()
         historyTask?.cancel()
         historyTask = nil
         cancelHistoryRecovery()
@@ -929,12 +933,23 @@ public actor VoiceSessionEngine {
         }
         historyTask = Task { [weak self] in
             await live.observeHistory(botId: bot.id, onFailure: { [weak self] in
-                await self?.startHistoryRequest(for: bot, generation: generation)
+                await self?.historyDisconnected(bot, generation: generation)
             }) { [weak self] snapshot in
                 await self?.applyHistory(snapshot, for: bot, generation: generation)
             }
-            await self?.startHistoryRequest(for: bot, generation: generation)
+            await self?.historyDisconnected(bot, generation: generation)
         }
+    }
+
+    private func clearHistoryWork() {
+        historyWorking = false
+        if slowWaitRunKey == historyWaitKey { cancelSlowWaitTimer() }
+    }
+
+    private func historyDisconnected(_ bot: BotProfile, generation: Int) {
+        guard generation == historyGeneration else { return }
+        clearHistoryWork()
+        startHistoryRequest(for: bot, generation: generation)
     }
 
     private func startHistoryRequest(for bot: BotProfile, generation: Int) {
@@ -973,6 +988,7 @@ public actor VoiceSessionEngine {
         let acceptsSpeech = isPlayMode || activeScribe != nil || (isCurrentlySpeaking && !micOffReplay && urgentAlertReturnTarget == nil)
         guard !fromREST || historyState == .loading else { return }
         if !fromREST {
+            historyWorking = snapshot.working == true
             let question = snapshot.question.flatMap { $0.requestId == state.answeredRequestID ? nil : $0 }
             if question?.requestId != state.presentedQuestion?.requestId {
                 state.presentedQuestion = nil
@@ -1349,6 +1365,7 @@ public actor VoiceSessionEngine {
         public let acceptedUserMessageIds: Set<String>
         public let settledUserMessageIds: Set<String>
         public let pendingReplies: [VoiceTurn]
+        public let stoppedReplies: [VoiceTurn]
         public let unheard: String?
         public let draftRequestID: String?
         public let mixedSpeech: Bool
@@ -1363,6 +1380,7 @@ public actor VoiceSessionEngine {
             acceptedUserMessageIds: Set<String> = [],
             settledUserMessageIds: Set<String> = [],
             pendingReplies: [VoiceTurn] = [],
+            stoppedReplies: [VoiceTurn] = [],
             unheard: String? = nil,
             mixedSpeech: Bool = false,
             draftRequestID: String? = nil
@@ -1376,6 +1394,7 @@ public actor VoiceSessionEngine {
             self.acceptedUserMessageIds = acceptedUserMessageIds
             self.settledUserMessageIds = settledUserMessageIds
             self.pendingReplies = pendingReplies
+            self.stoppedReplies = stoppedReplies
             self.unheard = unheard
             self.mixedSpeech = mixedSpeech
             self.draftRequestID = draftRequestID
@@ -1415,6 +1434,7 @@ public actor VoiceSessionEngine {
                     acceptedUserMessageIds: state.acceptedUserMessageIds,
                     settledUserMessageIds: state.settledUserMessageIds,
                     pendingReplies: state.pendingRepliesToSpeak,
+                    stoppedReplies: state.stoppedReplies,
                     unheard: state.unheard,
                     mixedSpeech: state.mixedSpeech,
                     draftRequestID: state.draftRequestID
@@ -1435,6 +1455,7 @@ public actor VoiceSessionEngine {
             state.unheard = saved.unheard
             state.mixedSpeech = saved.mixedSpeech
             state.pendingRepliesToSpeak = saved.pendingReplies
+            state.stoppedReplies = saved.stoppedReplies
             state.settledRunIDs.formUnion(saved.turns.compactMap(\.runId))
             if !saved.draft.isEmpty {
                 state.draft = saved.draft
@@ -1636,10 +1657,17 @@ public actor VoiceSessionEngine {
         audioSuspendedByDisconnect = false
         activeError = nil
         statusBanner = nil
-        botStates[bot.id]?.pendingRepliesToSpeak.removeAll()
+        restoreStoppedReplies(for: bot)
         if !isCurrentlySpeaking { restorePlayPhase(bot) }
         publishState()
+        playPendingIfReady(for: bot)
         await startObservingTransport()
+    }
+
+    private func restoreStoppedReplies(for bot: BotProfile) {
+        guard let parked = botStates[bot.id]?.stoppedReplies, !parked.isEmpty else { return }
+        botStates[bot.id]?.stoppedReplies.removeAll()
+        pendingUpdates.insert(contentsOf: parked, at: 0)
     }
 
     private func restorePlayPhase(_ bot: BotProfile) {
@@ -1688,9 +1716,13 @@ public actor VoiceSessionEngine {
     }
 
     public func sendAndStop(awaitingOnly: Bool = false) async {
+        await sendAndStop(awaitingOnly: awaitingOnly, parkDraft: false)
+    }
+
+    private func sendAndStop(awaitingOnly: Bool, parkDraft: Bool) async {
         guard let bot = activeBotProfile(), activeScribe != nil, !isCurrentlySpeaking,
               let state = botStates[bot.id], !finalizing else { return }
-        if !state.visibleDraft.isEmpty {
+        if !parkDraft, !state.visibleDraft.isEmpty {
             guard state.pendingDispatch == nil, !state.isCommittingOrDispatching else { return }
             guard !awaitingOnly else {
                 statusBanner = "Unsent dictation. Say “Send and stop listening” to send it."
@@ -1712,7 +1744,7 @@ public actor VoiceSessionEngine {
             } else {
                 restorePlayPhase(bot)
             }
-            await stopListeningPipeline(preserveProvisional: false)
+            await stopListeningPipeline(preserveProvisional: parkDraft)
             guard isPlayMode else { return }
             publishState()
             playPendingIfReady(for: bot)
@@ -2067,6 +2099,7 @@ public actor VoiceSessionEngine {
         // this point belong in the automatic queue, after the explicit suffix.
         pendingUpdates.removeAll()
         state.pendingRepliesToSpeak.removeAll()
+        state.stoppedReplies.removeAll()
         let known = playable.compactMap(\.canonicalMessageId)
         state.replayedHistoryIDs.formUnion(state.bufferedIDs.intersection(known))
         state.handledIDs.formUnion(known)
@@ -2111,9 +2144,61 @@ public actor VoiceSessionEngine {
         return false
     }
 
+    public func skipAllReplies(botID: String) async {
+        guard let bot = activeBotProfile(), bot.id == botID, var state = botStates[botID] else { return }
+        state.pendingRepliesToSpeak.removeAll()
+        state.stoppedReplies.removeAll()
+        state.replayedHistoryIDs.formUnion(state.bufferedIDs)
+        state.handledIDs.formUnion(state.bufferedIDs)
+        state.bufferedIDs.removeAll()
+        state.replayCursorID = nil
+        botStates[botID] = state
+        pendingUpdates.removeAll()
+        guard isCurrentlySpeaking, deliveryTurn?.queueKind != .question, urgentAlertReturnTarget == nil else {
+            publishState()
+            return
+        }
+        let generation = sessionGeneration
+        let listen = replayBatch?.autoListen ?? (!isPlayMode && !micOffReplay)
+        let paused = replayBatch?.returnToPause == true
+        cancelPostSpeechTask()
+        await cancelSpeakingPlayback()
+        guard generation == sessionGeneration, activeBotId == botID, speakingTask == nil else { return }
+        if listen {
+            if activeScribe != nil {
+                phase = .listening(hasDraft: !state.visibleDraft.isEmpty)
+                if state.visibleDraft.isEmpty, let run = state.primaryActiveRun {
+                    restorePhaseForActiveRun(run, bot: bot)
+                } else { scheduleIdleCutoff(for: bot) }
+                publishState()
+                playPendingIfReady(for: bot)
+            } else { await resumeCaptureAndReplies(for: bot) }
+        } else {
+            if isPlayMode { restorePlayPhase(bot) }
+            else { phase = paused ? .paused(hasDraft: !state.visibleDraft.isEmpty, undoDiscardDeadline: nil) : .idle }
+            publishState()
+            if !playPendingIfReady(for: bot) { await audioIO.deactivateSession() }
+        }
+    }
+
     /// Stops all active audio and returns to `.idle`, deactivating the audio session.
     public func stopSession(preserveDraft: Bool = true, signalStop: Bool = false) async {
         VoiceDiagnostics.record("stopSession", activeBotId ?? "")
+        // Park before sessionGeneration invalidates the live queue. A reply
+        // already audible has been consumed, but preparation is still unheard.
+        if preserveDraft, let id = activeBotId, var state = botStates[id] {
+            var seen = Set(state.stoppedReplies.map(\.id))
+            var queue = pendingUpdates
+            if !playbackStarted, let turn = deliveryTurn { queue.insert(turn, at: 0) }
+            queue += state.pendingRepliesToSpeak
+            if let batch = replayBatch {
+                queue = batch.remaining.compactMap { key in state.turns.first { $0.id == key } } + queue
+            }
+            state.stoppedReplies += queue.filter {
+                $0.botId == id && $0.queueKind != .disposable && $0.queueKind != .question && seen.insert($0.id).inserted
+            }
+            botStates[id] = state
+        }
         sessionGeneration &+= 1
         let expected = sessionGeneration
         speechEpoch &+= 1
@@ -2139,8 +2224,8 @@ public actor VoiceSessionEngine {
         }
 
         for id in botStates.keys {
-            botStates[id]?.pendingRepliesToSpeak.removeAll()
-            botStates[id]?.bufferedIDs.removeAll()
+            if !preserveDraft || id == activeBotId { botStates[id]?.pendingRepliesToSpeak.removeAll() }
+            if !preserveDraft { botStates[id]?.stoppedReplies.removeAll() }
         }
         phase = .idle
         statusBanner = nil
@@ -2296,7 +2381,37 @@ public actor VoiceSessionEngine {
         )
     }
 
-    /// Handles physical/remote play-pause interrupts (AirPods stem, steering wheel, Lock Screen).
+    /// A headset press never sends the draft. Keep it for the next unmute.
+    public func toggleHeadsetMic() async {
+        guard !audioSuspendedByDisconnect, !isPausedPhase, !isOfflinePhase,
+              !finalizing, urgentAlertReturnTarget == nil, let bot = activeBotProfile(),
+              !micOffReplay, botStates[bot.id]?.isCommittingOrDispatching != true else { return }
+        if isPlayMode {
+            guard foreground else { return }
+            if isCurrentlySpeaking { await interruptSpeakingAndListen(for: bot) }
+            else { await turnMicOn() }
+            return
+        }
+        if isCurrentlySpeaking {
+            isPlayMode = true
+            activeBargeInToken = nil
+            cancelIntentProbe()
+            publishState()
+            await audioIO.stopBargeInMonitoring()
+            return
+        }
+        await turnMicOff()
+    }
+
+    public func turnMicOff() async {
+        guard activeScribe != nil, !isCurrentlySpeaking, !finalizing, !isPlayMode else { return }
+        cancelGatekeeper()
+        cancelGraceTimer()
+        speechEpoch &+= 1
+        await sendAndStop(awaitingOnly: true, parkDraft: true)
+    }
+
+    /// Handles non-headset remote play-pause interrupts.
     /// - While `.speaking`: interrupts playback and opens mic (identical to Action Button / tap interrupt).
     /// - While `.listening(hasDraft: true)` / `.holding` / `.grace`: sends draft.
     /// - While `.idle`: starts listening.
@@ -2738,6 +2853,7 @@ public actor VoiceSessionEngine {
 
     private func startSessionListening(for bot: BotProfile) async {
         sessionGeneration &+= 1
+        restoreStoppedReplies(for: bot)
         clearAfterBargeIn()
         audioSuspendedByDisconnect = false
         activeError = nil
@@ -5277,6 +5393,15 @@ public actor VoiceSessionEngine {
 
     // MARK: - Timers (Slow Wait, Idle Cutoff, Patient Holding, Undo)
 
+    // A parent run can finish before the work it handed off. Only use the
+    // live thread signal in gaps where there is no phone-owned run timer.
+    private func shouldTickForHistory(_ state: PerBotState) -> Bool {
+        guard historyWorking, state.primaryActiveRun == nil, state.pendingQuestion == nil,
+              state.presentedQuestion == nil, !isCurrentlySpeaking, canQueueProgress(state),
+              urgentAlertReturnTarget == nil else { return false }
+        return isPlayMode ? phase == .idle : phase.isListeningLike
+    }
+
     private func startSlowWaitCues(for bot: BotProfile, runKey: String) {
         guard botStates[bot.id]?.presentedQuestion == nil, (!isPlayMode || foreground), slowWaitRunKey != runKey else { return }
         cancelSlowWaitTimer()
@@ -5309,7 +5434,9 @@ public actor VoiceSessionEngine {
         // A cancelled task may wake after its replacement starts for the same message.
         guard !Task.isCancelled, slowWaitRunKey == runKey else { return false }
         if activeBotId == botId, botStates[botId]?.presentedQuestion == nil, !isPlayMode || foreground {
-            if case .working = phase { return true }
+            if runKey == historyWaitKey {
+                if let state = botStates[botId], shouldTickForHistory(state) { return true }
+            } else if case .working = phase { return true }
             if phase.isListeningLike, !followUpStarted, botStates[botId]?.dispatchingMessageID == runKey { return true }
         }
         cancelSlowWaitTimer()
@@ -5642,6 +5769,11 @@ public actor VoiceSessionEngine {
             if requestID != state.draftRequestID { botStates[id]?.draftRequestID = requestID }
         }
         updateQuestionTimer()
+        if let bot = activeBotProfile(), let state = botStates[bot.id], shouldTickForHistory(state) {
+            if slowWaitTask == nil { startSlowWaitCues(for: bot, runKey: historyWaitKey) }
+        } else if slowWaitRunKey == historyWaitKey {
+            cancelSlowWaitTimer()
+        }
         saveChangedDrafts()
         if lastLoggedPhase != phase {
             lastLoggedPhase = phase

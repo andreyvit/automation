@@ -607,7 +607,9 @@ struct VoiceScreenView: View {
     private var playbackControls: some View {
         HStack(spacing: Keys.gap) {
             ReplayKey(replay: voiceState.replayID, previous: voiceState.previousID,
-                      next: voiceState.nextID, latest: voiceState.latestID) { id in
+                      next: voiceState.nextID, latest: voiceState.latestID, skip: {
+                if !agentTouches.blocked { appState.skipAllReplies() }
+            }) { id in
                 guard !agentTouches.blocked else { return }
                 replayTranscript(id)
             }
@@ -720,7 +722,7 @@ struct VoiceScreenView: View {
 
     // MARK: - Whisper-Quiet Top Status Pill (44pt+ Tap Target)
 
-    @AppStorage(LiveAudioSession.speedKey) private var speedTenths = LiveAudioSession.defaultSpeedTenths
+    private var speedTenths: Int { appState.currentSpeed }
 
     @GestureState private var speedDrag: Int?
     @GestureState private var clearDrag: CGFloat?
@@ -1056,13 +1058,12 @@ struct VoiceScreenView: View {
     @State private var micActionPending = false
 
     private var showsMicAction: Bool {
-        (voiceState.canTurnMicOn && voiceState.phase != .idle) || (voiceState.isCapturing && (!voiceState.liveDraftText.isEmpty || voiceState.isBusy))
+        voiceState.canTurnMicOn || voiceState.isCapturing
     }
 
-    private func micActionKey(compact: Bool) -> some View {
+    private func micActionKey(compact: Bool, sendOnce: Bool = false) -> some View {
         let micOn = voiceState.canTurnMicOn
-        let awaiting = voiceState.liveDraftText.isEmpty
-        let shape = Keys.right
+        let shape = sendOnce ? UnevenRoundedRectangle(topLeadingRadius: 16, bottomTrailingRadius: 26) : Keys.right
         return Button {
             guard !agentTouches.blocked, !micActionPending, !isTimerPaused else { return }
             micActionPending = true
@@ -1070,18 +1071,19 @@ struct VoiceScreenView: View {
             Task {
                 defer { micActionPending = false }
                 if micOn { await appState.turnMicOn() }
-                else { await appState.sendAndStop(awaitingOnly: awaiting) }
+                else if sendOnce { await appState.sendAndStop() }
+                else { await appState.turnMicOff() }
                 try? await Task.sleep(for: .milliseconds(300))
             }
         } label: {
-            Label(micOn ? "Mic on" : awaiting ? "Mic off" : "Send once", systemImage: micOn ? "mic.fill" : awaiting ? "mic.slash.fill" : "1.circle")
+            Label(micOn ? "Mic on" : sendOnce ? "Send once" : "Mic off", systemImage: micOn ? "mic.fill" : sendOnce ? "1.circle" : "mic.slash.fill")
                 .font(Keys.small)
                 .frame(width: 124, height: compact ? 44 : 48)
                 .background(activeAccent.opacity(0.27), in: shape)
                 .contentShape(shape)
         }
         .buttonStyle(TactileButtonStyle(shape: shape))
-        .accessibilityLabel(micOn ? "Turn on microphone" : awaiting ? "Mute microphone and read new messages aloud" : "Send, mute microphone and read new messages aloud")
+        .accessibilityLabel(micOn ? "Turn on microphone" : sendOnce ? "Send, mute microphone and read new messages aloud" : "Mute microphone and read new messages aloud")
         .disabled(isTimerPaused || micActionPending)
     }
 
@@ -1179,6 +1181,12 @@ struct VoiceScreenView: View {
         .overlay(alignment: .topTrailing) {
             if showsMicAction && clearDrag == nil {
                 micActionKey(compact: compact)
+                    .padding(.trailing, 12)
+            }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if voiceState.isCapturing && !voiceState.liveDraftText.isEmpty && clearDrag == nil {
+                micActionKey(compact: compact, sendOnce: true)
                     .padding(.trailing, 12)
             }
         }
@@ -1537,14 +1545,15 @@ private struct HoldSurface: View {
 
 private struct ReplayKey: View {
     enum Target: Int {
-        case previous = -1, replay = 0, next = 1, latest = 2
+        case previous = -1, replay = 0, next = 1, latest = 2, skip = 3
 
         static func at(_ y: CGFloat) -> Self? {
             switch y {
             case -64..<0: .previous
             case 0...56: .replay
-            case 56..<118: .next
-            case 118...180: .latest
+            case 56..<100: .next
+            case 100..<148: .latest
+            case 148...196: .skip
             default: nil
             }
         }
@@ -1554,6 +1563,7 @@ private struct ReplayKey: View {
     let previous: String?
     let next: String?
     let latest: String?
+    let skip: () -> Void
     let play: (String) -> Void
     @GestureState private var drag: CGFloat?
 
@@ -1564,7 +1574,7 @@ private struct ReplayKey: View {
         if y < -64 && event.velocity.height < -500 { return -64 }
         // A quick single-step flick can overshoot Next. Settling on the
         // second key selects Latest, even when Next is unavailable.
-        if next != nil && y >= 118 && event.velocity.height > 500 { return 88 }
+        if next != nil && y >= 100 && event.velocity.height > 500 { return 88 }
         return y
     }
 
@@ -1573,11 +1583,11 @@ private struct ReplayKey: View {
             .font(Keys.small)
             .lineLimit(1).minimumScaleFactor(0.7)
             .foregroundStyle(.white.opacity(enabled ? 1 : 0.45))
-            .frame(maxWidth: 116, minHeight: 52)
+            .frame(maxWidth: 116, minHeight: 44)
             .background(enabled && drag.flatMap(Target.at) == target ? Color.blue : Color(white: 0.19), in: Keys.shape)
             .overlay(Keys.shape.strokeBorder(.white.opacity(0.25)))
             .shadow(radius: 6)
-            .offset(y: CGFloat(target.rawValue) * 60)
+            .offset(y: target == .previous ? -60 : CGFloat(target.rawValue) * 48)
     }
 
     var body: some View {
@@ -1596,10 +1606,12 @@ private struct ReplayKey: View {
                     case .previous: previous
                     case .next: next
                     case .latest: latest
+                    case .skip: nil
                     case .replay: replay
                     case nil: nil
                     }
-                    if let id { play(id) }
+                    if position(event).flatMap(Target.at) == .skip { skip() }
+                    else if let id { play(id) }
                 })
             .overlay {
                 if drag != nil {
@@ -1607,6 +1619,7 @@ private struct ReplayKey: View {
                         wing(.previous, "Previous", "backward.end.fill", previous != nil)
                         wing(.next, "Next", "forward.end.fill", next != nil)
                         wing(.latest, "Latest", "forward.end.alt.fill", latest != nil)
+                        wing(.skip, "Skip all", "forward.fill", true)
                     }
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
@@ -1621,6 +1634,7 @@ private struct ReplayKey: View {
                 if let previous { Button("Previous reply") { play(previous) } }
                 if let next { Button("Next reply") { play(next) } }
                 if let latest { Button("Latest reply") { play(latest) } }
+                Button("Skip all") { skip() }
             }
             .disabled(replay == nil)
             .opacity(replay == nil ? 0.4 : 1)

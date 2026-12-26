@@ -5,7 +5,6 @@ import UserNotifications
 
 struct SettingsView: View {
     @Bindable var appState: AppState
-    @AppStorage(LiveAudioSession.speedKey) private var speedTenths = LiveAudioSession.defaultSpeedTenths
     @Environment(\.dismiss) private var dismiss
 
     @State private var protectedAction: VoiceCommand?
@@ -133,14 +132,11 @@ struct SettingsView: View {
                 }
 
                 Section("Speech & Display") {
-                    Stepper(value: $speedTenths, in: 5...20) {
+                    Stepper(value: Binding(get: { appState.currentSpeed }, set: { appState.setVoiceSpeed($0) }), in: 5...20) {
                         LabeledContent("Speaking speed") {
-                            Text("\(Double(speedTenths) / 10, specifier: "%.1f")×")
+                            Text("\(Double(appState.currentSpeed) / 10, specifier: "%.1f")×")
                                 .monospacedDigit()
                         }
-                    }
-                    .onChange(of: speedTenths) { _, value in
-                        appState.setVoiceSpeed(value)
                     }
 
                     Toggle("Keep screen on while charging", isOn: $appState.keepScreenOnWhileCharging)

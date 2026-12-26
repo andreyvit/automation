@@ -98,6 +98,7 @@ final class AppState {
     var pendingEnrollmentLinkError: String?
     var pendingEnrolledCredentials: PendingEnrolledServerCredentials?
     var voiceState: VoiceUIState
+    private(set) var currentSpeed = LiveAudioSession.defaultSpeedTenths
     var activeUrgentAlert: UrgentAlert?
     var activeUrgentAlertValidationError: String?
     var unreadUrgentAlertBotIds: Set<String> = []
@@ -235,6 +236,7 @@ final class AppState {
         self.selectedBotId = resolvedBotId
         self.voiceState = VoiceUIState.empty(bots: storedBundle?.bots ?? [], selectedBotId: resolvedBotId)
 
+        restoreSpeed(for: resolvedBotId)
         if let storedBundle {
             syncWidgetSnapshot(from: storedBundle)
         } else if !bundleLoadFailed {
@@ -343,6 +345,11 @@ final class AppState {
     func retryHistory() {
         guard let id = voiceState.activeBot?.id else { return }
         Task { [voiceEngine] in await voiceEngine?.retryHistory(botID: id) }
+    }
+
+    func skipAllReplies() {
+        guard let botID = voiceState.activeBot?.id else { return }
+        Task { await voiceEngine?.skipAllReplies(botID: botID) }
     }
 
     func replayTurn(id: String) {
@@ -459,6 +466,7 @@ final class AppState {
         if active { liveAudioSession.refreshAudioRoute() }
         guard voiceForeground != active else { return }
         voiceForeground = active
+        updateHeadsetControls()
         Task { [voiceEngine] in await voiceEngine?.setForeground(active) }
     }
 
@@ -468,6 +476,8 @@ final class AppState {
     }
 
     func turnMicOn() async { await voiceEngine?.turnMicOn() }
+
+    func turnMicOff() async { await voiceEngine?.turnMicOff() }
 
     func sendAndStop(awaitingOnly: Bool = false) async {
         await voiceEngine?.sendAndStop(awaitingOnly: awaitingOnly)
@@ -1020,7 +1030,15 @@ final class AppState {
 
         liveAudioSession.setCallbacks(
             onRemotePlayPause: {
-                Task { await engine.handleRemotePlayPauseInterrupt() }
+                if LiveAudioSession.headsetOutput {
+                    Task { await engine.toggleHeadsetMic() }
+                } else {
+                    Task {
+                        // A delayed headset command after disconnect must never send a draft.
+                        guard case .speaking = await engine.currentState().phase else { return }
+                        await engine.handleRemotePlayPauseInterrupt()
+                    }
+                }
             },
             onRouteDisconnected: {
                 Task { await engine.handleAudioRouteDisconnected() }
@@ -1069,11 +1087,18 @@ final class AppState {
         } else if !snapshot.uploadingPhoto {
             finishPhotoBackgroundTime()
         }
+        if voiceState.activeBot?.id != snapshot.activeBot?.id { restoreSpeed(for: snapshot.activeBot?.id) }
         voiceState = snapshot
+        updateHeadsetControls()
         // Play can be silent between replies. Audio teardown does not end the session.
         if wasActive != isVoiceSessionActive {
             liveAudioSession.setVoiceSessionActive(isVoiceSessionActive)
         }
+    }
+
+    private func updateHeadsetControls() {
+        let enabled = voiceState.isCapturing || (voiceForeground && voiceState.isPlayMode)
+        liveAudioSession.setHeadsetControls(micOn: enabled ? !voiceState.isPlayMode : nil)
     }
 
     private func applyAudioRouteSnapshot(_ snapshot: AudioRouteSnapshot) {
@@ -1763,14 +1788,18 @@ private struct EchoProbe: Sendable {
 #endif
 
 extension AppState {
-    private var currentSpeed: Int {
-        UserDefaults.standard.object(forKey: LiveAudioSession.speedKey) as? Int ?? LiveAudioSession.defaultSpeedTenths
+
+    private func restoreSpeed(for id: String?) {
+        currentSpeed = AgentSpeed.read(for: id)
+        liveAudioSession.setSpeakingSpeed(tenths: currentSpeed)
     }
 
     func setVoiceSpeed(_ value: Int) {
         VoiceDiagnostics.record("speed", String(value))
         let speed = min(20, max(5, value))
-        UserDefaults.standard.set(speed, forKey: LiveAudioSession.speedKey)
+        guard let id = selectedBot?.id else { return }
+        AgentSpeed.save(speed, for: id)
+        currentSpeed = speed
         liveAudioSession.setSpeakingSpeed(tenths: speed)
         refreshWalk()
     }
