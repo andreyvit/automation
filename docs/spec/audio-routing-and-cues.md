@@ -51,6 +51,7 @@ Current mic order is USB, wired headset, phone, then wireless. Output order is w
 | Cue | Meaning |
 | --- | --- |
 | Ready | You can speak. |
+| Microphone off | A descending pair confirms mute by ear, distinct from Ready. Andrey via Mobile, 26 Dec 2026 at 13:58 · Build 24. |
 | Send | Dispatch started. Start the next thought now. Only the Sent indicator confirms acceptance. |
 | Soft tick | Still waiting. First at five seconds, then every five seconds, even on a slow connection. |
 | Error | Sending failed. Keep the draft available. |

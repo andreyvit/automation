@@ -24,6 +24,7 @@ public enum AudioEarcon: String, Sendable, Equatable, CaseIterable {
     case routeChanged
     case otherChatReply
     case ready
+    case micOff
     case sent
     case stopCountdown, sessionStopped
     case replyWaiting
@@ -387,6 +388,7 @@ public struct VoiceUIState: Sendable, Equatable {
     public let liveDraftText: String
     public let liveDraftPreview: String
     public let canTurnMicOn: Bool
+    public let hasUnconfirmedSpeech: Bool
     public let isCapturing: Bool
     public let isPlayMode: Bool
     public let statusBanner: String?
@@ -412,6 +414,7 @@ public struct VoiceUIState: Sendable, Equatable {
         liveDraftPreview: String? = nil,
         lastSpokenTurnID: String? = nil,
         canTurnMicOn: Bool = false,
+        hasUnconfirmedSpeech: Bool = false,
         isCapturing: Bool = false,
         isPlayMode: Bool = false,
         replayCursorID: String? = nil,
@@ -448,6 +451,7 @@ public struct VoiceUIState: Sendable, Equatable {
         self.liveDraftText = liveDraftText
         self.liveDraftPreview = liveDraftPreview ?? liveDraftText
         self.canTurnMicOn = canTurnMicOn
+        self.hasUnconfirmedSpeech = hasUnconfirmedSpeech
         self.isCapturing = isCapturing
         self.statusBanner = statusBanner
         self.isBusy = isBusy
@@ -1123,6 +1127,7 @@ public actor VoiceSessionEngine {
         }
     }
     private var route = CaptureRoute()
+    private var muteDuringSend: UInt64?
     private var finalizingGeneration: UInt64?
     private var finalizing: Bool { finalizingGeneration == scribeGeneration }
     private var onsetTask: Task<Void, Never>?
@@ -1317,6 +1322,7 @@ public actor VoiceSessionEngine {
             liveDraftPreview: activeState.visibleDraft.isEmpty ? "" : activeState.caption.display(activeState.visibleDraft),
             lastSpokenTurnID: activeState.lastSpokenTurnID,
             canTurnMicOn: canTurnMicOn,
+            hasUnconfirmedSpeech: canSendCandidate,
             isCapturing: activeScribe != nil,
             isPlayMode: isPlayMode,
             replayCursorID: activeState.replayCursorID ?? (playbackStarted ? activeState.lastSpokenTurnID : nil),
@@ -1747,8 +1753,9 @@ public actor VoiceSessionEngine {
             await stopListeningPipeline(preserveProvisional: parkDraft)
             guard isPlayMode else { return }
             publishState()
+            if canPlay { await audioCues.playEarcon(.micOff) }
+            guard isPlayMode, activeBotId == bot.id else { return }
             playPendingIfReady(for: bot)
-            if canPlay, state.isBusy, !isCurrentlySpeaking { await audioCues.playSoftTick() }
             if isPlayMode, !isCurrentlySpeaking { await audioIO.deactivateSession() }
         }
     }
@@ -1760,8 +1767,10 @@ public actor VoiceSessionEngine {
         openInT3ThreadId = nil
         audioSuspendedByDisconnect = false
 
-        if candidateFailure, !candidate.isEmpty, botStates[bot.id]?.draft.isEmpty == true {
+        guard !finalizing else { return }
+        if canSendCandidate {
             revealCandidate(bot, manual: true)
+            await dispatchActiveDraft()
             return
         }
 
@@ -2381,8 +2390,9 @@ public actor VoiceSessionEngine {
         )
     }
 
-    /// A headset press never sends the draft. Keep it for the next unmute.
+    /// A headset press follows the same draft and handoff rules as Mic off.
     public func toggleHeadsetMic() async {
+        if finalizing { await turnMicOff(); return }
         guard !audioSuspendedByDisconnect, !isPausedPhase, !isOfflinePhase,
               !finalizing, urgentAlertReturnTarget == nil, let bot = activeBotProfile(),
               !micOffReplay, botStates[bot.id]?.isCommittingOrDispatching != true else { return }
@@ -2398,17 +2408,53 @@ public actor VoiceSessionEngine {
             cancelIntentProbe()
             publishState()
             await audioIO.stopBargeInMonitoring()
+            if canPlay { await audioCues.playEarcon(.micOff) }
             return
         }
         await turnMicOff()
     }
 
     public func turnMicOff() async {
-        guard activeScribe != nil, !isCurrentlySpeaking, !finalizing, !isPlayMode else { return }
+        guard activeScribe != nil, !isCurrentlySpeaking, !isPlayMode else { return }
+        if finalizing {
+            if let id = activeBotId, botStates[id]?.isCommittingOrDispatching == true {
+                muteDuringSend = scribeGeneration
+            }
+            return
+        }
         cancelGatekeeper()
         cancelGraceTimer()
         speechEpoch &+= 1
-        await sendAndStop(awaitingOnly: true, parkDraft: true)
+        guard let bot = activeBotProfile(), let state = botStates[bot.id],
+              !state.draft.isEmpty, state.pendingDispatch == nil, !state.isCommittingOrDispatching else {
+            await sendAndStop(awaitingOnly: true, parkDraft: true)
+            return
+        }
+
+        // Close the audio boundary now, then check the final words. In particular
+        // Scribe can append or retract "go ahead" in its last commit.
+        let session = sessionGeneration
+        let approved = phase == .grace ? state.draft.fullText : nil
+        cancelIdleCutoffTimer()
+        cancelPatientHoldingTimer()
+        await finishTurn(enterPlay: true)
+        guard session == sessionGeneration, activeBotId == bot.id, isPlayMode,
+              let final = botStates[bot.id] else { return }
+        let text = final.draft.fullText
+        let handoff = !afterBargeIn && echoCandidate == nil && !final.mixedSpeech &&
+            !text.hasSuffix("?") && TurnEndRules.evaluate(draft: text, policy: .forTurnPolicy(bot.turnPolicy)) == .send
+        if approved == text || handoff {
+            await dispatchActiveDraft(enterPlay: true, alreadyCommitted: true)
+            return
+        }
+        pendingUpdates += final.pendingRepliesToSpeak.filter { reply in !pendingUpdates.contains { $0.id == reply.id } }
+        botStates[bot.id]?.pendingRepliesToSpeak.removeAll()
+        restorePlayPhase(bot)
+        statusBanner = "Mic off."
+        publishState()
+        if canPlay { await audioCues.playEarcon(.micOff) }
+        guard session == sessionGeneration, activeBotId == bot.id, isPlayMode else { return }
+        if !playPendingIfReady(for: bot), !isCurrentlySpeaking { await audioIO.deactivateSession() }
     }
 
     /// Handles non-headset remote play-pause interrupts.
@@ -3246,9 +3292,11 @@ public actor VoiceSessionEngine {
             return
         }
 
-        if enterPlay, let id = activeBotId, botStates[id]?.draft.isEmpty == false {
+        let requestedMute = muteDuringSend == finishing && !enterPlay
+        if enterPlay || requestedMute, let id = activeBotId, botStates[id]?.draft.isEmpty == false {
             isPlayMode = true
             await stopListeningPipeline(preserveProvisional: true)
+            if requestedMute, canPlay { await audioCues.playEarcon(.micOff) }
             return
         }
 
@@ -3521,6 +3569,11 @@ public actor VoiceSessionEngine {
     private var candidate = DraftBuffer()
     private var candidateTask: Task<Void, Never>?
     private var candidateEpoch: UInt64 = 0
+    private var canSendCandidate: Bool {
+        guard let id = activeBotId, let state = botStates[id] else { return false }
+        return activeScribe != nil && (!isCurrentlySpeaking || preparingReply != nil) && !finalizing && !candidate.isEmpty &&
+            state.draft.isEmpty && !state.isCommittingOrDispatching && state.pendingDispatch == nil
+    }
     private var candidateFailure = false
     private var candidateHold: Task<Void, Never>?
     private var parkedCandidate: (generation: UInt64, bot: String, draft: DraftBuffer)?
@@ -3556,7 +3609,7 @@ public actor VoiceSessionEngine {
         candidateFailure = false
     }
 
-    private static let intentError = "Couldn’t check speech. Tap to review."
+    private static let intentError = "Couldn’t check speech. Tap to send."
 
     // A short reply with an explicit radio handoff is stronger evidence than
     // a generic backchannel score. Require a recently played question on this bot.
@@ -3671,14 +3724,15 @@ public actor VoiceSessionEngine {
                     resumePendingCommitWaiter()
                     guard candidate.applyCommitted(text) else { return }
                 } else if !candidate.applyPartial(text) { return }
-                // A review tap only applies to the transcript whose check failed.
+                // Clear a check failure when the transcript changes.
                 if candidateFailure {
                     candidateFailure = false
                     if activeError == Self.intentError { activeError = nil }
                     publishState()
                 }
-                if candidate.isEmpty { resetCandidate(); playPendingIfReady(for: bot); return }
+                if candidate.isEmpty { resetCandidate(); publishState(); playPendingIfReady(for: bot); return }
                 holdCandidate(for: bot)
+                publishState()
                 if isRadioAnswer(candidate.fullText, to: bot) {
                     revealCandidate(bot, manual: false)
                 } else if case .committed = event, VoiceCommand.parse(candidate.fullText, bots: bots) != nil ||
@@ -4111,7 +4165,10 @@ public actor VoiceSessionEngine {
         startSlowWaitCues(for: bot, runKey: messageId)
         if retry == nil {
             // Audio playback must never delay the capture handoff or dispatch.
-            Task { [audioCues] in await audioCues.playEarcon(.sent) }
+            Task { [audioCues] in
+                await audioCues.playEarcon(.sent)
+                if enterPlay { await audioCues.playEarcon(.micOff) }
+            }
         }
         var reservationMessageId: String?
         var dispatchAccepted = false
@@ -4148,7 +4205,7 @@ public actor VoiceSessionEngine {
         cancelPauseEvaluationTimer()
         if alreadyCommitted {
             isPlayMode = true
-            await stopListeningPipeline(preserveProvisional: false)
+            if activeScribe != nil { await stopListeningPipeline(preserveProvisional: false) }
         } else if botStates[bot.id]?.pendingDispatch == nil {
             let finalizationStart = ContinuousClock.now
             await finishTurn(enterPlay: enterPlay)

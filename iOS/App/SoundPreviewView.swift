@@ -126,6 +126,7 @@ private extension AudioEarcon {
     var title: String {
         switch self {
         case .ready: "Ready to listen"
+        case .micOff: "Microphone off"
         case .routeChanged: "Audio device changed"
         case .sent: "Message sent"
         case .replyWaiting: "Reply waiting"

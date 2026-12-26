@@ -1273,6 +1273,7 @@ struct VoiceScreenView: View {
     }
 
     private var orbSubhint: String? {
+        if voiceState.hasUnconfirmedSpeech { return "Unconfirmed speech · Tap to send" }
         switch voiceState.phase {
         case .idle:
             return voiceState.isPlayMode ? "Tap to talk" : nil

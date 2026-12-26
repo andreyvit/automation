@@ -14,7 +14,9 @@ The selected chat stays live in the foreground in every mode. Working, speaking,
 | Play | Off | Read all fresh messages while in front. | Tap Play, choose Mic off, or use Send once. |
 | Listening | On | Read replies and listen for follow-ups, including while work continues. | Start talking with the large button, Mic on or a listening shortcut. |
 
-**Send once** sends one draft and enters Play. **Mic off** enters Play without sending. **Stop** cuts off recording and speech immediately, keeps drafts and lets submitted work continue. Stop then becomes **Play**. Play resumes queued replies and enables future speech without opening the mic.
+**Send once** sends one draft and enters Play. **Mic off** enters Play and parks unfinished dictation. **Stop** cuts off recording and speech immediately, keeps drafts and lets submitted work continue. Stop then becomes **Play**. Play resumes queued replies and enables future speech without opening the mic.
+
+**Andrey via Mobile, 26 Dec 2026 at 13:59 · Build 24.** Muting immediately after “go ahead” must let the send finish. Check the final transcription for a clear handoff or an unchanged draft already approved for sending. Keep ordinary drafts for Mic on. The headset follows the same rule.
 
 **Andrey via Mobile, 26 Dec 2026 at 13:47–49 · Build 23.** Stop keeps unheard replies in that chat for Play or a new listening session. Skip disposable progress and the reply already heard in part. Messages arriving while stopped stay silent. Pause keeps the session open, including the current chat for the Action Button. Stop ends the session so the Action Button can return to the default chat. The old one-reply limit failed when the first reply was an acknowledgment and the result came later. A legacy command called “stop after reply” now means Mic off.
 

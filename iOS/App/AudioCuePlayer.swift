@@ -54,6 +54,8 @@ final class AudioCuePlayer: AudioCueSink, @unchecked Sendable {
             synthesizeTwoTone(freq1: 988, duration1: 0.045, freq2: 740, duration2: 0.065, amplitude: 0.14)
         case .otherChatReply:
             synthesizeOtherChatReply()
+        case .micOff:
+            synthesizeTwoTone(freq1: 659.25, duration1: 0.075, freq2: 523.25, duration2: 0.095, amplitude: 0.22)
         case .ready:
             synthesizeTwoTone(freq1: 523.25, duration1: 0.075, freq2: 659.25, duration2: 0.095, amplitude: 0.22)
         case .sent:

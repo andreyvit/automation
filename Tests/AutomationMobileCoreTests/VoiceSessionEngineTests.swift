@@ -890,6 +890,49 @@ final class VoiceSessionEngineTests: XCTestCase {
         XCTAssertEqual(AgentSpeed.read(for: "other", defaults: defaults), 12)
     }
 
+    func testMuteChecksFinalHandoffAndKeepsOrdinaryDrafts() async throws {
+        for (partial, final, sends) in [
+            ("Please check. Go ahead.", "", true),
+            ("Please check", "Please check. Go ahead.", true),
+            ("Please check. Go ahead.", "Please check. Go ahead and wait.", false),
+            ("I said ‘go ahead’.", "", false),
+            ("Should I go ahead?", "", false),
+            ("Keep this", "", false)
+        ] {
+            let h = await EngineHarness.make()
+            defer { Task { await h.engine.shutdown() } }
+            await h.engine.tapOrb()
+            let scribe = try XCTUnwrap(h.scribeFactory.latestSession)
+            await scribe.setAutoEmitOnCommit(final)
+            await scribe.emit(.partial(partial))
+            await h.clock.waitUntil { await h.engine.currentState().liveDraftText == partial }
+            await h.engine.turnMicOff()
+            await h.clock.waitUntil { h.recorder.snapshot().contains { $0.kind == "earcon:micOff" } }
+            await h.clock.advance(by: 2)
+            let sent = await h.transport.dispatched
+            XCTAssertEqual(sent.count, sends ? 1 : 0, partial)
+            XCTAssertEqual(h.recorder.snapshot().filter { $0.kind == "earcon:micOff" }.count, 1)
+            let state = await h.engine.currentState()
+            XCTAssertTrue(state.isPlayMode)
+            XCTAssertFalse(state.isCapturing)
+            if !sends { XCTAssertEqual(state.liveDraftText, final.isEmpty ? partial : final) }
+        }
+    }
+
+    func testTapSendsUnconfirmedSpeechEvenIfClassifierFailed() async throws {
+        for words in ["uh yeah", "Failure", "radio"] {
+            let h = await EngineHarness.make(playbackClassifier: IntentRecorder())
+            defer { Task { await h.engine.shutdown() } }
+            await h.engine.tapOrb()
+            await h.scribeFactory.latestSession?.emit(.partial(words))
+            await h.clock.waitUntil { await h.engine.currentState().hasUnconfirmedSpeech }
+            await h.engine.tapOrb()
+            let sent = await h.transport.dispatched
+            XCTAssertEqual(sent.count, 1)
+            XCTAssertTrue(sent.first?.text.hasSuffix(words) == true)
+        }
+    }
+
     func testHeadsetPreservesDraftWithoutSending() async throws {
         let h = await EngineHarness.make()
         defer { Task { await h.engine.shutdown() } }
@@ -3320,6 +3363,27 @@ final class VoiceSessionEngineTests: XCTestCase {
             await h.clock.advance(by: 6)
             XCTAssertFalse(h.recorder.snapshot().dropFirst(events.count).contains { $0.kind == "softTick" })
         }
+    }
+
+    func testMuteDuringOutgoingCommitKeepsSendAndEntersPlay() async throws {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.tapOrb()
+        let input = try XCTUnwrap(h.scribeFactory.latestSession)
+        await input.setEmitCommitAutomatically(false)
+        await input.emit(.partial("First"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "First" }
+        let send = Task { await h.engine.tapOrb() }
+        await h.clock.waitUntil { await input.commitCount == 1 }
+        await h.engine.turnMicOff()
+        await input.emit(.committed("First final"))
+        await send.value
+        let ui = await h.engine.currentState()
+        XCTAssertTrue(ui.isPlayMode)
+        XCTAssertFalse(ui.isCapturing)
+        let sent = await h.transport.dispatched
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertTrue(sent.first?.text.hasSuffix("First final") == true)
     }
 
     func testContinuousCaptureDuringCommitAndAck() async throws {
