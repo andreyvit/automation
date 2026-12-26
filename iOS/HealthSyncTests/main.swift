@@ -20,6 +20,24 @@ precondition(gate.shouldSubmit(next, alreadyPending: false))
 let zone = TimeZone(identifier: "Asia/Tbilisi")!
 let now = ISO8601DateFormatter().date(from: "2026-12-24T20:01:00Z")!
 let today = HealthCalendarDay(date: now, timeZone: zone)
+precondition(HealthRefreshGate.refreshInterval == 900)
+precondition(HealthRefreshGate.keepRequest(earliest: nil, now: now))
+precondition(HealthRefreshGate.keepRequest(earliest: now.addingTimeInterval(60), now: now))
+precondition(!HealthRefreshGate.keepRequest(earliest: now.addingTimeInterval(3600), now: now))
+for age in [-1, 0, 599, 600, 900] {
+    precondition(HealthRefreshGate.coalesceRoutineChange(now: now, todayUpload: now.addingTimeInterval(-Double(age))) == (age >= 0 && age < 600))
+}
+precondition(!HealthRefreshGate.coalesceRoutineChange(now: now, todayUpload: nil))
+let yesterday = today.addingDays(-1, in: zone)
+var recent = HealthSyncState()
+for age in [100, 3600] {
+    recent.uploadedDays[yesterday.isoString] = HealthUploadedDayRecord(day: yesterday, exportedAt: now.addingTimeInterval(-Double(age)), dayComplete: true, hadNonEmptyMetrics: true)
+    for trigger in [HealthSyncTiming.Trigger.hk_observer, .bg_refresh, .manual_settings, .foreground] {
+        let days = recent.exportPlan(now: now, timeZone: zone, trigger: trigger).days
+        precondition(days.contains(today))
+        precondition(days.contains(yesterday) == (age >= 3600 || trigger == .manual_settings || trigger == .foreground))
+    }
+}
 let older = (5...14).map { today.addingDays(-$0, in: zone) }
 var state = HealthSyncState(pendingDays: Set(older), lastAttemptedBacklogDay: older[2])
 state.enqueueObserverWakeup(now: now, timeZone: zone)

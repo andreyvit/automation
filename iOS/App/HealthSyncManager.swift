@@ -4,6 +4,21 @@ import Foundation
 // The scheduler survives process restarts. Only one lookup can own a submission,
 // and a delivered refresh invalidates any still outstanding lookup.
 struct HealthRefreshGate {
+    static let refreshInterval: TimeInterval = 15 * 60
+
+    // HealthKit has no quarter-hour frequency. Accept the first routine
+    // change after ten minutes, leaving room for iOS scheduling delays.
+    static func coalesceRoutineChange(now: Date, todayUpload: Date?) -> Bool {
+        guard let todayUpload else { return false }
+        return (0..<(10 * 60)).contains(now.timeIntervalSince(todayUpload))
+    }
+
+    // Replace a legacy hourly request once. Never push an earlier wake later.
+    static func keepRequest(earliest: Date?, now: Date) -> Bool {
+        guard let earliest else { return true }
+        return earliest.timeIntervalSince(now) <= refreshInterval
+    }
+
     private var lookup: UUID?
 
     mutating func beginLookup() -> UUID? {
@@ -45,6 +60,19 @@ struct HealthSyncTiming: Codable {
 }
 
 extension HealthSyncState {
+    // Keep frequent passes small. A full pass still runs on app open, manual
+    // sync, corrections due after midnight, or when yesterday is an hour old.
+    func exportPlan(now: Date, timeZone: TimeZone, trigger: HealthSyncTiming.Trigger) -> HealthSyncPlan {
+        let today = HealthCalendarDay(date: now, timeZone: timeZone)
+        let yesterday = today.addingDays(-1, in: timeZone)
+        if trigger == .hk_observer || trigger == .bg_refresh || trigger == .protected_data_unlocked,
+           let prior = uploadedDays[yesterday.isoString], prior.dayComplete,
+           (0..<3600).contains(now.timeIntervalSince(prior.exportedAt)) {
+            return HealthSyncPlan(days: [today], hasMoreBacklog: false)
+        }
+        return HealthSyncPlanner.planSyncPass(now: now, timeZone: timeZone, state: self)
+    }
+
     mutating func enqueueObserverWakeup(now: Date, timeZone: TimeZone) {
         let today = HealthCalendarDay(date: now, timeZone: timeZone)
         pendingDays.insert(today)
@@ -338,23 +366,23 @@ final class HealthSyncManager {
 
     private var backgroundObservedTypes: [(HKSampleType, HKUpdateFrequency)] {
         var list: [(HKSampleType, HKUpdateFrequency)] = []
-        let hourlyQuantities: [HKQuantityTypeIdentifier] = [
+        let activityQuantities: [HKQuantityTypeIdentifier] = [
             .stepCount,
             .activeEnergyBurned,
             .heartRate,
             .restingHeartRate,
             .heartRateVariabilitySDNN,
         ]
-        for id in hourlyQuantities {
+        for id in activityQuantities {
             if let type = HKObjectType.quantityType(forIdentifier: id) {
-                list.append((type, .hourly))
+                list.append((type, .immediate))
             }
         }
         if let bodyMass = HKObjectType.quantityType(forIdentifier: .bodyMass) {
             list.append((bodyMass, .immediate))
         }
         if let standHour = HKObjectType.categoryType(forIdentifier: .appleStandHour) {
-            list.append((standHour, .hourly))
+            list.append((standHour, .immediate))
         }
         if let sleep = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) {
             list.append((sleep, .immediate))
@@ -484,14 +512,17 @@ final class HealthSyncManager {
 
     private nonisolated static func checkPendingRefresh(_ receive: @escaping @Sendable (Bool) -> Void) {
         BGTaskScheduler.shared.getPendingTaskRequests { requests in
-            receive(requests.contains { $0.identifier == backgroundRefreshTaskIdentifier })
+            receive(requests.contains {
+                $0.identifier == backgroundRefreshTaskIdentifier &&
+                    HealthRefreshGate.keepRequest(earliest: $0.earliestBeginDate, now: Date())
+            })
         }
     }
 
     private func submitRefresh() {
         guard isConfigured, !hasPermanentError else { return }
         let request = BGAppRefreshTaskRequest(identifier: Self.backgroundRefreshTaskIdentifier)
-        request.earliestBeginDate = Date(timeIntervalSinceNow: 60 * 60)
+        request.earliestBeginDate = Date(timeIntervalSinceNow: HealthRefreshGate.refreshInterval)
         do { try BGTaskScheduler.shared.submit(request) }
         catch { record(.bg_refresh, .scheduleFailed) }
     }
@@ -538,7 +569,10 @@ final class HealthSyncManager {
         sampleType: HKSampleType,
         manager: HealthSyncManager
     ) -> HKObserverQuery {
-        HKObserverQuery(sampleType: sampleType, predicate: nil) { [weak manager] _, completionHandler, error in
+        let routine = sampleType != HKObjectType.workoutType()
+            && sampleType != HKCategoryType(.sleepAnalysis)
+            && sampleType != HKQuantityType(.bodyMass)
+        return HKObserverQuery(sampleType: sampleType, predicate: nil) { [weak manager] _, completionHandler, error in
             let completionGuard = ObserverCompletionGuard(completionHandler)
             let failure: HealthSyncTiming.Outcome? = error.map { Self.isDatabaseInaccessible($0) ? .locked : .failed }
 
@@ -557,6 +591,17 @@ final class HealthSyncManager {
                     manager.scheduleBackgroundRefresh()
                     completionGuard.complete()
                     return
+                }
+
+                if routine {
+                    let now = Date()
+                    let day = HealthCalendarDay(date: now, timeZone: .current)
+                    if HealthRefreshGate.coalesceRoutineChange(now: now, todayUpload: manager.syncState.uploadedDays[day.isoString]?.exportedAt) {
+                        // The wake is durable. A refresh, unlock or later change picks it up.
+                        manager.scheduleBackgroundRefresh()
+                        completionGuard.complete()
+                        return
+                    }
                 }
 
                 // Guarantee completionHandler() fires within budgetSeconds even if an
@@ -744,7 +789,7 @@ final class HealthSyncManager {
         let now = Date()
         let timeZone = TimeZone.current
         let today = HealthCalendarDay(date: now, timeZone: timeZone)
-        let plan = HealthSyncPlanner.planSyncPass(now: now, timeZone: timeZone, state: syncState)
+        let plan = syncState.exportPlan(now: now, timeZone: timeZone, trigger: context.trigger)
         let backlogDaysInOrder = plan.backlogDays
         let backlogDaySet = Set(backlogDaysInOrder)
         var attemptedBacklogDays = Set<HealthCalendarDay>()
