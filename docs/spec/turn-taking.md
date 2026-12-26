@@ -18,6 +18,8 @@ When the draft is empty, decide among three possibilities.
 | Background conversation or noise | Leave the draft empty. Let the agent continue. |
 | Too little evidence | Keep transcribing without showing the tentative words. Reconsider as evidence arrives. Do not throw away the opening words or treat them as a command. |
 
+**Andrey, 26 Dec 2026 · In source, awaiting phone release.** A speaker can start a new topic by telling a story or describing a plan. Show the draft once the thought takes shape, even mid-sentence. A report that the app is missing speech also counts. An opener alone can wait. Keep nearby conversation, broadcasts and playback echo out even when they mention the same subject. The old check stayed uncertain for 48 seconds during one topic change. Deciding when to send remains separate.
+
 Use the preceding question from this chat. After “Should I use the short version?”, “Yes, absolutely. Over.” is a meaningful answer. Without that context, “yes” could be a bystander. Current behavior gives a shortcut to an answer after a question played within about 90 seconds.
 
 **Andrey via Mobile, 26 Dec 2026 at 14:00 · Build 24.** Once the recognizer has words, offer **Tap to send** even while the intent check runs, fails or treats them as background. One tap sends the hidden words as text. The user can overrule a missed detection without repeating the message. Keep those words out of automatic sends and commands until confirmed.
