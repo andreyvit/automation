@@ -19,11 +19,24 @@ public struct VoiceDraftStore: Sendable {
     }
 
     func load(_ bot: BotProfile) throws -> String {
-        do { return try String(contentsOf: file(bot), encoding: .utf8) }
-        catch CocoaError.fileReadNoSuchFile { return "" }
+        try loadDraft(bot).text
     }
 
-    func save(_ text: String, for bot: BotProfile) throws {
+    // Existing drafts are plain UTF-8. An invalid UTF-8 prefix keeps a question
+    // and its answer atomic and unambiguous even when the user dictates JSON.
+    func loadDraft(_ bot: BotProfile) throws -> (text: String, requestId: String?) {
+        let data: Data
+        do { data = try Data(contentsOf: file(bot)) }
+        catch CocoaError.fileReadNoSuchFile { return ("", nil) }
+        if data.first != 0xff {
+            guard let text = String(data: data, encoding: .utf8) else { throw CocoaError(.fileReadCorruptFile) }
+            return (text, nil)
+        }
+        let answer = try JSONDecoder().decode(BotQuestion.self, from: data.dropFirst())
+        return (answer.text, answer.requestId)
+    }
+
+    func save(_ text: String, for bot: BotProfile, requestId: String? = nil) throws {
         let target = try file(bot)
         if text.isEmpty {
             do { try FileManager.default.removeItem(at: target) }
@@ -36,6 +49,9 @@ public struct VoiceDraftStore: Sendable {
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try folder.setResourceValues(values)
-        try Data(text.utf8).write(to: target, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        let data = try requestId.map {
+            try Data([0xff]) + JSONEncoder().encode(BotQuestion(requestId: $0, text: text))
+        } ?? Data(text.utf8)
+        try data.write(to: target, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 }

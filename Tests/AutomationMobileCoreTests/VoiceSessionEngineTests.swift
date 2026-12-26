@@ -426,7 +426,17 @@ private final class FakeScribeFactory: ScribeSessionFactory, @unchecked Sendable
     }
 }
 
-private actor FakeT3Transport: T3VoiceTransport, BotLiveHistorySource {
+private actor FakeT3Transport: T3VoiceTransport, BotLiveHistorySource, BotQuestionTransport {
+    private(set) var answers: [String] = []
+    var stale = false
+    func closeQuestion() { stale = true }
+    func answerQuestion(botId: String, requestId: String, text: String) async throws {
+        if stale { throw BotQuestionError.stale }
+        answers.append(requestId + ":" + text)
+    }
+    func question(_ question: BotQuestion?, rows: [VoiceTurn] = []) async {
+        await observers[EngineHarness.chiefBot.id]?(.init(turns: rows, newAssistantIds: Set(rows.compactMap(\.canonicalMessageId)), question: question))
+    }
     private var observers: [String: @Sendable (BotHistorySnapshot) async -> Void] = [:]
     private(set) var observed: [String] = []
     private var stalled = false
@@ -1230,6 +1240,95 @@ final class VoiceSessionEngineTests: XCTestCase {
         XCTAssertEqual(calls.map(\.text), ["Checking"])
         let state = await h.engine.currentState()
         XCTAssertEqual(state.currentSessionTurns.map(\.fullText), ["Check flights", "Checking", "Old answer", "Also hotels"])
+    }
+
+    func testQuestionWaitsForPlaybackAndQuietThenHoldsLaterSpeechUntilFreeformAnswer() async throws {
+        let h = await EngineHarness.make(playbackClassifier: IntentRecorder())
+        defer { Task { await h.engine.shutdown() } }
+        let question = BotQuestion(requestId: "one", text: "Where?")
+        await h.engine.startPlayMode()
+        let first = historyRow("first", "First")
+        await h.transport.question(question, rows: [first])
+        await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+        await h.clock.advance(by: 0.12)
+        await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 1) }
+        await h.clock.advance(by: 0.9)
+        let before = await h.engine.currentState()
+        XCTAssertNil(before.question)
+        await h.clock.advance(by: 0.1001)
+        await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+        let later = historyRow("next", "Next")
+        await h.transport.question(question, rows: [first, later])
+        await h.clock.advance(by: 0.2)
+        await h.clock.waitUntil { await h.engine.currentState().phase == .idle }
+        let state = await h.engine.currentState()
+        XCTAssertEqual(state.question, question)
+        XCTAssertEqual(state.currentSessionTurns.map(\.fullText), ["First", "Next"])
+        let priorCalls = await h.tts.calls
+        XCTAssertEqual(priorCalls.map(\.text), ["First", "Where?"])
+        await h.engine.turnMicOn()
+        let scribe = try XCTUnwrap(h.scribeFactory.latestSession)
+        await scribe.emit(.committed("uh yeah"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "uh yeah" }
+        await h.engine.tapOrb()
+        await h.clock.waitUntil { await h.tts.calls.count == 3 }
+        let answers = await h.transport.answers
+        let sends = await h.transport.dispatched
+        XCTAssertEqual(answers, ["one:uh yeah"])
+        XCTAssertTrue(sends.isEmpty)
+        let after = await h.engine.currentState()
+        XCTAssertNil(after.question)
+        XCTAssertEqual(after.liveDraftText, "")
+        let calls = await h.tts.calls
+        XCTAssertEqual(calls.map(\.text), ["First", "Where?", "Next"])
+    }
+
+    func testQuestionWaitsForDraftAndReadsOnceDuringBackgroundListening() async throws {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.tapOrb()
+        let scribe = try XCTUnwrap(h.scribeFactory.latestSession)
+        await scribe.emit(.committed("Earlier draft"))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == "Earlier draft" }
+        await h.engine.setForeground(false)
+        let question = BotQuestion(requestId: "one", text: "What now? [details](https://example.org)")
+        await h.transport.question(question)
+        await h.clock.advance(by: 1.5)
+        let before = await h.engine.currentState()
+        XCTAssertNil(before.question)
+        await h.engine.discardCurrentDictation()
+        await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 1) }
+        await h.clock.advance(by: 1)
+        await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+        await h.clock.advance(by: 0.2)
+        await h.clock.waitUntil { await h.engine.currentState().isCapturing }
+        await h.transport.question(question)
+        await h.clock.advance(by: 2)
+        let after = await h.engine.currentState()
+        XCTAssertEqual(after.question, question)
+        XCTAssertNil(after.lastSpokenTurnID)
+        let calls = await h.tts.calls
+        XCTAssertEqual(calls.map(\.text), ["What now?"])
+    }
+
+    func testRestoredAnswerNeverSteersOrAnswersReplacement() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = VoiceDraftStore(directory: folder, server: "test", installation: "one")
+        try store.save("Tomorrow", for: EngineHarness.chiefBot, requestId: "old")
+        let h = await EngineHarness.make(draftStore: store)
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.tapOrb()
+        await h.transport.question(.init(requestId: "new", text: "Where?"))
+        await h.transport.closeQuestion()
+        await h.engine.tapOrb()
+        let state = await h.engine.currentState()
+        XCTAssertNil(state.question)
+        XCTAssertEqual(state.liveDraftText, "Tomorrow")
+        XCTAssertTrue(state.activeError?.contains("Question closed") == true)
+        XCTAssertEqual(try store.loadDraft(EngineHarness.chiefBot).requestId, "old")
+        let sends = await h.transport.dispatched
+        XCTAssertTrue(sends.isEmpty)
     }
 
     func testPlayHistoryStopBackgroundAndReplay() async throws {

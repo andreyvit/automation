@@ -43,16 +43,18 @@ When the phone leaves the foreground with the mic off, stop speaking, including 
 
 **Talk to Chief of Staff** starts Chief even if another chat was selected. Pressing again while listening to Chief leaves the draft alone. The separate **Talk to Bot** control targets the configured default when stopped and acts on the current session otherwise. It can still stop empty listening. The on-screen tap rule is separate. A Home Screen widget offers pinned agents. **Walk with Chief** is designed for locked use after setup and mic permission. Current lock controls show status, speed and Stop without transcript. Dismissing the activity ends that session. Test locked launch separately on the target phone.
 
+**26 Dec 2026 · Mobile request, build 21.** Lay out agents in two columns, left to right across each row in server order. Keep their positions stable so people can switch by feel. Scroll by whole rows only when the grid overflows. Leave a spare cell empty.
+
 Show one large chat title. Use existing configured conversations in a stable order for muscle memory. Both gestures and the visible list follow the server order so new agents can take their intended places. The owner requested **Chief, Meals, Therapy, Bubblehouse, Empire, Automation, News** (Chief relay, 25 December 2026 at 18:31 Tbilisi, build 20). News needs no special playback. Refresh the list from server settings. “This App” became “Automation”. Earlier tabs, recent-first menus, a three-column grid and simple next/previous flicks are superseded.
 
 | Gesture | Result |
 | --- | --- |
-| Put two fingers anywhere | Immediately show the full centered list with the current agent selected. Move the highlight with the fingers, with a tactile step per name. Release to choose. |
-| Touch the title with one finger | Show the same list with no initial selection. Slide onto a name and release. Release elsewhere to cancel. |
+| Put two fingers anywhere | Immediately show the centered grid with the current agent selected. Drag horizontally or vertically. Lift either finger and keep moving with the other without shifting focus. Feel a step per name. Release the last finger to choose. |
+| Touch the title with one finger | Show the same grid with no initial selection. Slide onto a name and release. Release elsewhere to cancel. |
 | Double-tap with two fingers | Toggle the last two chats. |
 | Say “Switch to Therapy” | Park the draft, switch immediately and announce the destination while the new screen is already usable. |
 
-Keep names stationary unless the list exceeds the screen. Mark the selected agent separately from unread status. Browsing the list must never send or mark a hovered chat read. Keep drafts and pending work with their original chats. Never wait for the spoken confirmation or a network response to draw the selection. Switching during mic-off replay cannot restart listening.
+Keep names stationary unless the grid exceeds the screen. Mark the selected agent separately from unread status. Browsing the list must never send or mark a hovered chat read. Keep drafts and pending work with their original chats. Never wait for the spoken confirmation or a network response to draw the selection. Switching during mic-off replay cannot restart listening.
 
 *User Mobile §1249–1348, §1373, §1845, §1873, §1895, §2684, §2739, §3047–3164, §3297, §3422, §4024. Relay §0, §2636, §3364, §3403. Current §1868–1912, §3314, §3412–3454, §4116. Open-ended review threads and a dedicated voice intermediary remain ideas. Server §576–601 records a hold on remote settings and switching. Source support alone does not prove those remote controls are active.*
 
@@ -108,6 +110,12 @@ Keep reusable voice instructions in one shared guide. The phone supplies local t
 **Build 11 installed · 25 Dec 2026.** The phone puts `$mobile-voice-message` and its local timestamp with UTC offset on one line, then a blank line and the user’s words. The longer header and per-turn word target are gone (`cd7b808`). Queued replies play continuously (`96a57a3`). The server recognizes the shorter header and preserves the user’s text in history (`a02c7c1`, `e789932`). The [release check](README.md#what-was-available-on-25-december-2026) confirmed live server compatibility. A full voice exchange on the phone remains untested.
 
 *User Mobile §108, §2821, §2970, §2979. Relay §2227. Current §2835–2864, §3137, §3213 and Server §900–943. Whether every agent reloads the guide after a reset remains unverified.*
+
+### Voice answers to T3 questions
+
+**26 Dec 2026 · Mobile request, build 21.** Finish earlier speech and wait for one quiet second with no draft before reading a freeform question and its options. Pin the question above the controls, outside history. Let longer questions scroll within the card. Leave the mic off in Play until the user starts it. Hold later automatic speech so the user knows which question they are answering.
+
+Send the next submitted dictation as one freeform answer to that question. A request to defer is also an answer. Never guess a choice. Resume queued speech after acceptance or closure. Keep an unconfirmed answer with the original question through restarts. If it has closed, keep the text for the user to clear. Never redirect it to ordinary chat or a replacement question. See [SRV-07](server.md#srv-07--refresh-history-without-replaying-it).
 
 ## VC6 · Adjust while talking
 

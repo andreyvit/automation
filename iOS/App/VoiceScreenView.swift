@@ -178,30 +178,21 @@ struct VoiceScreenView: View {
         let ordered = agents
         if let picker = displayedPicker {
             GeometryReader { geometry in
-                let layout = AgentListLayout(size: geometry.size, count: ordered.count, direct: picker.direct)
-                let start = layout.start(for: picker)
+                let layout = AgentGrid(size: geometry.size, count: ordered.count, direct: picker.direct)
+                let start = min(layout.maxStart, picker.first)
                 VStack(spacing: 0) {
-                    ForEach(ordered.dropFirst(start).prefix(layout.capacity)) { pill in
-                        let highlighted = pill.id == picker.id
-                        let accent = Color(hex: pill.bot.accentHex)
-                        HStack(spacing: 12) {
-                            Circle()
-                                .fill(pill.hasUnreadReply ? accent : .clear)
-                                .strokeBorder(accent, lineWidth: 2)
-                                .frame(width: 14, height: 14)
-                                .shadow(color: pill.hasUnreadReply ? accent.opacity(0.95) : .clear, radius: 5)
-                            Text(agentName(pill.bot))
-                                .font(.system(size: 32, weight: .bold)).lineLimit(1).minimumScaleFactor(0.55)
-                                .opacity(highlighted ? 1 : 0.62)
-                            Spacer(minLength: 0)
-                            if pill.isSelected {
-                                Image(systemName: "checkmark").font(.title3.bold())
-                                    .opacity(highlighted ? 1 : 0.62)
+                    ForEach(start..<(start + layout.visibleRows), id: \.self) { row in
+                        HStack(spacing: 0) {
+                            ForEach(0..<2) { column in
+                                let index = row * 2 + column
+                                if ordered.indices.contains(index) {
+                                    agentCell(ordered[index], hovered: picker.id)
+                                } else {
+                                    Color.clear.frame(maxWidth: .infinity)
+                                }
                             }
                         }
-                        .padding(.horizontal, 16).frame(height: layout.row - 4).padding(.vertical, 2)
-                        .background(accent.opacity(highlighted ? 0.36 : 0), in: RoundedRectangle(cornerRadius: 16))
-                        .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(highlighted ? accent : .clear, lineWidth: 2) }
+                        .frame(height: layout.row)
                     }
                 }
                 .padding(10).frame(width: layout.box.width)
@@ -210,6 +201,30 @@ struct VoiceScreenView: View {
             }
             .allowsHitTesting(false).accessibilityHidden(true)
         }
+    }
+
+    private func agentCell(_ pill: BotPillState, hovered: String?) -> some View {
+        let highlighted = pill.id == hovered
+        let accent = Color(hex: pill.bot.accentHex)
+        return HStack(spacing: 6) {
+            Circle()
+                .fill(pill.hasUnreadReply ? accent : .clear)
+                .strokeBorder(accent, lineWidth: 2)
+                .frame(width: 12, height: 12)
+                .shadow(color: pill.hasUnreadReply ? accent.opacity(0.95) : .clear, radius: 5)
+            Text(agentName(pill.bot))
+                .font(.system(size: 25, weight: .bold)).lineLimit(1).minimumScaleFactor(0.55)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .opacity(highlighted ? 1 : 0.62)
+            if pill.isSelected {
+                Image(systemName: "checkmark").font(.subheadline.bold())
+                    .opacity(highlighted ? 1 : 0.62)
+            }
+        }
+        .padding(.horizontal, 8).frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(accent.opacity(highlighted ? 0.36 : 0), in: RoundedRectangle(cornerRadius: 16))
+        .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(highlighted ? accent : .clear, lineWidth: 2) }
+        .padding(2)
     }
 
     private var orbShouldAnimate: Bool {
@@ -293,6 +308,24 @@ struct VoiceScreenView: View {
                             .frame(height: 40)
                             .allowsHitTesting(false)
                         }
+                    if let question = voiceState.question {
+                        // Keep the question outside the transcript so incoming
+                        // messages and a growing answer cannot scroll it away.
+                        ScrollView {
+                            Text(verbatim: question.text)
+                                .font(.system(size: replyFontSize, weight: .medium, design: .serif))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(14)
+                        }
+                        .scrollBounceBehavior(.basedOnSize)
+                        .scrollIndicators(.visible)
+                        .frame(maxHeight: geometry.size.height * 0.23)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .background(activeAccent.opacity(0.18), in: RoundedRectangle(cornerRadius: 16))
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 8)
+                        .id(question.requestId)
+                    }
                     let orbHeight = hasActiveUrgentAlert ? 148.0 : min(240, max(168, geometry.size.height * 0.25))
                     HStack(spacing: Keys.gap) {
                         topStatusPill
@@ -494,7 +527,7 @@ struct VoiceScreenView: View {
                 .font(.system(size: 15, weight: .heavy)).foregroundStyle(activeAccent)
             }
         }
-        .frame(maxWidth: .infinity).frame(height: AgentListLayout.headerHeight)
+        .frame(maxWidth: .infinity).frame(height: AgentGrid.headerHeight)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Agent")
         .accessibilityValue(agentAccessibilityValue)
@@ -1741,47 +1774,6 @@ private struct AgentPreview {
     var first: Int
 }
 
-private struct AgentListLayout {
-    static let headerHeight: CGFloat = 58
-    let box: CGRect
-    let capacity: Int
-    let row: CGFloat
-
-    init(size: CGSize, count: Int, direct: Bool) {
-        total = count
-        let top: CGFloat = direct ? Self.headerHeight + 8 : 8
-        let available = max(44, size.height - top - 28)
-        row = min(68, max(44, floor(available / CGFloat(max(count, 1)))))
-        capacity = max(1, min(count, Int(available / row)))
-        let height = CGFloat(capacity) * row + 20
-        let width = min(360, max(0, size.width - 32))
-        box = CGRect(x: (size.width - width) / 2, y: direct ? top : (size.height - height) / 2,
-                     width: width, height: height)
-    }
-
-    func start(for preview: AgentPreview) -> Int { min(max(0, preview.first), maxStart) }
-    var maxStart: Int { total - capacity }
-    private var total: Int
-
-    func hit(_ point: CGPoint) -> Int? {
-        guard box.insetBy(dx: 10, dy: 10).contains(point) else { return nil }
-        return Int((point.y - box.minY - 10) / row)
-    }
-}
-
-private struct AgentScrub {
-    let origin: Int
-    let count: Int
-    var offset = 0
-
-    mutating func move(down distance: CGFloat) -> Int {
-        // Cross halfway to the next row, with 4pt of hysteresis on either side.
-        while origin + offset < count - 1 && distance >= CGFloat(offset) * 44 + 26 { offset += 1 }
-        while origin + offset > 0 && distance <= CGFloat(offset) * 44 - 26 { offset -= 1 }
-        return origin + offset
-    }
-}
-
 private struct AgentGestureHost: UIViewRepresentable {
     let gate: AgentTouchGate
     let enabled: Bool
@@ -1831,12 +1823,12 @@ private final class AgentRecognizer: UIGestureRecognizer {
     weak var anchor: UIView?
     var host: AgentGestureHost?
     private var fingers: [UITouch: CGPoint] = [:]
-    private var scrub: AgentScrub?
+    private var scrub: AgentGridScrub?
     private var firstDown = 0.0
     private var lastTap: (time: Double, center: CGPoint)?
     private var center = CGPoint.zero
     private var tapPossible = false
-    private var lifted = false
+    private var starts: [UITouch: CGPoint] = [:]
     private var direct = false
     private var first = 0
     private var hovered: Int?
@@ -1860,7 +1852,7 @@ private final class AgentRecognizer: UIGestureRecognizer {
     override func reset() {
         super.reset()
         fingers.removeAll()
-        lifted = false
+        starts.removeAll()
         if scrub != nil || direct { host?.preview(nil) }
         endDirect()
         scrub = nil
@@ -1880,7 +1872,7 @@ private final class AgentRecognizer: UIGestureRecognizer {
         }
         for touch in touches { fingers[touch] = touch.location(in: window) }
         if fingers.count == 1, let touch = touches.first,
-           touch.location(in: anchor).y <= AgentListLayout.headerHeight + 4 {
+           touch.location(in: anchor).y <= AgentGrid.headerHeight + 4 {
             direct = true
             host.gate.blocked = true
             state = .began
@@ -1890,7 +1882,7 @@ private final class AgentRecognizer: UIGestureRecognizer {
         }
         guard fingers.count >= 2 else { return }
         host.gate.blocked = true
-        guard !lifted, fingers.count == 2, let origin = host.ids.firstIndex(where: { $0 == host.active }) else {
+        guard scrub == nil, fingers.count == 2, let origin = host.ids.firstIndex(where: { $0 == host.active }) else {
             invalidateSequence()
             return
         }
@@ -1903,15 +1895,17 @@ private final class AgentRecognizer: UIGestureRecognizer {
             if hypot(point.x - start.x, point.y - start.y) > 14 { tapPossible = false }
             fingers[touch] = point
         }
-        scrub = AgentScrub(origin: origin, count: host.ids.count)
+        starts = fingers
+        scrub = AgentGridScrub(origin: origin, count: host.ids.count)
         previewRelative(origin)
         feedback.prepare()
     }
 
     private func previewRelative(_ index: Int) {
         guard let host, let anchor else { return }
-        let layout = AgentListLayout(size: anchor.bounds.size, count: host.ids.count, direct: false)
-        host.preview(AgentPreview(id: host.ids[index], direct: false, first: index - layout.capacity / 2))
+        let layout = AgentGrid(size: anchor.bounds.size, count: host.ids.count, direct: false)
+        first = layout.start(showing: index, from: first)
+        host.preview(AgentPreview(id: host.ids[index], direct: false, first: first))
     }
 
     private func endDirect() {
@@ -1925,50 +1919,75 @@ private final class AgentRecognizer: UIGestureRecognizer {
 
     private func trackTitle(_ touch: UITouch) {
         guard let host, let anchor else { return }
-        let layout = AgentListLayout(size: anchor.bounds.size, count: host.ids.count, direct: true)
+        let layout = AgentGrid(size: anchor.bounds.size, count: host.ids.count, direct: true)
         first = min(first, layout.maxStart)
         let point = touch.location(in: anchor)
-        let index = layout.hit(point).map { first + $0 }
+        let index = layout.hit(point, firstRow: first)
         if index != hovered {
             hovered = index
             host.preview(AgentPreview(id: index.map { host.ids[$0] }, direct: true, first: first))
             if index != nil { feedback.selectionChanged() }
         }
-        let direction = index == nil ? 0 :
+        let direction = !layout.box.insetBy(dx: 10, dy: 10).contains(point) ? 0 :
             point.y < layout.box.minY + 28 && first > 0 ? -1 :
             point.y > layout.box.maxY - 28 && first < layout.maxStart ? 1 : 0
+        scrollAtEdge(direction)
+    }
+
+    private func scrollAtEdge(_ direction: Int) {
         guard direction != edge else { return }
         edge = direction
         edgeTask?.cancel()
         guard direction != 0 else { return }
-        edgeTask = Task { @MainActor [weak self, weak touch] in
+        edgeTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
-                guard let self, let touch, self.direct else { return }
-                self.first += direction
-                self.trackTitle(touch)
+                guard let self, let touch = self.fingers.keys.first else { return }
+                if self.direct {
+                    self.first += direction
+                    self.trackTitle(touch)
+                } else {
+                    guard self.moveRelative(CGPoint(x: 0, y: 44 * CGFloat(direction))) else { return }
+                }
             }
         }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
         if direct, let touch = touches.first { trackTitle(touch); return }
-        guard let host, var drag = scrub, !lifted else { return }
-        var distance: CGFloat = 0
-        for (touch, start) in fingers {
+        guard scrub != nil, !fingers.isEmpty else { return }
+        var delta = CGPoint.zero
+        let divisor = CGFloat(fingers.count)
+        for (touch, previous) in fingers {
             let point = touch.location(in: view)
-            if hypot(point.x - start.x, point.y - start.y) > 14 { tapPossible = false }
-            distance += (point.y - start.y) / 2
+            if let start = starts[touch], hypot(point.x - start.x, point.y - start.y) > 14 { tapPossible = false }
+            delta.x += (point.x - previous.x) / divisor
+            delta.y += (point.y - previous.y) / divisor
+            fingers[touch] = point
         }
-        let before = drag.offset
-        let index = drag.move(down: distance)
+        moveRelative(delta)
+        updateRelativeEdge()
+    }
+
+    private func updateRelativeEdge() {
+        guard let anchor, !tapPossible, !fingers.isEmpty else { scrollAtEdge(0); return }
+        let ys = fingers.keys.map { $0.location(in: anchor).y }
+        let top = ys.contains { $0 < 36 }
+        let bottom = ys.contains { $0 > anchor.bounds.height - 36 }
+        scrollAtEdge(top == bottom ? 0 : (top ? -1 : 1))
+    }
+
+    @discardableResult
+    private func moveRelative(_ delta: CGPoint) -> Bool {
+        guard var drag = scrub else { return false }
+        let before = drag.index
+        drag.move(by: delta)
         scrub = drag
-        if abs(distance) >= 14 { tapPossible = false }
-        if before != drag.offset {
-            previewRelative(index)
-            feedback.selectionChanged()
-            feedback.prepare()
-        }
+        guard before != drag.index else { return false }
+        previewRelative(drag.index)
+        feedback.selectionChanged()
+        feedback.prepare()
+        return true
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
@@ -1990,8 +2009,8 @@ private final class AgentRecognizer: UIGestureRecognizer {
             return
         }
         touchesMoved(touches, with: event)
-        lifted = true
         for touch in touches { fingers.removeValue(forKey: touch) }
+        updateRelativeEdge()
         guard fingers.isEmpty, let drag = scrub else { return }
         scrub = nil
         host.preview(nil)
@@ -1999,8 +2018,8 @@ private final class AgentRecognizer: UIGestureRecognizer {
         let previous = lastTap
         lastTap = nil
         guard UIApplication.shared.applicationState == .active, !UIAccessibility.isVoiceOverRunning else { return }
-        if drag.offset != 0 {
-            host.commit(host.ids[drag.origin + drag.offset])
+        if drag.index != drag.origin {
+            host.commit(host.ids[drag.index])
         } else if tapPossible && event.timestamp - firstDown <= 0.28 {
             if let previous, firstDown - previous.time <= 0.35,
                hypot(center.x - previous.center.x, center.y - previous.center.y) <= 70 {

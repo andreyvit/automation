@@ -275,7 +275,7 @@ public struct VoiceTurn: Sendable, Equatable, Identifiable {
     public let canonicalMessageId: String?
     // Only the automatic queue marks its own copies. A result or explicit
     // replay remains essential even when its text starts with a triangle.
-    fileprivate enum QueueKind { case reply, acceptedUpdate, disposable }
+    fileprivate enum QueueKind { case reply, acceptedUpdate, disposable, question }
     fileprivate var queueKind = QueueKind.reply
 
     private static func markerBody(_ text: String) -> Substring? {
@@ -377,6 +377,7 @@ public struct VoiceUIState: Sendable, Equatable {
     public let uploadingPhoto: Bool
     public let sendingMessageID: String?
     public let lastAcceptedMessageID: String?
+    public let question: BotQuestion?
     public let historyState: VoiceHistoryState
     public let currentSessionTurns: [VoiceTurn]
     public let replayID: String?
@@ -419,7 +420,8 @@ public struct VoiceUIState: Sendable, Equatable {
         pendingPhotoIDs: [String] = [],
         photoProgress: [String: Double] = [:],
         uploadingPhoto: Bool = false,
-        historyState: VoiceHistoryState = .loaded
+        historyState: VoiceHistoryState = .loaded,
+        question: BotQuestion? = nil
     ) {
         let playable = currentSessionTurns.filter { $0.role == .assistant && $0.hasSpeech }.map(\.id)
         let cursor = replayCursorID.flatMap { playable.firstIndex(of: $0) } ?? (playable.count - 1)
@@ -438,6 +440,7 @@ public struct VoiceUIState: Sendable, Equatable {
         self.photoProgress = photoProgress
         self.uploadingPhoto = uploadingPhoto
         self.historyState = historyState
+        self.question = question
         self.lastSpokenTurnID = lastSpokenTurnID
         self.sendingMessageID = sendingMessageID
         self.lastAcceptedMessageID = lastAcceptedMessageID
@@ -573,6 +576,11 @@ public actor VoiceSessionEngine {
     }
 
     private struct PerBotState {
+        var pendingQuestion: BotQuestion?
+        var presentedQuestion: BotQuestion?
+        var answeredRequestID: String?
+        var draftRequestID: String?
+        var undoRequestID: String?
         var photos: [PhotoOutbox.Item] = []
         var sendingPhoto: String?
         var uploadAttempt: UUID?
@@ -870,7 +878,15 @@ public actor VoiceSessionEngine {
         historyDeadline = nil
     }
 
+    // With the screen locked only the active microphone session needs
+    // questions. Play and Stopped must release the stream immediately.
+    private var needsQuestionStream: Bool {
+        !isPlayMode && !micOffReplay && phase.isSessionActive && !isPausedPhase &&
+            !isOfflinePhase && !audioSuspendedByDisconnect && urgentAlertReturnTarget == nil
+    }
+
     private func cancelHistory() {
+        cancelQuestionTimer()
         historyTask?.cancel()
         historyTask = nil
         cancelHistoryRecovery()
@@ -889,7 +905,7 @@ public actor VoiceSessionEngine {
 
     private func refreshHistory() {
         cancelHistory()
-        guard foreground, hasStartedT3Observer, let source = transport as? any BotHistorySource,
+        guard foreground || needsQuestionStream, hasStartedT3Observer, let source = transport as? any BotHistorySource,
               let bot = activeBotProfile() else { return }
         let generation = historyGeneration
         if botStates[bot.id] == nil { botStates[bot.id] = PerBotState() }
@@ -951,11 +967,21 @@ public actor VoiceSessionEngine {
     }
 
     private func applyHistory(_ snapshot: BotHistorySnapshot, for bot: BotProfile, generation: Int, fromREST: Bool = false) {
-        guard !Task.isCancelled, foreground, generation == historyGeneration,
+        guard !Task.isCancelled, foreground || needsQuestionStream, generation == historyGeneration,
               activeBotId == bot.id, activeBotProfile()?.threadId == bot.threadId,
               var state = botStates[bot.id] else { return }
         let acceptsSpeech = isPlayMode || activeScribe != nil || (isCurrentlySpeaking && !micOffReplay && urgentAlertReturnTarget == nil)
         guard !fromREST || historyState == .loading else { return }
+        if !fromREST {
+            let question = snapshot.question.flatMap { $0.requestId == state.answeredRequestID ? nil : $0 }
+            if question?.requestId != state.presentedQuestion?.requestId {
+                state.presentedQuestion = nil
+            }
+            state.pendingQuestion = question
+            if state.draftRequestID != nil, question?.requestId == state.draftRequestID {
+                state.presentedQuestion = question
+            }
+        }
         let baseline = awaitingBaseline || snapshot.isBaseline
         if historyState != .loaded {
             let channel = fromREST ? "REST" : "live"
@@ -966,6 +992,11 @@ public actor VoiceSessionEngine {
         }
         // The first live frame is silent even if REST got here first.
         if !fromREST { awaitingBaseline = false }
+        if !foreground {
+            botStates[bot.id] = state
+            publishState()
+            return
+        }
         awaitingOwners.removeAll()
         let recent = snapshot.turns.filter { $0.botId == bot.id }.suffix(20)
         var local = state.turns.filter { !state.historyIDs.contains($0.id) }
@@ -1016,6 +1047,7 @@ public actor VoiceSessionEngine {
 
     private var botStates: [String: PerBotState] = [:]
     private let draftStore: VoiceDraftStore?
+    private var savedRequestIDs: [String: String] = [:]
     private var savedDrafts: [String: String] = [:]
     private var draftStorageError = false
 
@@ -1025,14 +1057,15 @@ public actor VoiceSessionEngine {
         for bot in bots {
             guard let state = botStates[bot.id] else { continue }
             let text = state.draft.fullText
-            guard savedDrafts[bot.id] != text else { continue }
+            guard savedDrafts[bot.id] != text || savedRequestIDs[bot.id] != state.draftRequestID else { continue }
             do {
                 // Never overwrite a snapshot we couldn't read.
                 if savedDrafts[bot.id] == nil, !(try draftStore.load(bot)).isEmpty {
                     failed = true
                     continue
                 }
-                try draftStore.save(text, for: bot)
+                try draftStore.save(text, for: bot, requestId: state.draftRequestID)
+                savedRequestIDs[bot.id] = state.draftRequestID
                 savedDrafts[bot.id] = text
             } catch { failed = true }
         }
@@ -1196,7 +1229,9 @@ public actor VoiceSessionEngine {
             var state = PerBotState()
             if let draftStore {
                 do {
-                    let text = try draftStore.load(bot)
+                    let (text, requestID) = try draftStore.loadDraft(bot)
+                    state.draftRequestID = requestID
+                    savedRequestIDs[bot.id] = requestID
                     savedDrafts[bot.id] = text
                     if !text.isEmpty { state.draft.replace(with: text) }
                 } catch { draftStorageError = true }
@@ -1274,7 +1309,8 @@ public actor VoiceSessionEngine {
             pendingPhotoIDs: activeState.photos.map(\.messageID).filter { !activeState.sentPhotos.contains($0) },
             photoProgress: activeState.photoProgress,
             uploadingPhoto: botStates.values.contains { $0.sendingPhoto != nil },
-            historyState: historyState
+            historyState: historyState,
+            question: activeState.presentedQuestion
         )
     }
 
@@ -1314,6 +1350,7 @@ public actor VoiceSessionEngine {
         public let settledUserMessageIds: Set<String>
         public let pendingReplies: [VoiceTurn]
         public let unheard: String?
+        public let draftRequestID: String?
         public let mixedSpeech: Bool
 
         public init(
@@ -1327,7 +1364,8 @@ public actor VoiceSessionEngine {
             settledUserMessageIds: Set<String> = [],
             pendingReplies: [VoiceTurn] = [],
             unheard: String? = nil,
-            mixedSpeech: Bool = false
+            mixedSpeech: Bool = false,
+            draftRequestID: String? = nil
         ) {
             self.threadId = threadId
             self.draft = draft
@@ -1340,6 +1378,7 @@ public actor VoiceSessionEngine {
             self.pendingReplies = pendingReplies
             self.unheard = unheard
             self.mixedSpeech = mixedSpeech
+            self.draftRequestID = draftRequestID
         }
     }
 
@@ -1377,7 +1416,8 @@ public actor VoiceSessionEngine {
                     settledUserMessageIds: state.settledUserMessageIds,
                     pendingReplies: state.pendingRepliesToSpeak,
                     unheard: state.unheard,
-                    mixedSpeech: state.mixedSpeech
+                    mixedSpeech: state.mixedSpeech,
+                    draftRequestID: state.draftRequestID
                 )
             }
         }
@@ -1398,6 +1438,7 @@ public actor VoiceSessionEngine {
             state.settledRunIDs.formUnion(saved.turns.compactMap(\.runId))
             if !saved.draft.isEmpty {
                 state.draft = saved.draft
+                state.draftRequestID = saved.draftRequestID
                 state.draft.preserveProvisionalOnDisconnect()
                 state.caption.reset()
                 restoredAny = true
@@ -1613,7 +1654,7 @@ public actor VoiceSessionEngine {
         foreground = active
         VoiceDiagnostics.record("foreground", active ? "on" : "off")
         if active { resumePhotos(reconnected: true) }
-        refreshHistory()
+        if active || !needsQuestionStream { refreshHistory() }
         if active { publishState() }
         guard let bot = activeBotProfile() else { return }
         if active {
@@ -1879,6 +1920,7 @@ public actor VoiceSessionEngine {
         }
         cancelUndoDiscardTimer()
         state.draft.replace(with: stashed)
+        state.draftRequestID = state.undoRequestID
         state.undoDiscardedDraft = nil
         state.undoDiscardDeadline = nil
         botStates[bot.id] = state
@@ -2397,6 +2439,7 @@ public actor VoiceSessionEngine {
         guard !followUpStarted, onsetTask == nil else { return }
         discardProgress { _ in true }
         let capture = route
+        cancelQuestionTimer()
         onsetTask = Task { [weak self, clock] in
             do { try await clock.sleep(for: 0.9) } catch { return }
             await self?.expireOnset(bot: bot, capture: capture)
@@ -2406,6 +2449,7 @@ public actor VoiceSessionEngine {
     private func expireOnset(bot: BotProfile, capture: CaptureRoute) {
         guard !Task.isCancelled, route === capture, activeBotId == bot.id else { return }
         onsetTask = nil
+        updateQuestionTimer()
         if botStates[bot.id]?.visibleDraft.isEmpty == true {
             // A short acoustic hold can expire before Scribe returns the first words.
             // Keep the original risk window available for that later transcript.
@@ -3317,6 +3361,7 @@ public actor VoiceSessionEngine {
         state.caption.reset()
         state.mixedSpeech = false
         state.undoDiscardedDraft = stashed
+        state.undoRequestID = state.draftRequestID
         state.undoDiscardDeadline = deadline
         state.pendingDispatch = nil
         botStates[bot.id] = state
@@ -3369,6 +3414,7 @@ public actor VoiceSessionEngine {
     private func holdCandidate(for bot: BotProfile) {
         discardProgress { _ in true }
         candidateHold?.cancel()
+        cancelQuestionTimer()
         candidateHold = Task { [weak self, clock] in
             do { try await clock.sleep(for: 2) } catch { return }
             await self?.releaseCandidateHold(for: bot)
@@ -3379,6 +3425,7 @@ public actor VoiceSessionEngine {
         guard !Task.isCancelled, bot.id == activeBotId else { return }
         candidateHold?.cancel()
         candidateHold = nil
+        updateQuestionTimer()
         playPendingIfReady(for: bot)
     }
 
@@ -3444,7 +3491,10 @@ public actor VoiceSessionEngine {
               botStates[bot.id]?.draft.isEmpty == true else { resetCandidate(); return }
         VoiceDiagnostics.record("dictation.intent", result.map { String(describing: $0) } ?? "unavailable")
         // Accept an extension of confirmed words, never a Scribe rewrite of them.
-        if result == .directed && (candidate.fullText == checked || candidate.fullText.hasPrefix(checked + " ")) {
+        // Short freeform answers can sound like backchannels. Explicitly
+        // classified background speech still stays out of the draft.
+        let possibleAnswer = result == .uncertain && botStates[bot.id]?.presentedQuestion != nil
+        if (result == .directed || possibleAnswer) && (candidate.fullText == checked || candidate.fullText.hasPrefix(checked + " ")) {
             revealCandidate(bot, manual: false)
         } else if candidate.fullText != checked {
             checkCandidate(classifier, bot: bot)
@@ -3526,7 +3576,7 @@ public actor VoiceSessionEngine {
             // Scribe partials have no confidence score. Ignore only an isolated
             // provisional backchannel while waiting. Any expansion or final wins.
             if !finalizing, case .partial = event, let state = botStates[bot.id],
-               state.draft.isEmpty, state.pendingDispatch == nil, state.isBusy || preparingReply != nil,
+               state.presentedQuestion == nil, state.draft.isEmpty, state.pendingDispatch == nil, state.isBusy || preparingReply != nil,
                ["yes", "okay", "ok", "да", "ага", "окей"].contains(PlaybackIntentProbe.normalize(text)) {
                 return
             }
@@ -3938,6 +3988,7 @@ public actor VoiceSessionEngine {
             return
         }
         guard let draft = botStates[bot.id]?.draft, !draft.isEmpty else { return }
+        let answerID = botStates[bot.id]?.draftRequestID ?? botStates[bot.id]?.presentedQuestion?.requestId
         let retry = botStates[bot.id]?.pendingDispatch
         let messageId = retry?.messageId ?? "msg-\(UUID().uuidString.lowercased())"
         botStates[bot.id]?.dispatchingMessageID = messageId
@@ -3952,6 +4003,7 @@ public actor VoiceSessionEngine {
         var canonicalUser: String?
         defer {
             botStates[bot.id]?.dispatchingMessageID = nil
+            updateQuestionTimer()
             if !dispatchAccepted, slowWaitRunKey == messageId { cancelSlowWaitTimer() }
             if !dispatchAccepted,
                let msgId = reservationMessageId,
@@ -4008,6 +4060,12 @@ public actor VoiceSessionEngine {
             scheduleIdleCutoff(for: bot)
             publishState()
             await audioCues.playEarcon(.error)
+            return
+        }
+
+        if let answerID {
+            await submitAnswer(answerID, draft: currentState.draft, text: draftText, bot: bot,
+                               generation: dispatchSessionGeneration, messageID: messageId)
             return
         }
 
@@ -4771,6 +4829,7 @@ public actor VoiceSessionEngine {
     private func playPendingIfReady(for bot: BotProfile, continuingSpeech: Bool = false) -> Bool {
         guard activeBotId == bot.id, !audioSuspendedByDisconnect, isCurrentlySpeaking == continuingSpeech,
               let state = botStates[bot.id] else { return false }
+        guard state.presentedQuestion == nil else { return false }
         pendingUpdates.removeAll { update in
             guard update.hasSpeech else { return true }
             guard update.queueKind != .acceptedUpdate, let run = update.runId,
@@ -4881,8 +4940,9 @@ public actor VoiceSessionEngine {
 
     private func didStartPlayback(_ id: String, token: UUID) {
         guard playbackToken == token, phase == .speaking(replyId: id) else { return }
-        playingTurnID = id
         playbackStarted = true
+        guard deliveryTurn?.queueKind != .question else { return }
+        playingTurnID = id
         if let botID = activeBotId { botStates[botID]?.lastSpokenTurnID = id }
         pendingUpdates.removeAll { $0.id == id && $0.queueKind == .acceptedUpdate }
         publishState()
@@ -5044,7 +5104,7 @@ public actor VoiceSessionEngine {
             replyPlayedAt[bot.id] = clock.now
         }
         playbackStarted = false
-        if let turn = deliveryTurn {
+        if let turn = deliveryTurn, turn.queueKind != .question {
             // A short utterance can finish before its delegate callback.
             pendingUpdates.removeAll { $0.id == turn.id }
             botStates[bot.id]?.unheard = nil
@@ -5139,7 +5199,7 @@ public actor VoiceSessionEngine {
         if let id = activeBotId, replyTiming != nil {
             rememberPlayback(botID: id, seconds: seconds)
         }
-        if let turn = deliveryTurn {
+        if let turn = deliveryTurn, turn.queueKind != .question {
             VoiceDiagnostics.record("play.interrupted", "\(turn.id) seconds=\(seconds ?? -1)")
             let marker = seconds.flatMap { replyTiming?.interruption(at: $0) }
             botStates[turn.botId]?.unheard = marker ?? (playbackStarted
@@ -5218,7 +5278,7 @@ public actor VoiceSessionEngine {
     // MARK: - Timers (Slow Wait, Idle Cutoff, Patient Holding, Undo)
 
     private func startSlowWaitCues(for bot: BotProfile, runKey: String) {
-        guard (!isPlayMode || foreground), slowWaitRunKey != runKey else { return }
+        guard botStates[bot.id]?.presentedQuestion == nil, (!isPlayMode || foreground), slowWaitRunKey != runKey else { return }
         cancelSlowWaitTimer()
         slowWaitRunKey = runKey
 
@@ -5248,7 +5308,7 @@ public actor VoiceSessionEngine {
     private func isSlowWaitStillActive(botId: String, runKey: String) -> Bool {
         // A cancelled task may wake after its replacement starts for the same message.
         guard !Task.isCancelled, slowWaitRunKey == runKey else { return false }
-        if activeBotId == botId, !isPlayMode || foreground {
+        if activeBotId == botId, botStates[botId]?.presentedQuestion == nil, !isPlayMode || foreground {
             if case .working = phase { return true }
             if phase.isListeningLike, !followUpStarted, botStates[botId]?.dispatchingMessageID == runKey { return true }
         }
@@ -5480,7 +5540,108 @@ public actor VoiceSessionEngine {
     }
 
     private var lastLoggedPhase: VoicePhase?
+    // Questions stay outside replay history. Arm once per uninterrupted quiet period.
+    private var questionTimer: Task<Void, Never>?
+    private var questionTarget: (bot: String, request: String)?
+
+    private func cancelQuestionTimer() {
+        questionTimer?.cancel()
+        questionTimer = nil
+        questionTarget = nil
+    }
+
+    private func readyQuestion(_ bot: BotProfile) -> BotQuestion? {
+        guard foreground || needsQuestionStream, historyState == .loaded, !awaitingBaseline,
+              let state = botStates[bot.id], let question = state.pendingQuestion,
+              state.presentedQuestion == nil, state.draft.isEmpty,
+              !isCurrentlySpeaking, canQueueProgress(state), pendingUpdates.isEmpty,
+              state.pendingRepliesToSpeak.isEmpty, urgentAlertReturnTarget == nil else { return nil }
+        return question
+    }
+
+    private func updateQuestionTimer() {
+        guard let bot = activeBotProfile(), let question = readyQuestion(bot) else {
+            cancelQuestionTimer()
+            return
+        }
+        guard questionTarget?.bot != bot.id || questionTarget?.request != question.requestId else { return }
+        cancelQuestionTimer()
+        questionTarget = (bot.id, question.requestId)
+        questionTimer = Task { [weak self, clock] in
+            do { try await clock.sleep(for: 1) } catch { return }
+            await self?.presentQuestion(bot, id: question.requestId)
+        }
+    }
+
+    private func presentQuestion(_ bot: BotProfile, id: String) {
+        guard !Task.isCancelled else { return }
+        questionTarget = nil
+        questionTimer = nil
+        guard activeBotProfile()?.threadId == bot.threadId, activeBotId == bot.id,
+              let question = readyQuestion(bot), question.requestId == id else { return }
+        botStates[bot.id]?.presentedQuestion = question
+        var turn = VoiceTurn(id: "question-" + id, role: .assistant, botId: bot.id,
+                             fullText: question.text, spokenText: VoiceTextSplitter.split(question.text).spoken, createdAt: clock.now)
+        turn.queueKind = .question
+        preparingReply = turn
+        cancelIdleCutoffTimer()
+        startSpeaking(turn: turn, bot: bot, autoListenAfter: !isPlayMode, returnToPausedAfter: false)
+    }
+
+    // An answer continues the existing run. Never steer it, supersede its queued
+    // replies, or fall back to a new chat message when the request has closed.
+    private func submitAnswer(_ id: String, draft: DraftBuffer, text: String, bot: BotProfile,
+                              generation: UInt64, messageID: String) async {
+        var failure: String?
+        var closed = false
+        do {
+            guard let sender = transport as? any BotQuestionTransport else { throw URLError(.unsupportedURL) }
+            try await sender.answerQuestion(botId: bot.id, requestId: id, text: text)
+        } catch BotQuestionError.stale {
+            closed = true
+            failure = "Question closed. Answer kept. Clear it to continue."
+        } catch {
+            failure = "Answer unconfirmed. Tap Send to retry."
+        }
+        guard var state = botStates[bot.id], state.dispatchingMessageID == messageID else { return }
+        if failure == nil {
+            state.draft.clearDispatched(expectedRevision: draft.revision,
+                                        committedSegmentCount: draft.committedSegments.count, sentText: text)
+            state.draftRequestID = nil
+            state.unheard = nil
+            state.mixedSpeech = false
+        }
+        if failure == nil || closed {
+            state.answeredRequestID = id
+            if state.pendingQuestion?.requestId == id { state.pendingQuestion = nil }
+            if state.presentedQuestion?.requestId == id { state.presentedQuestion = nil }
+        }
+        botStates[bot.id] = state
+        guard sessionGeneration == generation, activeBotId == bot.id, !isPausedPhase,
+              !isCurrentlySpeaking, !audioSuspendedByDisconnect else { publishState(); return }
+        activeError = failure
+        if isPlayMode { restorePlayPhase(bot) }
+        else if activeScribe != nil {
+            phase = .listening(hasDraft: !state.draft.isEmpty)
+            scheduleIdleCutoff(for: bot)
+        }
+        publishState()
+        if failure == nil, !playPendingIfReady(for: bot), state.draft.isEmpty,
+           let run = state.primaryActiveRun {
+            restorePhaseForActiveRun(run, bot: bot)
+        }
+    }
+
     private func publishState() {
+        if !foreground, hasStartedT3Observer, transport is any BotLiveHistorySource {
+            if needsQuestionStream, historyTask == nil { refreshHistory() }
+            if !needsQuestionStream, historyTask != nil { cancelHistory() }
+        }
+        if let id = activeBotId, let state = botStates[id] {
+            let requestID = state.draft.isEmpty ? nil : (state.draftRequestID ?? state.presentedQuestion?.requestId)
+            if requestID != state.draftRequestID { botStates[id]?.draftRequestID = requestID }
+        }
+        updateQuestionTimer()
         saveChangedDrafts()
         if lastLoggedPhase != phase {
             lastLoggedPhase = phase

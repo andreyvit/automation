@@ -52,7 +52,7 @@ private final class BotProtocol: URLProtocol, @unchecked Sendable {
             }.joined(separator: ",")
             let baseline = """
             {}
-            {"type":"snapshot","messages":[\(user),\(rows),\(old)],"newAssistantIds":["old"]}
+            {"type":"snapshot","question":{"requestId":"q1","text":"When?"},"messages":[\(user),\(rows),\(old)],"newAssistantIds":["old"]}
 
             """
             body = attempt == 1 ? baseline : baseline + """
@@ -107,7 +107,21 @@ private final class BotProtocol: URLProtocol, @unchecked Sendable {
             return
         case ("POST", "/v1/mobile/bots/demo/messages"):
             body = #"{"runId":"opaque","queued":true,"userMessageId":"canonical"}"#
+        case ("POST", "/v1/mobile/bots/demo/answer"), ("POST", "/v1/mobile/bots/expired/answer"):
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
+            let stream = request.httpBodyStream ?? InputStream(data: request.httpBody ?? Data())
+            stream.open()
+            defer { stream.close() }
+            var bytes = [UInt8](repeating: 0, count: 4096)
+            let count = stream.read(&bytes, maxLength: bytes.count)
+            XCTAssertEqual(try? JSONDecoder().decode([String: String].self, from: Data(bytes.prefix(max(count, 0)))),
+                           ["requestId": "q1", "text": "Neither. Try tomorrow."])
+            let result = url.path.contains("expired") ? 409 : 204
+            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: result, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocolDidFinishLoading(self)
+            return
         case ("GET", "/v1/mobile/bots/demo/runs/opaque"):
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Mobile-Questions"), "1")
             body = """
             {"type":"progress","text":""}
             {"type":"progress","text":"Internal status"}
@@ -193,12 +207,42 @@ final class MobileBotTransportTests: XCTestCase {
         sink.finish()
         var frames: [BotHistorySnapshot] = []
         for await snapshot in snapshots { frames.append(snapshot) }
+        XCTAssertEqual(frames.first?.question, BotQuestion(requestId: "q1", text: "When?"))
+        XCTAssertNil(frames.last?.question)
         XCTAssertEqual(frames.first?.turns.count, 20)
         XCTAssertEqual(frames.first?.turns.first?.fullText, "<mobile_voice>quoted</mobile_voice>")
         XCTAssertEqual(frames.map(\.isBaseline), [true, true, false, false, false])
         XCTAssertEqual(frames.map(\.newAssistantIds), [[], [], [], ["new"], []])
         XCTAssertEqual(frames.last?.turns.compactMap(\.canonicalMessageId), ["old", "new"])
         XCTAssertEqual(frames.last?.turns.compactMap(\.runId), ["shared", "shared"])
+    }
+
+    func testAnswerOnlyTargetsOriginalQuestion() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [BotProtocol.self]
+        let client = MobileBotTransport(origin: URL(string: "https://example.test")!, token: "fixture", configuration: config)
+        try await client.answerQuestion(botId: "demo", requestId: "q1", text: "Neither. Try tomorrow.")
+        do {
+            try await client.answerQuestion(botId: "expired", requestId: "q1", text: "Neither. Try tomorrow.")
+            XCTFail("Stale question accepted")
+        } catch BotQuestionError.stale {}
+    }
+
+    func testQuestionDraftSurvivesRestartWithoutReinterpretingPlainText() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = VoiceDraftStore(directory: folder, server: "test", installation: "one")
+        let bot = BotProfile(id: "a", name: "A", threadId: "a", environmentId: "e", voiceId: "a",
+                             accentHex: "#000000", turnPolicy: .brisk, pinned: false, routeId: "A")
+        let text = #"{"requestId":"no","text":"example"}"#
+        try store.save(text, for: bot)
+        XCTAssertNil(try store.loadDraft(bot).requestId)
+        try store.save(text, for: bot, requestId: "q1")
+        let restored = try VoiceDraftStore(directory: folder, server: "test", installation: "one").loadDraft(bot)
+        XCTAssertEqual(restored.requestId, "q1")
+        XCTAssertEqual(restored.text, text)
+        try store.save("", for: bot)
+        XCTAssertNil(try store.loadDraft(bot).requestId)
     }
 
     func testLiveHistoryStopsOn404() async {

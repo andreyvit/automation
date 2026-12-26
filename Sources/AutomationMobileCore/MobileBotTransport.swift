@@ -79,12 +79,24 @@ protocol BotLiveHistorySource: BotHistorySource {
                         _ receive: @escaping @Sendable (BotHistorySnapshot) async -> Void) async
 }
 
+public struct BotQuestion: Codable, Equatable, Sendable {
+    public let requestId, text: String
+}
+
+enum BotQuestionError: Error { case stale }
+
+protocol BotQuestionTransport: Sendable {
+    func answerQuestion(botId: String, requestId: String, text: String) async throws
+}
+
 struct BotHistorySnapshot: Sendable {
+    let question: BotQuestion?
     let turns: [VoiceTurn]
     let newAssistantIds: Set<String>
     let isBaseline: Bool
 
-    init(turns: [VoiceTurn], newAssistantIds: Set<String>, isBaseline: Bool = false) {
+    init(turns: [VoiceTurn], newAssistantIds: Set<String>, isBaseline: Bool = false, question: BotQuestion? = nil) {
+        self.question = question
         self.turns = turns
         self.newAssistantIds = newAssistantIds
         self.isBaseline = isBaseline
@@ -283,7 +295,8 @@ public actor MobileBotTransport: T3VoiceTransport, BotLiveHistorySource, PhotoMe
         guard !receipt.runId.isEmpty else { throw URLError(.cannotParseResponse) }
         let run = receipt.runId
         VoiceDiagnostics.record("accepted", "\(messageId) \(run) \(start.duration(to: .now))")
-        let get = try request("v1", "mobile", "bots", threadId, "runs", run)
+        var get = try request("v1", "mobile", "bots", threadId, "runs", run)
+        get.setValue("1", forHTTPHeaderField: "X-Mobile-Questions")
         // Steering transfers the final answer to the latest message on the same run.
         owners[run] = messageId
         emit(.working(threadId: threadId, runId: run, userMessageId: messageId))
@@ -425,6 +438,7 @@ extension MobileBotTransport {
             let runId: String?
         }
         let type: String?
+        let question: BotQuestion?
         let newAssistantIds: [String]?
         let messages: [Message]
     }
@@ -508,7 +522,8 @@ extension MobileBotTransport {
                         fresh = ids.intersection(snapshot.newAssistantIds ?? []).subtracting(suppressed)
                         suppressed.formUnion(fresh)
                     }
-                    await receive(BotHistorySnapshot(turns: turns, newAssistantIds: fresh, isBaseline: isBaseline))
+                    await receive(BotHistorySnapshot(turns: turns, newAssistantIds: fresh, isBaseline: isBaseline,
+                                                     question: snapshot.question))
                     isBaseline = false
                 }
                 guard !Task.isCancelled else { return }
@@ -556,5 +571,25 @@ public struct NavigatorDestination: Decodable, Sendable, Equatable {
     var url: URL? {
         guard (-90...90).contains(latitude), (-180...180).contains(longitude) else { return nil }
         return URL(string: "yandexnavi://build_route_on_map?lat_to=\(latitude)&lon_to=\(longitude)")
+    }
+}
+
+extension MobileBotTransport: BotQuestionTransport {
+    func answerQuestion(botId: String, requestId: String, text: String) async throws {
+        let epoch = generation
+        var post = try request("v1", "mobile", "bots", botId, "answer")
+        post.httpMethod = "POST"
+        post.timeoutInterval = 20
+        post.networkServiceType = .responsiveData
+        post.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        post.httpBody = try JSONEncoder().encode(["requestId": requestId, "text": text])
+        let (_, response) = try await snapshotSession.data(for: post)
+        guard generation == epoch, !Task.isCancelled else { throw CancellationError() }
+        switch (response as? HTTPURLResponse)?.statusCode {
+        case 204: return
+        case 409, 410: throw BotQuestionError.stale
+        case 401: try validate(response)
+        default: throw URLError(.badServerResponse)
+        }
     }
 }
