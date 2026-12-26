@@ -44,13 +44,19 @@ A passive arrival, an obscured or queued card, recovery from a transient interru
 
 **Implementation contract · Mobile §3763–89, 3822–34, 3851–83.** Stop locally first, even offline. Remember every stopped attempt across restarts. Silence its chime, cancel its pending or ringing alarm, and route promptly without waiting for the server. Retry acknowledgment in the background. When the phone cannot verify that an attempt is active, stay silent. Late retries cannot rearm it. The server may keep trying until it hears back.
 
-The current phone adds sound only after checking shared stop records. The main app handles alarm cancellation. Each loud retry grants at most 90 seconds to start an alarm, bounded by the incident deadline. Never restart an already ringing alarm. That short window lets a long E1 remain under server control.
+**26 Dec 2026 · Chief rehearsal M2–M5, M8 · Source only, rollout held.** One durable user-stop record silences the attempt and queues delivery. Server cancellations never create acknowledgments. Recover unsent IDs on launch, unlock, activation and delivery. Retry on reconnection while the process can run, and back off between retry batches while active if the server alone is down. A suspended phone may still miss the server deadline.
+
+The notification extension checks shared stop records at sound handoff and attempts alarm cancellation. The app also checks scheduled alarms against stops when it starts, unlocks or becomes active. Schedule an absolute start before expiry, and cancel if the grant expired during scheduling. A sound already handed to iOS cannot be recalled. If all shared writes fail, the app can remember the stop privately and retry, but the extension cannot see it until repair. Verify extension access to app alarms on hardware before release.
+
+Each loud retry grants at most 90 seconds to start an alarm, bounded by the incident deadline. Never restart an already ringing alarm. That short window lets a long E1 remain under server control.
 
 ## URG-5 · Track the incident separately from each attempt
 
 **Phase 1 design · Server §965, 1030–60, 1093–1173.** Agents can send, check status and cancel with a reason. After a timeout check status. Report active, acknowledged, canceled or expired, attempts and push service results. Acceptance by the service proves neither display nor that the person woke up.
 
 Repeat the same incident and level to retrieve its receipt without sending again. An upgrade creates a fresh attempt. An old acknowledgment, cancellation or repeated W must never stop a newer E1. Cancel the current attempt before downgrading. Use a new incident ID to repeat a previously used level. Cancellation stops retries and requests a silent visible update with the level, “Canceled” and the reason. An in-flight alert may still arrive.
+
+**26 Dec 2026 · Chief rehearsal M1, M6, M7 · Source only, rollout held.** Bind card text and actions to the same attempt. A text-bearing legacy link must never borrow a fresh page ID. Remove only the canceled attempt and show the reason silently in the foreground. Protect an active E1 from delayed lower levels, but allow a new E2 after the E1 stops.
 
 Chief receives acknowledgment, cancellation and expiry events, plus a 15-minute unanswered event for an E1 still active then, including a busy E1. Preserve events across restarts and retry while Chief is offline. Keep these events out of human chat history. A crash between reserving and sending the initial push can still lose it.
 

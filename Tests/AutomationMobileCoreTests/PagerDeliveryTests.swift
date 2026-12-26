@@ -41,10 +41,10 @@ final class PagerDeliveryTests: XCTestCase {
         var cancellations = 0
         var attempts = 0
         for _ in 0..<2 {
-            let rang = await page.ring(isStopped: { stopped }, hasAlarm: { false }, schedule: {
+            let rang = await page.ring(isStopped: { stopped }, hasAlarm: { false }, schedule: { _ in
                 attempts += 1
                 let duplicate = await page.ring(isStopped: { false }, hasAlarm: { false },
-                                                schedule: { XCTFail() }, cancel: { XCTFail() })
+                                                schedule: { _ in XCTFail() }, cancel: { XCTFail() })
                 XCTAssertFalse(duplicate)
                 stopped = true
             }, cancel: { cancellations += 1 })
@@ -59,24 +59,48 @@ final class PagerDeliveryTests: XCTestCase {
         var readable = true
         var cancellations = 0
         let first = await page.ring(isStopped: { !readable }, hasAlarm: { false },
-                                    schedule: { readable = false }, cancel: { cancellations += 1 })
+                                    schedule: { _ in readable = false }, cancel: { cancellations += 1 })
         XCTAssertFalse(first)
         XCTAssertEqual(cancellations, 1)
         let unknown = await page.ring(isStopped: { !readable }, hasAlarm: { false },
-                                      schedule: { XCTFail() }, cancel: { XCTFail() })
+                                      schedule: { _ in XCTFail() }, cancel: { XCTFail() })
         XCTAssertFalse(unknown)
         readable = true
         let retry = await page.ring(isStopped: { !readable }, hasAlarm: { false },
-                                    schedule: {}, cancel: { XCTFail() })
+                                    schedule: { _ in }, cancel: { XCTFail() })
         XCTAssertTrue(retry)
     }
 
     @MainActor func testExistingAlarmAndExpiry() async {
         for (seconds, exists) in [(90.0, true), (903, false), (2, false), (-1, false)] {
             let rang = await loud(seconds).ring(isStopped: { false }, hasAlarm: { exists },
-                                                schedule: { XCTFail() }, cancel: { XCTFail() })
+                                                schedule: { _ in XCTFail() }, cancel: { XCTFail() })
             XCTAssertFalse(rang)
         }
+    }
+
+    @MainActor func testSuspensionDuringAlarmLookupConsumesGrant() async throws {
+        let page = loud(5)
+        var now = try XCTUnwrap(page.expiry).addingTimeInterval(-5)
+        let rang = await page.ring(isStopped: { false }, hasAlarm: {
+            now.addTimeInterval(3)
+            return false
+        }, schedule: { _ in XCTFail("Too late to schedule") }, cancel: { XCTFail() }, now: { now })
+        XCTAssertFalse(rang)
+    }
+
+    @MainActor func testFixedStartAndExpiryWhileScheduling() async throws {
+        let page = loud(5)
+        let expiry = try XCTUnwrap(page.expiry)
+        var now = expiry.addingTimeInterval(-5)
+        var cancellations = 0
+        let rang = await page.ring(isStopped: { false }, hasAlarm: { false }, schedule: { fireDate in
+            now.addTimeInterval(3)
+            XCTAssertEqual(fireDate, expiry.addingTimeInterval(-2))
+            now = expiry
+        }, cancel: { cancellations += 1 }, now: { now })
+        XCTAssertFalse(rang)
+        XCTAssertEqual(cancellations, 1)
     }
 
     @MainActor func testPendingAcrossLaunches() async throws {

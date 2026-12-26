@@ -16,6 +16,24 @@ public enum UrgentAlertBotResolution: Sendable, Equatable {
     }
 }
 
+private extension UrgentAlert {
+    func sameDestination(_ other: UrgentAlert) -> Bool {
+        id == other.id && botId == other.botId
+    }
+
+    func sameAttempt(_ other: UrgentAlert) -> Bool {
+        sameDestination(other) && pageId == other.pageId
+    }
+
+    var priority: Int {
+        switch level {
+        case "E1": 3
+        case "E2": 2
+        default: pageId == nil ? 0 : 1
+        }
+    }
+}
+
 // MARK: - Multi-Alert Queue & Cache (Findings 4, 7, 8)
 
 public struct QueuedUrgentAlert: Sendable, Equatable, Identifiable {
@@ -56,6 +74,9 @@ public struct UrgentAlertStore: Sendable, Equatable {
     public private(set) var queuedAlerts: [QueuedUrgentAlert] = []
 
     private let maxCachedAlerts: Int
+    // A lower level can be fresh after cancellation, but a page we already
+    // saw replaced must not return when its successor stops.
+    private var replacedPages: [String] = []
     private var recentAlertOrder: [String] = []
     private var recentAlertsById: [String: UrgentAlert] = [:]
 
@@ -94,7 +115,7 @@ public struct UrgentAlertStore: Sendable, Equatable {
         activeBotId: String?,
         bots: [BotProfile]
     ) -> UrgentAlertPresentationEffect {
-        let alert = resolveAndCache(rawAlert)
+        guard let alert = resolveAndCache(rawAlert) else { return .queued }
         // Retries and E2 → E1 upgrades update the same card.
         if let current = activeAlert, current.id == alert.id, current.botId == alert.botId {
             activeAlert = alert
@@ -114,7 +135,7 @@ public struct UrgentAlertStore: Sendable, Equatable {
             return .queued
         }
 
-        removeFromQueue(alertId: alert.id)
+        removeFromQueue(alert)
         activeAlert = alert
         let resolution = Self.resolveBot(for: alert, in: bots)
         if let error = resolution.validationErrorMessage {
@@ -137,6 +158,7 @@ public struct UrgentAlertStore: Sendable, Equatable {
         var newest: [String: UrgentAlert] = [:]
         for alert in delivered where alert.pageId != nil && alert.receivedAt <= openedAt {
             guard case .matched = Self.resolveBot(for: alert, in: bots) else { continue }
+            guard let page = alert.pageId, !replacedPages.contains(page), !isStopped(page) else { continue }
             if let other = newest[alert.id], !Self.supersedes(alert, other) { continue }
             newest[alert.id] = alert
         }
@@ -144,18 +166,19 @@ public struct UrgentAlertStore: Sendable, Equatable {
         var unseen: UrgentAlert?
         for alert in newest.values {
             guard let id = alert.pageId else { continue }
-            let queued = queuedAlerts.first { $0.id == alert.id }
-            let current = activeAlert.flatMap { $0.id == alert.id ? $0 : nil }
-            if let known = current ?? queued?.alert ?? cachedAlert(id: alert.id), known.pageId != nil {
-                guard known.botId == alert.botId, known.pageId != id, Self.supersedes(alert, known) else { continue }
+            retireStoppedPredecessor(of: alert, bots: bots, isStopped: isStopped)
+            let queued = queuedAlerts.first { $0.alert.sameDestination(alert) }
+            let current = activeAlert.flatMap { $0.sameDestination(alert) ? $0 : nil }
+            if let known = current ?? queued?.alert ?? cachedAlert(id: alert.id), known.sameDestination(alert), known.pageId != nil {
+                guard known.pageId != id, Self.supersedes(alert, known) else { continue }
             }
-            guard !isStopped(id) else { continue }
             if current != nil {
-                activeAlert = resolveAndCache(alert)
+                guard let updated = resolveAndCache(alert) else { continue }
+                activeAlert = updated
                 activeValidationError = nil
-            } else if let queued {
-                let updated = resolveAndCache(alert)
-                enqueue(alert: updated, action: queued.pendingAction)
+            } else if queued != nil {
+                guard let updated = resolveAndCache(alert) else { continue }
+                enqueue(alert: updated, action: .openCard)
             } else if alert.receivedAt > (unseen?.receivedAt ?? .distantPast) {
                 unseen = alert
             }
@@ -165,8 +188,7 @@ public struct UrgentAlertStore: Sendable, Equatable {
     }
 
     private static func supersedes(_ incoming: UrgentAlert, _ existing: UrgentAlert) -> Bool {
-        if incoming.level == "E1" && existing.level == "E2" { return true }
-        if incoming.level == "E2" && existing.level == "E1" { return false }
+        if incoming.priority != existing.priority { return incoming.priority > existing.priority }
         return incoming.receivedAt > existing.receivedAt
     }
 
@@ -183,13 +205,13 @@ public struct UrgentAlertStore: Sendable, Equatable {
         outputRoute: AudioOutputRouteKind,
         bots: [BotProfile]
     ) -> UrgentAlertPresentationEffect {
-        let alert = resolveAndCache(rawAlert)
+        guard let alert = resolveAndCache(rawAlert) else { return .queued }
         let resolution = Self.resolveBot(for: alert, in: bots)
 
         guard case .matched(let bot) = resolution else {
             let message = resolution.validationErrorMessage ?? "Alert target does not match any configured bot."
-            preserveCurrentActiveInQueueIfDifferent(incomingId: alert.id)
-            removeFromQueue(alertId: alert.id)
+            preserveCurrentActiveInQueueIfDifferent(from: alert)
+            removeFromQueue(alert)
             activeAlert = alert
             activeValidationError = message
             return .presentValidationError(alert: alert, message: message)
@@ -198,16 +220,16 @@ public struct UrgentAlertStore: Sendable, Equatable {
         switch action {
         case .readAloud:
             // Explicit user notification action ("Read aloud"): honor immediately without swallowing!
-            preserveCurrentActiveInQueueIfDifferent(incomingId: alert.id)
-            removeFromQueue(alertId: alert.id)
+            preserveCurrentActiveInQueueIfDifferent(from: alert)
+            removeFromQueue(alert)
             activeAlert = alert
             activeValidationError = nil
             return .switchAndReadAloud(alert: alert, bot: bot, isAutomatic: false)
 
         case .replyByVoice:
             // Explicit user notification action ("Reply by voice"): switch cleanly & listen!
-            preserveCurrentActiveInQueueIfDifferent(incomingId: alert.id)
-            removeFromQueue(alertId: alert.id)
+            preserveCurrentActiveInQueueIfDifferent(from: alert)
+            removeFromQueue(alert)
             activeAlert = alert
             activeValidationError = nil
             return .switchAndReplyByVoice(alert: alert, bot: bot)
@@ -225,8 +247,8 @@ public struct UrgentAlertStore: Sendable, Equatable {
                 return .queued
             }
 
-            preserveCurrentActiveInQueueIfDifferent(incomingId: alert.id)
-            removeFromQueue(alertId: alert.id)
+            preserveCurrentActiveInQueueIfDifferent(from: alert)
+            removeFromQueue(alert)
             activeAlert = alert
             activeValidationError = nil
 
@@ -251,7 +273,7 @@ public struct UrgentAlertStore: Sendable, Equatable {
             return nil
         }
         let item = queuedAlerts.remove(at: index)
-        preserveCurrentActiveInQueueIfDifferent(incomingId: item.alert.id)
+        preserveCurrentActiveInQueueIfDifferent(from: item.alert)
         activeAlert = item.alert
         activeValidationError = Self.resolveBot(for: item.alert, in: bots).validationErrorMessage
         return item
@@ -263,7 +285,7 @@ public struct UrgentAlertStore: Sendable, Equatable {
     @discardableResult
     public mutating func dismissActiveAlert(bots: [BotProfile]) -> QueuedUrgentAlert? {
         guard let current = activeAlert else { return nil }
-        removeFromQueue(alertId: current.id)
+        removeFromQueue(current)
         activeAlert = nil
         activeValidationError = nil
 
@@ -279,16 +301,59 @@ public struct UrgentAlertStore: Sendable, Equatable {
 
     // MARK: - Private Cache & Queue Helpers
 
-    private mutating func resolveAndCache(_ incoming: UrgentAlert) -> UrgentAlert {
-        // Visible and queued cards can outlive the bounded recent-alert cache.
-        if incoming.level == "E2" {
-            let current = activeAlert.flatMap { $0.id == incoming.id ? $0 : nil }
-            let known = current ?? queuedAlerts.first { $0.id == incoming.id }?.alert ?? recentAlertsById[incoming.id]
-            if let known, known.botId == incoming.botId, known.level == "E1" { return known }
+    public var knownPages: Set<String> {
+        var ids = Set(recentAlertsById.values.compactMap(\.pageId))
+        ids.formUnion(queuedAlerts.compactMap { $0.alert.pageId })
+        if let page = activeAlert?.pageId { ids.insert(page) }
+        return ids
+    }
+
+    /// Keep acknowledged cards readable until another attempt replaces them.
+    public mutating func retireStoppedPredecessor(
+        of incoming: UrgentAlert, bots: [BotProfile], isStopped: (String) -> Bool
+    ) {
+        guard let page = incoming.pageId, !replacedPages.contains(page) else { return }
+        let known = [activeAlert, recentAlertsById[incoming.id]].compactMap { $0 } + queuedAlerts.map(\.alert)
+        for old in known where old.id == incoming.id {
+            if let id = old.pageId, id != page, isStopped(id) {
+                cancelUrgentPage(id, bots: bots)
+            }
+        }
+    }
+
+    public mutating func cancelUrgentPage(_ page: String, bots: [BotProfile]) {
+        rememberReplacement(page)
+        queuedAlerts.removeAll { $0.alert.pageId == page }
+        for key in recentAlertOrder where recentAlertsById[key]?.pageId == page {
+            recentAlertsById.removeValue(forKey: key)
+        }
+        recentAlertOrder.removeAll { recentAlertsById[$0] == nil }
+        if activeAlert?.pageId == page { dismissActiveAlert(bots: bots) }
+    }
+
+    private mutating func rememberReplacement(_ page: String) {
+        guard !replacedPages.contains(page) else { return }
+        replacedPages.append(page)
+        if replacedPages.count > maxCachedAlerts { replacedPages.removeFirst() }
+    }
+
+    private mutating func resolveAndCache(_ incoming: UrgentAlert) -> UrgentAlert? {
+        if let page = incoming.pageId, replacedPages.contains(page) { return nil }
+        // A bare link retrieves the whole card. Never combine text from
+        // a legacy notification or link with a different attempt's ID.
+        let current = activeAlert.flatMap { $0.sameDestination(incoming) ? $0 : nil }
+        let cached = recentAlertsById[incoming.id].flatMap { $0.sameDestination(incoming) ? $0 : nil }
+        let known = current ?? queuedAlerts.first { $0.alert.sameDestination(incoming) }?.alert ?? cached
+        if let known, known.pageId != incoming.pageId {
+            if incoming.pageId == nil && incoming.title.isEmpty && incoming.body.isEmpty { return known }
+            guard Self.supersedes(incoming, known) else { return nil }
+            // Explicit actions and immediately visible upgrades must also
+            // retire a queued predecessor.
+            if let page = known.pageId { rememberReplacement(page) }
+            removeFromQueue(known)
         }
         let merged: UrgentAlert
-        if let existing = recentAlertsById[incoming.id],
-           Self.cachedDestinationMatches(existing: existing, incoming: incoming) {
+        if let existing = known, existing.sameAttempt(incoming) {
             let title = nonEmpty(incoming.title) ?? existing.title
             let body = nonEmpty(incoming.body) ?? existing.body
             let threadId = nonEmpty(incoming.threadId) ?? existing.threadId
@@ -327,30 +392,25 @@ public struct UrgentAlertStore: Sendable, Equatable {
         return merged
     }
 
-    private static func cachedDestinationMatches(existing: UrgentAlert, incoming: UrgentAlert) -> Bool {
-        existing.botId == incoming.botId &&
-            (existing.pageId == nil || incoming.pageId == nil || existing.pageId == incoming.pageId)
-    }
-
     private mutating func enqueue(alert: UrgentAlert, action: UrgentAlertAction) {
-        if let index = queuedAlerts.firstIndex(where: { $0.alert.id == alert.id }) {
+        if let index = queuedAlerts.firstIndex(where: { $0.alert.sameDestination(alert) }) {
             let existingAction = queuedAlerts[index].pendingAction
-            let mergedAction = (action == .openCard) ? existingAction : action
+            let mergedAction = action == .openCard && queuedAlerts[index].alert.sameAttempt(alert) ? existingAction : action
             queuedAlerts[index] = QueuedUrgentAlert(alert: alert, pendingAction: mergedAction)
         } else {
             queuedAlerts.append(QueuedUrgentAlert(alert: alert, pendingAction: action))
         }
     }
 
-    private mutating func preserveCurrentActiveInQueueIfDifferent(incomingId: String) {
-        guard let current = activeAlert, current.id != incomingId else { return }
-        if !queuedAlerts.contains(where: { $0.alert.id == current.id }) {
+    private mutating func preserveCurrentActiveInQueueIfDifferent(from incoming: UrgentAlert) {
+        guard let current = activeAlert, !current.sameDestination(incoming) else { return }
+        if !queuedAlerts.contains(where: { $0.alert.sameAttempt(current) }) {
             queuedAlerts.insert(QueuedUrgentAlert(alert: current, pendingAction: .openCard), at: 0)
         }
     }
 
-    private mutating func removeFromQueue(alertId: String) {
-        queuedAlerts.removeAll { $0.alert.id == alertId }
+    private mutating func removeFromQueue(_ alert: UrgentAlert) {
+        queuedAlerts.removeAll { $0.alert.sameAttempt(alert) }
     }
 
     private func nonEmpty(_ value: String?) -> String? {
@@ -390,7 +450,7 @@ public struct ColdLaunchNotificationBuffer: Sendable, Equatable {
     }
 
     public mutating func bufferPassiveForegroundAlert(_ alert: UrgentAlert) {
-        if let index = pendingPassiveForegroundAlerts.firstIndex(where: { $0.id == alert.id }) {
+        if let index = pendingPassiveForegroundAlerts.firstIndex(where: { $0.sameAttempt(alert) }) {
             pendingPassiveForegroundAlerts[index] = alert
         } else {
             pendingPassiveForegroundAlerts.append(alert)
@@ -399,11 +459,16 @@ public struct ColdLaunchNotificationBuffer: Sendable, Equatable {
 
     public mutating func bufferUserAlertAction(_ alert: UrgentAlert, action: UrgentAlertAction) {
         let item = QueuedUrgentAlert(alert: alert, pendingAction: action)
-        if let index = pendingUserAlertActions.firstIndex(where: { $0.id == alert.id }) {
+        if let index = pendingUserAlertActions.firstIndex(where: { $0.alert.sameAttempt(alert) }) {
             pendingUserAlertActions[index] = item
         } else {
             pendingUserAlertActions.append(item)
         }
+    }
+
+    public mutating func cancelUrgentPage(_ page: String) {
+        pendingPassiveForegroundAlerts.removeAll { $0.pageId == page }
+        pendingUserAlertActions.removeAll { $0.alert.pageId == page }
     }
 
     public mutating func drain() -> DrainedEvents {

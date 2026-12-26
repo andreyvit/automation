@@ -36,16 +36,21 @@ public struct PagerDelivery: Sendable {
 
     @MainActor public func ring(
         isStopped: () -> Bool, hasAlarm: () throws -> Bool,
-        schedule: () async throws -> Void, cancel: () -> Void
+        schedule: (Date) async throws -> Void, cancel: () -> Void,
+        now: () -> Date = Date.init
     ) async -> Bool {
-        guard !canceled, let expiry, (4...901).contains(expiry.timeIntervalSinceNow),
+        guard !canceled, let expiry, (4...901).contains(expiry.timeIntervalSince(now())),
               Self.scheduling.insert(id).inserted else { return false }
         defer { Self.scheduling.remove(id) }
         do {
             // Fail closed if AlarmKit can't tell us whether this page is already ringing.
             guard !isStopped(), try !hasAlarm(), !isStopped() else { return false }
-            try await schedule()
-            if isStopped() {
+            // A suspension during the checks can consume the remaining grant.
+            // Hand off an absolute date so later delays cannot extend it.
+            let ready = now()
+            guard (4...901).contains(expiry.timeIntervalSince(ready)) else { return false }
+            try await schedule(ready.addingTimeInterval(3))
+            if isStopped() || now() >= expiry {
                 cancel()
                 return false
             }

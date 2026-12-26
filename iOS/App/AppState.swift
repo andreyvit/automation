@@ -1211,7 +1211,24 @@ final class AppState {
         }
     }
 
+    func cancelUrgentPage(_ page: String) {
+        let removed = activeUrgentAlert?.pageId == page
+        if alertOpen.candidate == page { alertOpen.leave(background: false) }
+        urgentAlertStore.cancelUrgentPage(page, bots: setupBundle?.bots ?? [])
+        syncUrgentAlertPublishedState()
+        if removed, let engine = voiceEngine {
+            Task { await engine.stopUrgentAlertPlayback(alertId: page) }
+        }
+    }
+
+    private func reconcileCanceledPages() {
+        for page in urgentAlertStore.knownPages where PagerStopStore.isCanceled(page) {
+            cancelUrgentPage(page)
+        }
+    }
+
     func presentPendingPage(openedAt: Date) async {
+        reconcileCanceledPages()
         guard alertOpen.openedAt == openedAt, !needsOnboarding else { return }
         defer {
             if alertOpen.openedAt == openedAt, alertOpen.candidate == nil {
@@ -1224,6 +1241,7 @@ final class AppState {
         let delivered = await UNUserNotificationCenter.current().deliveredNotifications()
         guard !Task.isCancelled, alertOpen.openedAt == openedAt, activeUrgentAlert == original,
               UIApplication.shared.applicationState == .active, !needsOnboarding else { return }
+        reconcileCanceledPages()
         let alerts = delivered.compactMap {
             UrgentAlertParser.parseAPNsUserInfo($0.request.content.userInfo, receivedAt: $0.date)
         }
@@ -1268,8 +1286,11 @@ final class AppState {
     }
 
     func handleForegroundUrgentAlertNotification(_ alert: UrgentAlert) {
+        reconcileCanceledPages()
+        if let page = alert.pageId, PagerStopStore.isCanceled(page) { return }
         guard !needsOnboarding else { return }
         let bots = setupBundle?.bots ?? []
+        urgentAlertStore.retireStoppedPredecessor(of: alert, bots: bots, isStopped: { PagerStopStore.status($0) == .stopped })
         let effect = urgentAlertStore.receivePassiveForeground(
             alert,
             isVoiceSessionActive: isVoiceSessionActive,
@@ -1284,8 +1305,11 @@ final class AppState {
     }
 
     func handleUrgentAlert(_ alert: UrgentAlert, action: UrgentAlertAction) {
+        reconcileCanceledPages()
+        if let page = alert.pageId, PagerStopStore.isCanceled(page) { return }
         guard !needsOnboarding else { return }
         let bots = setupBundle?.bots ?? []
+        urgentAlertStore.retireStoppedPredecessor(of: alert, bots: bots, isStopped: { PagerStopStore.status($0) == .stopped })
         if alert.pageId != nil { alertOpen.invalidate() }
         let outputRoute = pushRegistrationManager.currentAudioOutputRouteKind()
         let effect = urgentAlertStore.receiveUserAction(
@@ -1329,7 +1353,9 @@ final class AppState {
         }
     }
 
-    func readActiveUrgentAlertAloud() {
+    func readActiveUrgentAlertAloud(displayed: UrgentAlert? = nil) {
+        reconcileCanceledPages()
+        if let displayed, displayed != activeUrgentAlert { return }
         guard !needsOnboarding else { return }
         guard let alert = activeUrgentAlert else { return }
         if let id = alert.pageId { WakeRequest.acknowledge(id) }
@@ -1337,9 +1363,10 @@ final class AppState {
         speakUrgentAlertThroughEngine(alert, bot: matchedBot, isAutomatic: false)
     }
 
-    func dismissActiveUrgentAlert() {
+    func dismissActiveUrgentAlert(displayed: UrgentAlert? = nil) {
+        if let displayed, displayed != activeUrgentAlert { return }
         alertOpen.leave(background: false)
-        let dismissedId = activeUrgentAlert?.id
+        let dismissedId = activeUrgentAlert?.pageId ?? activeUrgentAlert?.id
         let bots = setupBundle?.bots ?? []
         _ = urgentAlertStore.dismissActiveAlert(bots: bots)
         syncUrgentAlertPublishedState()
@@ -1404,7 +1431,7 @@ final class AppState {
 
         Task {
             _ = await engine.speakUrgentAlert(
-                alertId: alert.id,
+                alertId: alert.pageId ?? alert.id,
                 text: spokenText,
                 botId: alert.botId,
                 isAutomatic: isAutomatic,

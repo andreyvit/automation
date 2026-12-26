@@ -3,6 +3,7 @@ import AppIntents
 import SwiftUI
 import AutomationMobileCore
 import Foundation
+import Network
 import UIKit
 import UserNotifications
 
@@ -56,6 +57,9 @@ final class AutomationMobileAppDelegate: NSObject, UIApplicationDelegate, UNUser
         PushRegistrationManager.registerNotificationCategories()
         NotificationCenter.default.addObserver(self, selector: #selector(resumeAcknowledgements),
                                                name: UIApplication.didBecomeActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(resumeAcknowledgements),
+                                               name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
+        WakeRequest.recover()
         return true
     }
 
@@ -82,7 +86,12 @@ final class AutomationMobileAppDelegate: NSObject, UIApplicationDelegate, UNUser
     }
 
     @objc private func resumeAcknowledgements() {
-        WakeRequest.resumePending()
+        WakeRequest.recover()
+    }
+
+    private func retireCard(_ id: String) {
+        coldLaunchBuffer.cancelUrgentPage(id)
+        appState?.cancelUrgentPage(id)
     }
 
     // MARK: - UNUserNotificationCenterDelegate
@@ -91,7 +100,9 @@ final class AutomationMobileAppDelegate: NSObject, UIApplicationDelegate, UNUser
         WakeRequest.resumePending()
         guard let wake = PagerDelivery(userInfo) else { return .noData }
         switch WakeRequest.receive(wake) {
-        case .stopped: return .newData
+        case .stopped:
+            if wake.canceled { retireCard(wake.id) }
+            return .newData
         case .unknown: return .noData
         case .active: break
         }
@@ -114,7 +125,8 @@ final class AutomationMobileAppDelegate: NSObject, UIApplicationDelegate, UNUser
                 WakeRequest.resumePending()
                 switch WakeRequest.receive(wake) {
                 case .stopped:
-                    completion.handler([])
+                    if wake.canceled { self?.retireCard(wake.id) }
+                    completion.handler(wake.canceled ? [.banner, .list] : [])
                     return
                 case .unknown:
                     completion.handler([.banner, .list])
@@ -133,8 +145,12 @@ final class AutomationMobileAppDelegate: NSObject, UIApplicationDelegate, UNUser
                     self?.coldLaunchBuffer.bufferPassiveForegroundAlert(alert)
                 }
             }
-            if let wake, wake.expiry != nil {
-                completion.handler(hasSound ? [.banner, .sound, .list] : [.banner, .list])
+            if let wake, let expiry = wake.expiry {
+                PagerStopStore.markers.handoff(wake.id) { active in
+                    let remaining = expiry.timeIntervalSinceNow
+                    let audible = active && hasSound && remaining > 0 && remaining <= 901
+                    completion.handler(audible ? [.banner, .sound, .list] : [.banner, .list])
+                }
                 if let alert { _ = await WakeRequest.ring(wake, title: alert.title) }
                 return
             }
@@ -158,8 +174,9 @@ final class AutomationMobileAppDelegate: NSObject, UIApplicationDelegate, UNUser
         let completion = UncheckedSendableClosure(completionHandler)
 
         Task { @MainActor [weak self] in
-            if let wake, wake.canceled {
+            if let wake, wake.canceled || PagerStopStore.isCanceled(wake.id) {
                 WakeRequest.stop(wake.id)
+                self?.retireCard(wake.id)
                 completion.handler()
                 return
             }
@@ -256,12 +273,14 @@ enum WakeRequest {
             status(wake.id) != .active
         } hasAlarm: {
             try manager.alarms.contains { $0.id == alarmID }
-        } schedule: {
+        } schedule: { fireDate in
             let presentation = AlarmPresentation(alert: .init(title: "\(title)", stopButton:
                 .init(text: "I’m awake", textColor: .white, systemImageName: "checkmark")))
             let attributes = AlarmAttributes(presentation: presentation, metadata: WakeMetadata(), tintColor: .orange)
-            _ = try await AlarmManager.shared.schedule(id: alarmID, configuration: .wakeAlarm(
-                after: 3, attributes: attributes, stopIntent: AcknowledgeWake(wake.id)))
+            guard fireDate > Date() else { throw CancellationError() }
+            _ = try await AlarmManager.shared.schedule(id: alarmID, configuration: .alarm(
+                schedule: .fixed(fireDate), attributes: attributes, stopIntent: AcknowledgeWake(wake.id),
+                sound: .named("Wake.wav")))
         } cancel: {
             cancelAlarm(wake.id)
         }
@@ -269,15 +288,66 @@ enum WakeRequest {
 
     static func acknowledge(_ id: String) {
         guard PagerStopStore.alarmID(id) != nil else { return }
-        stop(id)
-        outbox.enqueue(id)
+        guard !PagerStopStore.isCanceled(id) else { cancelAlarm(id); return }
+        // A single durable record both suppresses retries and requests the POST.
+        if !PagerStopStore.stopAndAcknowledge(id) {
+            outbox.enqueue(id)
+            UserDefaults.standard.set(true, forKey: "mobile.failedStop." + id)
+        }
+        cancelAlarm(id)
+        resumePending()
+    }
+
+    private static var monitor: NWPathMonitor?
+    private static var retry = PagerRetryState()
+    private static var delayed: Task<Void, Never>?
+
+    static func recover() {
+        // Reconcile extension-only cancellations and interrupted local stops.
+        let prefix = "mobile.failedStop."
+        for key in UserDefaults.standard.dictionaryRepresentation().keys where key.hasPrefix(prefix) {
+            let id = String(key.dropFirst(prefix.count))
+            if outbox.ids.contains(id) { continue }
+            if PagerStopStore.stop(id) { UserDefaults.standard.removeObject(forKey: key) }
+        }
+        if let alarms = try? AlarmManager.shared.alarms {
+            for alarm in alarms {
+                let id = alarm.id.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+                if status(id) == .stopped { cancelAlarm(id) }
+            }
+        }
         resumePending()
     }
 
     static func resumePending() {
-        for id in outbox.ids where pending[id] == nil {
-            startAck(id)
+        // Also migrate pre-upgrade IDs and repair private fallbacks before transmission.
+        for id in outbox.ids where PagerStopStore.stopAndAcknowledge(id) {
+            UserDefaults.standard.removeObject(forKey: "mobile.failedStop." + id)
         }
+        let ids = Set(outbox.ids + PagerStopStore.pendingIDs())
+        guard !ids.isEmpty else {
+            monitor?.cancel()
+            monitor = nil
+            delayed?.cancel()
+            delayed = nil
+            retry = PagerRetryState()
+            return
+        }
+        if monitor == nil {
+            let path = NWPathMonitor()
+            monitor = path
+            path.pathUpdateHandler = { [weak path] update in
+                let online = update.status == .satisfied
+                Task { @MainActor in
+                    guard let path, monitor === path else { return }
+                    if retry.pathChanged(online: online) { resumePending() }
+                }
+            }
+            path.start(queue: DispatchQueue(label: "mobile.pager.reconnect"))
+        }
+        delayed?.cancel()
+        delayed = nil
+        for id in ids where pending[id] == nil { startAck(id) }
     }
 
     private static func startAck(_ id: String) {
@@ -288,12 +358,28 @@ enum WakeRequest {
             defer {
                 pending[id] = nil
                 if background != .invalid { UIApplication.shared.endBackgroundTask(background) }
+                if pending.isEmpty { finishBatch() }
             }
             await PagerDelivery.retryAck { timeout in
                 guard await sendAck(id, timeout: timeout) else { return false }
-                outbox.sent(id)
+                // Retain the private queue until shared suppression survives a restart.
+                if PagerStopStore.markDelivered(id) { outbox.sent(id) }
                 return true
             }
+        }
+    }
+
+    private static func finishBatch() {
+        guard !outbox.ids.isEmpty || !PagerStopStore.pendingIDs().isEmpty else {
+            resumePending()
+            return
+        }
+        // A server outage can end without a network path transition.
+        guard let seconds = retry.nextDelay(active: UIApplication.shared.applicationState == .active) else { return }
+        delayed = Task {
+            do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+            guard UIApplication.shared.applicationState == .active else { return }
+            resumePending()
         }
     }
 

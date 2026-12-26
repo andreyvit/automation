@@ -273,6 +273,75 @@ private actor SignalGate {
 // MARK: - UrgentAlertTests
 
 final class UrgentAlertTests: XCTestCase {
+    func testLegacyTextCannotBorrowPageIdentityOrTriggerReadOfDifferentAttempt() throws {
+        let page = UrgentAlert(id: "same", botId: "planner", pageId: String(repeating: "1", count: 32),
+                               level: "E1", title: "Current", body: "Current body")
+        let link = try XCTUnwrap(UrgentAlertParser.parseDeepLink(
+            URL(string: "automationmobile://bot/planner?alert=same&title=Old&body=Other")!))
+        let legacy = UrgentAlert(id: "same", botId: "planner", title: "Old", body: "Other")
+        var store = UrgentAlertStore()
+        store.receivePassiveForeground(page, isVoiceSessionActive: false, isSpeaking: false,
+                                       activeBotId: "planner", bots: syntheticBots)
+        for other in [legacy, link] {
+            let result = store.receiveUserAction(other, action: .readAloud, isVoiceSessionActive: false,
+                isSpeaking: false, isCapturingAudio: false, activeBotId: "planner",
+                outputRoute: .unknown, bots: syntheticBots)
+            XCTAssertEqual(result, .queued)
+            XCTAssertEqual(store.activeAlert, page)
+            XCTAssertEqual(store.cachedAlert(id: page.id), page)
+        }
+    }
+
+    func testCancellationPromotesNextAndDismissalPreservesOtherBotWithSameIncident() {
+        let first = UrgentAlert(id: "same", botId: "planner", pageId: "a", level: "E2", title: "", body: "A")
+        let next = UrgentAlert(id: "other", botId: "planner", pageId: "b", level: "E1", title: "", body: "B")
+        let other = UrgentAlert(id: "same", botId: "journal", pageId: "c", level: "E1", title: "", body: "C")
+        var store = UrgentAlertStore()
+        for alert in [first, next, other] {
+            store.receivePassiveForeground(alert, isVoiceSessionActive: false, isSpeaking: false,
+                                           activeBotId: "planner", bots: syntheticBots)
+        }
+        var dismissed = store
+        dismissed.dismissActiveAlert(bots: syntheticBots)
+        XCTAssertEqual(dismissed.queuedAlerts.map(\.alert), [other])
+        store.cancelUrgentPage("a", bots: syntheticBots)
+        XCTAssertEqual(store.activeAlert, next)
+        XCTAssertEqual(store.queuedAlerts.map(\.alert), [other])
+        XCTAssertEqual(store.cachedAlert(id: "same"), other)
+        XCTAssertEqual(store.knownPages, ["b", "c"])
+    }
+
+    func testCanceledE1AllowsFreshE2OnOpenTapAndColdLaunch() {
+        let old = UrgentAlert(id: "same", botId: "planner", pageId: "a", level: "E1", title: "", body: "A")
+        let new = UrgentAlert(id: "same", botId: "planner", pageId: "b", level: "E2", title: "", body: "B")
+        let w = UrgentAlert(id: "same", botId: "planner", pageId: "c", level: "W", title: "", body: "C")
+        var buffer = ColdLaunchNotificationBuffer()
+        for alert in [old, new, w] { buffer.bufferPassiveForegroundAlert(alert) }
+        var canceled = buffer
+        var store = UrgentAlertStore()
+        for alert in buffer.drain().passiveForegroundAlerts {
+            store.receivePassiveForeground(alert, isVoiceSessionActive: false, isSpeaking: false,
+                                           activeBotId: "planner", bots: syntheticBots)
+        }
+        XCTAssertEqual(store.activeAlert, old)
+        var stopped = store
+        XCTAssertEqual(stopped.pendingPageOnOpen(delivered: [old, new], openedAt: Date(),
+            bots: syntheticBots, isStopped: { $0 == "a" }), new)
+        canceled.bufferUserAlertAction(old, action: .readAloud)
+        canceled.cancelUrgentPage("a")
+        let events = canceled.drain()
+        XCTAssertEqual(events.passiveForegroundAlerts, [new, w])
+        XCTAssertTrue(events.userAlertActions.isEmpty)
+        store.cancelUrgentPage("a", bots: syntheticBots)
+        XCTAssertNil(store.activeAlert)
+        XCTAssertEqual(store.pendingPageOnOpen(delivered: [new, old], openedAt: Date(),
+            bots: syntheticBots, isStopped: { $0 == "a" }), new)
+        store.receiveUserAction(new, action: .readAloud, isVoiceSessionActive: false,
+            isSpeaking: false, isCapturingAudio: false, activeBotId: "planner",
+            outputRoute: .unknown, bots: syntheticBots)
+        XCTAssertEqual(store.activeAlert, new)
+    }
+
     func testPageSurvivesLegacyRoutingDuplicatePushAndIDOnlyLink() throws {
         let page = "abcdef0123456789abcdef0123456789"
         var info: [String: Any] = [

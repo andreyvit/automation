@@ -1,8 +1,10 @@
-import Synchronization
+import AlarmKit
 import UserNotifications
 
 final class NotificationService: UNNotificationServiceExtension {
-    private let expired = Mutex(false)
+    private let lock = NSLock()
+    private var completion: ((Bool) -> Void)?
+    private var expired = false
 
     override func didReceive(_ request: UNNotificationRequest,
                              withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void) {
@@ -12,13 +14,40 @@ final class NotificationService: UNNotificationServiceExtension {
             return
         }
         content.sound = nil
-        if PagerNotification.process(content.userInfo), !expired.withLock({ $0 }) {
-            content.sound = UNNotificationSound(named: UNNotificationSoundName("Wake.wav"))
+        let alreadyExpired = lock.withLock {
+            completion = { audible in
+                if audible {
+                    content.sound = UNNotificationSound(named: UNNotificationSoundName("Wake.wav"))
+                }
+                contentHandler(content)
+            }
+            return expired
         }
-        contentHandler(content)
+        if alreadyExpired { finish(false); return }
+        PagerNotification.process(content.userInfo) { uuid in
+            // Best effort. iOS may restrict access to the scheduling app, which
+            // also reconciles the persisted stop at its next opportunity.
+            try? AlarmManager.shared.stop(id: uuid)
+            try? AlarmManager.shared.cancel(id: uuid)
+        } deliver: { audible in
+            finish(audible)
+        }
+    }
+
+    private func finish(_ audible: Bool) {
+        let callback = lock.withLock {
+            defer { completion = nil }
+            return completion
+        }
+        callback?(audible)
     }
 
     override func serviceExtensionTimeWillExpire() {
-        expired.withLock { $0 = true }
+        let callback = lock.withLock {
+            expired = true
+            defer { completion = nil }
+            return completion
+        }
+        callback?(false)
     }
 }
