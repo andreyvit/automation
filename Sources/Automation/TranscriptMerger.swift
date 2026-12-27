@@ -5,6 +5,10 @@ enum TranscriptMerger {
         let start: Double
         let speaker: String
         var text: String
+        var words: [ScribeWord] = []
+        var remoteNumber: Int?
+
+        var prefix: String { "[\(TranscriptMerger.timestamp(start))] **\(speaker):** " }
     }
 
     static func merge(mic: ScribeBatchResponse?, remote: ScribeBatchResponse?) -> [Utterance] {
@@ -14,32 +18,36 @@ enum TranscriptMerger {
         return (local + others).sorted { $0.start < $1.start }
     }
 
-    private static func utterances(_ response: ScribeBatchResponse?, remote: Bool) -> [Utterance] {
+    static func utterances(_ response: ScribeBatchResponse?, remote: Bool) -> [Utterance] {
         guard let response else { return [] }
         var result: [Utterance] = []
-        var names: [String: String] = [:]
+        var names: [String: Int] = [:]
         var previousEnd = 0.0
         for word in response.words where word.type == "word" {
             let text = word.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let first = text.first else { continue }
             var speaker = "Andrey"
+            var number: Int?
             if remote {
                 let id = word.speakerId ?? ""
-                speaker = names[id] ?? "Remote \(names.count + 1)"
-                names[id] = speaker
+                let n = names[id] ?? names.count + 1
+                names[id] = n
+                number = n
+                speaker = "Remote \(n)"
             }
-            let start = word.start ?? previousEnd
+            let start = word.start.flatMap { $0.isFinite ? $0 : nil } ?? previousEnd
             if result.last?.speaker != speaker || start - previousEnd > 1.5 {
-                result.append(Utterance(start: start, speaker: speaker, text: text))
+                result.append(Utterance(start: start, speaker: speaker, text: text, remoteNumber: number))
             } else {
                 let separator = ".,!?;:…)]".contains(first) ? "" : " "
                 result[result.count - 1].text += separator + text
             }
-            previousEnd = word.end ?? start
+            if remote { result[result.count - 1].words.append(word) }
+            previousEnd = word.end.flatMap { $0.isFinite ? $0 : nil } ?? start
         }
         let text = response.text.trimmingCharacters(in: .whitespacesAndNewlines)
         if result.isEmpty && !text.isEmpty {
-            result.append(Utterance(start: 0, speaker: remote ? "Remote 1" : "Andrey", text: text))
+            result.append(Utterance(start: 0, speaker: remote ? "Remote 1" : "Andrey", text: text, remoteNumber: remote ? 1 : nil))
         }
         return result
     }
@@ -52,7 +60,7 @@ enum TranscriptMerger {
     }
 
     private static func timestamp(_ seconds: Double) -> String {
-        let n = Int(max(0, seconds))
+        let n = Int(min(max(0, seconds), Double(Int.max).nextDown))
         if n >= 3600 { return String(format: "%02d:%02d:%02d", n / 3600, n / 60 % 60, n % 60) }
         return String(format: "%02d:%02d", n / 60, n % 60)
     }
@@ -69,7 +77,7 @@ enum TranscriptMerger {
         lines.append("Audio: " + audioFiles.map(\.path).joined(separator: ", "))
         lines.append("Metadata: " + folder.appendingPathComponent("metadata.json").path)
         let header = "Recording: \(folder.lastPathComponent)\n\n" + lines.joined(separator: "  \n")
-        let body = merge(mic: mic, remote: remote).map { "[\(timestamp($0.start))] **\($0.speaker):** \($0.text)" }
+        let body = merge(mic: mic, remote: remote).map { $0.prefix + $0.text }
         return header + "\n\n" + body.joined(separator: "\n\n") + "\n"
     }
 }

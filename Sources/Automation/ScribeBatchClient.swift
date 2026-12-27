@@ -11,7 +11,7 @@ struct ScribeBatchResponse: Codable, Sendable {
     }
 }
 
-struct ScribeWord: Codable, Sendable {
+struct ScribeWord: Codable, Equatable, Sendable {
     let text: String
     let type: String
     let start: Double?

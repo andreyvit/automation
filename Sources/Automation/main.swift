@@ -232,6 +232,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 MCPStdioBridge.runIfRequested()
+VoiceprintCLI.runIfRequested()
 
 let app = NSApplication.shared
 let delegate = AppDelegate()

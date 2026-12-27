@@ -8,9 +8,12 @@ final class MeetingPipeline: Sendable {
 
     private let scribe: ScribeBatchClient
     private let t3MCP: T3MCPClient
+    private let voiceprints: VoiceprintRunner
     private let active = OSAllocatedUnfairLock(initialState: Set<URL>())
 
-    init(scribe: ScribeBatchClient = ScribeBatchClient(), t3MCP: T3MCPClient = T3MCPClient()) {
+    init(scribe: ScribeBatchClient = ScribeBatchClient(), t3MCP: T3MCPClient = T3MCPClient(),
+         voiceprints: VoiceprintRunner = VoiceprintRunner()) {
+        self.voiceprints = voiceprints
         self.scribe = scribe
         self.t3MCP = t3MCP
     }
@@ -88,6 +91,7 @@ final class MeetingPipeline: Sendable {
             }) else { throw saveError }
             guard saved.t3ThreadId == nil else { return }
             guard let requestId = saved.t3ClientRequestId else { throw saveError }
+            await voiceprints.prepareEvidenceIfAvailable(in: folder)
             let threadId = try await t3MCP.launchMeetingIngestion(folder: folder, metadata: saved, clientRequestId: requestId)
             guard update(folder, { current in
                 current.t3ThreadId = threadId

@@ -640,3 +640,52 @@ final class MeetingPipelineTests: XCTestCase {
         }
     }
 }
+
+extension MeetingPipelineTests {
+    func testVoiceMissingModelsFailureAndTimeoutStillLaunchT3() async throws {
+        let store = VoiceprintStore(url: try VoiceprintStore.resolvedPath(folder).appendingPathComponent("private/voices.json"))
+        let session = VoiceSession(recordingId: "other", centroid: Array(repeating: 0.0625, count: 256),
+                                   cleanTurnCount: 5, cleanSeconds: 15, sourceTurnIndices: Array(0..<5),
+                                   sourceRemoteNumbers: [1])
+        try store.update { try $0.upsert(name: "A", session: session) }
+        let cache = VoiceEvidenceCache(folder: folder, store: store)
+        try Data(speech.utf8).write(to: cache.scribe)
+        try Data("Existing".utf8).write(to: transcript)
+        try Data().write(to: cache.audio)
+        let helper = folder.appendingPathComponent("helper")
+        let models = folder.appendingPathComponent("models")
+        let marker = folder.appendingPathComponent("called")
+        let runner = VoiceprintRunner(store: store, models: models, executable: helper, timeout: .milliseconds(300))
+        let pipeline = MeetingPipeline(scribe: scribe, t3MCP: t3, voiceprints: runner)
+        for scenario in ["missing", "failure", "timeout"] {
+            try prepare()
+            if scenario == "failure" {
+                for path in VoiceModels.manifest.keys {
+                    let url = models.appendingPathComponent(path)
+                    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try Data().write(to: url)
+                }
+            }
+            let action = scenario == "timeout" ? "exec /bin/sleep 15" : "exit 12"
+            let script = "#!/bin/sh\n[ \"$1\" = --voice-match ] || exit 3\necho called > \"$2/called\"\n\(action)\n"
+            try Data(script.utf8).write(to: helper, options: .atomic)
+            XCTAssertEqual(chmod(helper.path, 0o700), 0)
+            try Data("old".utf8).write(to: cache.file)
+            respondToLaunch { _ in
+                XCTAssertFalse(FileManager.default.fileExists(atPath: cache.file.path))
+                XCTAssertEqual(FileManager.default.fileExists(atPath: marker.path), scenario != "missing")
+                return MockResponse(launched)
+            }
+            let start = ContinuousClock.now
+            if scenario == "failure" {
+                await pipeline.process(folder: folder, metadataUpdater: update, onProgress: progress)
+            } else {
+                await pipeline.launchT3Only(folder: folder, metadataUpdater: update, onProgress: progress)
+            }
+            XCTAssertLessThan(start.duration(to: .now), .seconds(5))
+            XCTAssertEqual(try metadata().t3ThreadId, "thread-123")
+            XCTAssertNil(try metadata().lastError)
+            if scenario != "missing" { try FileManager.default.removeItem(at: marker) }
+        }
+    }
+}

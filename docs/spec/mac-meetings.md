@@ -74,3 +74,13 @@ The external ingest-meeting workflow should classify calls, skip junk and tests,
 **Open.** A confirmed launch does not prove downstream filing, speaker attribution or summary quality. The first live calendar and unattended countdown outcomes need separate confirmation. The intended private diagnostics also need review. The current coordinator includes calendar titles in join and ignore logs.
 
 Evidence includes CalendarMeetingMonitor, MeetingCoordinator, MeetingMonitor, MeetingCapture, MeetingSpeakerReader, MeetingPipeline, RecordingsView, T3MCPClient and the calendar, prompt and pipeline tests.
+
+## MAC-28 · Suggest names for remote turns
+
+**Panel-approved Mac v1 · 27 December 2026 · pending review, unreleased.** Scribe can merge two people or split one voice across numbers. Keep the numbered transcript intact. Before automatic or manual T3 filing, write local suggestions by transcript line to `voice-evidence.json`. Flag mixed numbers and leave uncertain turns unnamed. Exclude the recording being scored from every profile.
+
+Run `--voice-setup` once to download and verify the pinned Community-1 models and attribution. Matching stays offline. Explicitly enroll a known speaker with `--voice-enroll <name> --folder <recording> --remote 4,6` to pool split numbers. Only enrollment with `--setup-if-needed` can also fetch missing models. The local library lives at `~/Library/Application Support/Automation/Voices/voices.json` (0600 in a 0700 directory). The CLI trims names and ignores case when looking up people. Keep custom `--voices` paths outside LifeBase and MeetingRecordings. No part of the path may be a symlink.
+
+Use `--voice-list` to inspect sessions. `--voice-delete <name-or-uuid>` removes the person. Add `--recording <id>` to delete only that recording’s session for the current model and preprocessing versions. Add `--all-versions` with `--recording` to delete every version of that recording.
+
+`--voice-match <folder>` reuses evidence only while the transcript, remote words, library and versions agree. Discard stale evidence before retrying. A custom `--output` may replace only recognizable voice evidence. Short and untimed turns omit `activeFrameRatio` because the matcher skips audio analysis. The CLI reports a missing recording folder as an error. Missing inputs, a failed helper or a 120-second timeout still allow filing.
