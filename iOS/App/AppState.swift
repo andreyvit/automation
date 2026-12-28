@@ -319,6 +319,7 @@ final class AppState {
     /// Safe public URL handler for `automationmobile://action-button`: starts/focuses listening
     /// or interrupts speaking, and NEVER submits an existing draft.
     func handlePublicActionButtonURL() {
+        ActionButtonIntentCoordinator.recordPress()
         guard !needsOnboarding else { return }
         Task { await voiceEngine?.activateFromPublicURL() }
     }

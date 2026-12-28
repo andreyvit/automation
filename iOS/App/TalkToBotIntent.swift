@@ -9,6 +9,18 @@ final class ActionButtonIntentCoordinator {
 
     static let chief = ActionButtonIntentCoordinator()
 
+    // Record the trigger before cold-launch binding so startup cannot extend the window.
+    private static var lastPress: ContinuousClock.Instant?
+
+    static func recordPress(at instant: ContinuousClock.Instant = .now) {
+        lastPress = instant
+    }
+
+    static func shouldStopForFlash(at tap: ContinuousClock.Instant) -> Bool {
+        guard let lastPress else { return false }
+        return (.zero ... .seconds(10)).contains(lastPress.duration(to: tap))
+    }
+
     private let maxPendingAge: TimeInterval = 20.0
     private var handler: (@MainActor () -> Void)?
     private var pendingPressDate: Date?
@@ -27,6 +39,7 @@ final class ActionButtonIntentCoordinator {
     }
 
     func trigger() {
+        Self.recordPress()
         if let handler {
             pendingPressDate = nil
             handler()

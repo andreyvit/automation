@@ -330,8 +330,8 @@ struct VoiceScreenView: View {
                     HStack(spacing: Keys.gap) {
                         topStatusPill
                         speedButtons
-                        TorchKey(gate: agentTouches) {
-                            // Stop even while the Action Button is still connecting.
+                        TorchKey(gate: agentTouches) { tap in
+                            guard ActionButtonIntentCoordinator.shouldStopForFlash(at: tap) else { return }
                             Task { await appState.stopVoiceSession(signalStop: false) }
                         }
                     }.padding(.leading, 12).zIndex(3)
@@ -1737,7 +1737,7 @@ private struct EdgeKeyStyle: ButtonStyle {
 
 private struct TorchKey: View {
     let gate: AgentTouchGate
-    let onEnable: () -> Void
+    let onEnable: (ContinuousClock.Instant) -> Void
     @Environment(\.scenePhase) private var phase
     @State private var lit = false
     @State private var unavailable = false
@@ -1748,6 +1748,7 @@ private struct TorchKey: View {
     var body: some View {
         Button {
             guard !gate.blocked else { return }
+            let tap = ContinuousClock.now
             guard let device = camera, device.hasTorch, device.isTorchAvailable else {
                 unavailable = true
                 return
@@ -1757,7 +1758,7 @@ private struct TorchKey: View {
                 defer { device.unlockForConfiguration() }
                 device.torchMode = device.torchMode == .on ? .off : .on
                 lit = device.torchMode == .on
-                if lit { onEnable() }
+                if lit { onEnable(tap) }
             } catch { unavailable = true }
         } label: {
             Image(systemName: lit ? "flashlight.on.fill" : "flashlight.off.fill")
