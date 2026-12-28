@@ -35,7 +35,7 @@ When the phone leaves the foreground with the mic off, stop speaking, including 
 
 *User Mobile §1973, §2073–2081, §2684, §2892, §2947–2952, §3271, §3425, §3456, §4051. Relay §1997, §2201, §2278, §2307, §2472, §2636. Current §912, §2387, §2677–2687, §2939, §3021, §3454–3478, §4116. Earlier orb size, font and exact colors are design choices.*
 
-**Andrey via Mobile, 28 Dec 2026 at 23:26 · Build 26.** Flash replaces the old Action Button flashlight shortcut. Turning the light on also runs Stop, even if voice is still connecting. Keep the draft and unheard replies. Turning the light off leaves voice alone.
+**Andrey via Mobile, 28 Dec 2026 at 23:26 · Build 26.** Flash replaces the old Action Button flashlight shortcut. Turning the light on also runs Stop, even if voice is still connecting. Keep the draft and unheard replies. Turning the light off leaves voice alone. **Andrey, 28 Dec 2026 · Build 27.** Keep the flashlight shortcut quiet. Only the regular Stop control plays the stop cue.
 
 **Controls · Andrey via Mobile, 25 Dec 2026 at 16:33.** To make the flashlight easier to hit and keep more actions within thumb reach, replace the Settings key and its hold menu with Plus. Leave the header free of a gear. Press Plus, slide up and release on a row. Starting nearest Plus, show **Camera**, **Photo Library**, **What can I say?** and **Settings** at the top. A plain tap does nothing. Photos need a selected agent. Help opens the guide directly with Done. These controls and the changes to VC4 and VC6 below were checked in simulator renders. Phone release and physical gesture checks pending.
 

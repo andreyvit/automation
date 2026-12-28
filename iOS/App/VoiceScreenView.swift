@@ -332,8 +332,7 @@ struct VoiceScreenView: View {
                         speedButtons
                         TorchKey(gate: agentTouches) {
                             // Stop even while the Action Button is still connecting.
-                            let signal = appState.isVoiceSessionActive
-                            Task { await appState.stopVoiceSession(signalStop: signal) }
+                            Task { await appState.stopVoiceSession(signalStop: false) }
                         }
                     }.padding(.leading, 12).zIndex(3)
                     voiceBar.padding(.leading, 12).padding(.vertical, 6).zIndex(4)

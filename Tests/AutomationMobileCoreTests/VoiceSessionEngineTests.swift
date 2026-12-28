@@ -3781,6 +3781,16 @@ final class VoiceSessionEngineTests: XCTestCase {
 
     /// Extra invariant check: Action Button opens fixed Chief from idle, controls current bot while active,
     /// and local speech onset cancels 600 ms grace send cleanly.
+    func testSilentStopAfterActionButtonLaunch() async {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        await h.engine.pressActionButton()
+        XCTAssertTrue(h.audioIO.isCapturing)
+        await h.engine.stopSession(preserveDraft: true, signalStop: false)
+        XCTAssertFalse(h.audioIO.isCapturing)
+        XCTAssertFalse(h.recorder.snapshot().contains { $0.kind == "earcon:sessionStopped" })
+    }
+
     func testFlashStopWhileActionButtonConnectsDoesNotReopenMic() async {
         let h = await EngineHarness.make()
         defer { Task { await h.engine.shutdown() } }
