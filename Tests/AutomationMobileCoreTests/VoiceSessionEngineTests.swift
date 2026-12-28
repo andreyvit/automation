@@ -3781,6 +3781,24 @@ final class VoiceSessionEngineTests: XCTestCase {
 
     /// Extra invariant check: Action Button opens fixed Chief from idle, controls current bot while active,
     /// and local speech onset cancels 600 ms grace send cleanly.
+    func testFlashStopWhileActionButtonConnectsDoesNotReopenMic() async {
+        let h = await EngineHarness.make()
+        defer { Task { await h.engine.shutdown() } }
+        await h.transport.setConnected(false)
+        await h.transport.setSuspendConnect(true)
+        let launch = Task { await h.engine.pressActionButton() }
+        await h.clock.waitUntil { await h.transport.isConnectSuspended }
+        await h.engine.stopSession(preserveDraft: true)
+        await h.transport.setSuspendConnect(false)
+        await h.transport.releaseSuspendedConnect()
+        await launch.value
+        let state = await h.engine.currentState()
+        XCTAssertEqual(state.phase, .idle)
+        XCTAssertFalse(state.isCapturing)
+        XCTAssertFalse(state.isPlayMode)
+        XCTAssertFalse(h.audioIO.isCapturing)
+    }
+
     func testActionButtonAndGraceRevisionCancellation() async throws {
         let h = await EngineHarness.make(
             initialBotId: EngineHarness.patientBot.id,

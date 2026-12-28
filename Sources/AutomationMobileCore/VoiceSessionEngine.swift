@@ -1841,7 +1841,9 @@ public actor VoiceSessionEngine {
     /// - While active: ALWAYS controls the current bot (never switches back to the default bot).
     public func pressActionButton() async {
         VoiceDiagnostics.record("pressActionButton", activeBotId ?? "")
+        let beforeObservation = sessionGeneration
         await startObservingTransport()
+        guard beforeObservation == sessionGeneration else { return }
         audioSuspendedByDisconnect = false
 
         if case .idle = phase {
@@ -1899,7 +1901,9 @@ public actor VoiceSessionEngine {
     /// trusted physical Action Button / `TalkToBotIntent` / explicit orb tap).
     public func activateFromPublicURL() async {
         VoiceDiagnostics.record("activateFromPublicURL")
+        let beforeObservation = sessionGeneration
         await startObservingTransport()
+        guard beforeObservation == sessionGeneration else { return }
         audioSuspendedByDisconnect = false
 
         if case .idle = phase {
@@ -5870,7 +5874,9 @@ public actor VoiceSessionEngine {
             return false
         }
 
+        let beforeObservation = sessionGeneration
         await startObservingTransport()
+        guard beforeObservation == sessionGeneration else { return false }
         openInT3ThreadId = nil
 
         // Already listening on the target bot: stay in `.listening` idempotently

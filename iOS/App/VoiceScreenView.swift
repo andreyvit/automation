@@ -330,7 +330,11 @@ struct VoiceScreenView: View {
                     HStack(spacing: Keys.gap) {
                         topStatusPill
                         speedButtons
-                        TorchKey(gate: agentTouches)
+                        TorchKey(gate: agentTouches) {
+                            // Stop even while the Action Button is still connecting.
+                            let signal = appState.isVoiceSessionActive
+                            Task { await appState.stopVoiceSession(signalStop: signal) }
+                        }
                     }.padding(.leading, 12).zIndex(3)
                     voiceBar.padding(.leading, 12).padding(.vertical, 6).zIndex(4)
                     orbZone(height: orbHeight, compact: hasActiveUrgentAlert)
@@ -1734,6 +1738,7 @@ private struct EdgeKeyStyle: ButtonStyle {
 
 private struct TorchKey: View {
     let gate: AgentTouchGate
+    let onEnable: () -> Void
     @Environment(\.scenePhase) private var phase
     @State private var lit = false
     @State private var unavailable = false
@@ -1753,6 +1758,7 @@ private struct TorchKey: View {
                 defer { device.unlockForConfiguration() }
                 device.torchMode = device.torchMode == .on ? .off : .on
                 lit = device.torchMode == .on
+                if lit { onEnable() }
             } catch { unavailable = true }
         } label: {
             Image(systemName: lit ? "flashlight.on.fill" : "flashlight.off.fill")
