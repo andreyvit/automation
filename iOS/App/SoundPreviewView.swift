@@ -16,7 +16,8 @@ struct SoundPreviewView: View {
     }
 
     private let sample = UrgentAlert(
-        id: "preview", botId: "preview", title: "Sample alert",
+        id: "preview", botId: "preview", pageId: "0123456789abcdef0123456789abcdef",
+        title: "Sample alert",
         body: "This is how an urgent message looks on your phone."
     )
 
@@ -45,7 +46,7 @@ struct SoundPreviewView: View {
                 if showCard {
                     UrgentAlertCard(
                         alert: sample, botName: "Preview", accentColor: .blue,
-                        onAcknowledge: closeSample, onDismiss: closeSample
+                        onRespond: { _ in closeSample() }, onDismiss: closeSample
                     )
                     .listRowInsets(EdgeInsets())
                 } else {

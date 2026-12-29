@@ -443,12 +443,20 @@ enum DebugUIStateHarness {
                 activeError: nil
             )
 
-        case "urgent_alert":
+        case "urgent_alert", "urgent_sending", "urgent_declining", "urgent_retry", "urgent_terminal":
+            switch stateName.lowercased() {
+            case "urgent_sending": appState.debugPageResponse = .sending(.accepted)
+            case "urgent_declining": appState.debugPageResponse = .sending(.declined)
+            case "urgent_retry": appState.debugPageResponse = .retry(.accepted, "No confirmation.")
+            case "urgent_terminal": appState.debugPageResponse = .terminal("This page expired. Close with X.")
+            default: break
+            }
             appState.selectedBotId = planner.id
             appState.unreadUrgentAlertBotIds = [support.id]
             appState.activeUrgentAlert = UrgentAlert(
                 id: "alt_demo_01",
                 botId: planner.id,
+                pageId: String(repeating: "a", count: 32),
                 environmentId: "env_demo_01",
                 threadId: planner.threadId,
                 title: "Schedule Conflict",

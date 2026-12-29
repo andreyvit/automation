@@ -110,6 +110,7 @@ final class AppState {
     var activeRouteDescription: String
     var voiceBargeInEnabled: Bool
     #if DEBUG
+    var debugPageResponse: PageResponseStatus = .idle
     var debugFrozenNow: Date?
     var debugAgentHoverID: String?
     var debugPresentOverflowSheet: Bool = false
@@ -393,7 +394,8 @@ final class AppState {
             await pushRegistrationManager.registerForRemoteNotificationsIfAuthorized()
             await pushRegistrationManager.uploadTokenIfNeeded(force: true)
         case .readAlert: readActiveUrgentAlertAloud()
-        case .dismissAlert: dismissActiveUrgentAlert()
+        case .dismissAlert:
+            if let alert = activeUrgentAlert { closeUrgentAlert(displayed: alert) }
         case .stop, .agent, .replay, .previous, .pause, .discardDictation, .sendAndStop, .stopAfterReply: break // Handled by the engine.
         }
     }
@@ -1247,9 +1249,18 @@ final class AppState {
             UrgentAlertParser.parseAPNsUserInfo($0.request.content.userInfo, receivedAt: $0.date)
         }
         let bots = setupBundle?.bots ?? []
-        let pending = urgentAlertStore.pendingPageOnOpen(
+        var pending = urgentAlertStore.pendingPageOnOpen(
             delivered: alerts, openedAt: openedAt, bots: bots, isStopped: PagerStopStore.isStopped
         )
+        let resume = AlarmPageResume()
+        if let stopped = resume.card(delivered: alerts, canceled: PagerStopStore.isCanceled),
+           let id = stopped.decisionPageID {
+            if urgentAlertStore.hasReplacement(for: stopped, delivered: alerts) {
+                resume.clear(id)
+            } else if pending == nil, case .matched = UrgentAlertStore.resolveBot(for: stopped, in: bots) {
+                pending = stopped
+            }
+        }
         syncUrgentAlertPublishedState()
         guard let alert = pending else { return }
         if alert == activeUrgentAlert {
@@ -1270,9 +1281,14 @@ final class AppState {
 
     func acknowledgeVisiblePage(_ page: String?) {
         guard UIApplication.shared.applicationState == .active,
-              let id = page, activeUrgentAlert?.pageId == id, !PagerStopStore.isStopped(id),
+              let id = page, activeUrgentAlert?.pageId == id,
               alertOpen.consume(visiblePage: id) == id else { return }
-        WakeRequest.acknowledge(id)
+        if AlarmPageResume().candidate == id {
+            AlarmPageResume().clear(id)
+        } else if !PagerStopStore.isStopped(id) {
+            WakeRequest.acknowledge(id)
+            AlarmPageResume().clear(id)
+        }
     }
 
     func replyWithOrb() {
@@ -1364,10 +1380,42 @@ final class AppState {
         speakUrgentAlertThroughEngine(alert, bot: matchedBot, isAutomatic: false)
     }
 
-    func acknowledgeUrgentAlert(displayed: UrgentAlert) {
+    private var pageResponses = PageResponses()
+
+    func pageResponse(for alert: UrgentAlert) -> PageResponseStatus {
+        #if DEBUG
+        if isDebugFixtureMode { return debugPageResponse }
+        #endif
+        return pageResponses.status(for: alert)
+    }
+
+    func respond(to displayed: UrgentAlert, decision: PageDecision) {
+        reconcileCanceledPages()
+        guard urgentAlertStore.canAcknowledge(displayed),
+              let request = pageResponses.begin(displayed, decision: decision) else { return }
+        AlarmPageResume().clear(request.pageID)
+        WakeRequest.acknowledge(request.pageID)
+        let client = setupBundle.flatMap {
+            try? SkirosAPIClient(baseURLString: $0.skirosBaseURL, bearerToken: $0.skirosToken)
+        }
+        Task { [weak self] in
+            let result = await client?.respondToPage(request.pageID, decision: decision)
+                ?? .terminal("Check your server setup. Close with X.")
+            guard let self else { return }
+            reconcileCanceledPages()
+            if pageResponses.finish(request, result: result) {
+                dismissActiveUrgentAlert(displayed: displayed)
+            }
+        }
+    }
+
+    func closeUrgentAlert(displayed: UrgentAlert) {
         reconcileCanceledPages()
         guard urgentAlertStore.canAcknowledge(displayed) else { return }
-        if let id = displayed.pageId { WakeRequest.acknowledge(id) }
+        if let id = displayed.pageId {
+            AlarmPageResume().clear(id)
+            if case .idle = pageResponses.status(for: displayed) { WakeRequest.acknowledge(id) }
+        }
         dismissActiveUrgentAlert(displayed: displayed)
     }
 
@@ -1458,6 +1506,10 @@ final class AppState {
     }
 
     private func syncUrgentAlertPublishedState() {
+        if let id = AlarmPageResume().candidate, urgentAlertStore.wasReplaced(id) {
+            AlarmPageResume().clear(id)
+        }
+        pageResponses.present(urgentAlertStore.activeAlert)
         activeUrgentAlert = urgentAlertStore.activeAlert
         activeUrgentAlertValidationError = urgentAlertStore.activeValidationError
         unreadUrgentAlertBotIds = urgentAlertStore.unreadBotIds

@@ -461,3 +461,59 @@ final class SkirosAPIClientTests: XCTestCase {
         } catch SkirosAPIError.invalidResponse {}
     }
 }
+
+extension SkirosAPIClientTests {
+    func testPageDecisionRequiresExactReceiptAndReplaysIdentically() async throws {
+        let id = String(repeating: "f", count: 32)
+        for decision in [PageDecision.accepted, .declined] {
+            let body = ["pageId": id, "state": decision.rawValue]
+            let transport = MockSkirosTransport { request in
+                XCTAssertEqual(request.method, "POST")
+                XCTAssertEqual(request.url.absoluteString, "https://server.example.ts.net/v1/mobile/page/respond")
+                XCTAssertEqual(request.headers["Authorization"], "Bearer synthetic-mobile-device-token")
+                XCTAssertEqual(request.headers["Content-Type"], "application/json")
+                XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: XCTUnwrap(request.body)), body)
+                return HTTPResponse(statusCode: 200, body: try JSONEncoder().encode(body))
+            }
+            let client = try SkirosAPIClient(baseURL: baseURL, bearerToken: token, http: transport)
+            for _ in 0..<2 {
+                let result = await client.respondToPage(id, decision: decision)
+                XCTAssertEqual(result, .confirmed)
+            }
+            for bad in ["bad", id.uppercased()] {
+                let result = await client.respondToPage(bad, decision: decision)
+                guard case .terminal = result else { return XCTFail("Invalid attempt sent") }
+            }
+            let requests = await transport.requests
+            XCTAssertEqual(requests.count, 2)
+        }
+    }
+
+    func testPageDecisionAmbiguousAndTerminalFailures() async throws {
+        let id = String(repeating: "a", count: 32)
+        func send(_ status: Int, _ json: String) async throws -> PageResponseResult {
+            let transport = MockSkirosTransport { _ in
+                if status == 0 { throw URLError(.timedOut) }
+                return HTTPResponse(statusCode: status, body: Data(json.utf8))
+            }
+            let client = try SkirosAPIClient(baseURL: baseURL, bearerToken: token, http: transport)
+            return await client.respondToPage(id, decision: .accepted)
+        }
+        for (status, body) in [(0, ""), (500, ""), (204, ""), (200, "bad"),
+            (200, #"{"pageId":"other","state":"accepted"}"#),
+            (200, #"{"pageId":"\#(id)","state":"declined"}"#), (404, "unknown"),
+            (409, #"{"pageId":"other","state":"expired","error":{"code":"page_conflict"}}"#)] {
+            let result = try await send(status, body)
+            XCTAssertEqual(result, .retry)
+        }
+        for state in ["accepted", "declined", "expired", "canceled"] {
+            let result = try await send(409, #"{"pageId":"\#(id)","state":"\#(state)","error":{"code":"page_conflict"}}"#)
+            guard case .terminal(let message) = result else { return XCTFail(state) }
+            XCTAssertTrue(message.contains(state))
+        }
+        for (status, body) in [(302, ""), (422, ""), (404, #"{"error":{"code":"page_not_found"}}"#)] {
+            let result = try await send(status, body)
+            guard case .terminal = result else { return XCTFail("Unexpected retry for \(status)") }
+        }
+    }
+}

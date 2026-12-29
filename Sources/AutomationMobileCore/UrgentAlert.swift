@@ -15,6 +15,9 @@ public struct UrgentAlert: Sendable, Equatable, Codable, Identifiable {
 
     public let id: String
     public let pageId: String?
+    // Legacy wakeId-only pushes can be silenced but cannot receive a decision.
+    let legacyWake: Bool?
+    public var decisionPageID: String? { legacyWake == true ? nil : pageId }
     public let level: String?
     public let botId: String
     public let environmentId: String?
@@ -29,6 +32,7 @@ public struct UrgentAlert: Sendable, Equatable, Codable, Identifiable {
         id: String,
         botId: String,
         pageId: String? = nil,
+        legacyWake: Bool? = nil,
         level: String? = nil,
         environmentId: String? = nil,
         threadId: String? = nil,
@@ -40,6 +44,7 @@ public struct UrgentAlert: Sendable, Equatable, Codable, Identifiable {
     ) {
         self.id = id
         self.pageId = pageId
+        self.legacyWake = legacyWake
         self.level = level
         self.botId = botId
         self.environmentId = environmentId
@@ -314,6 +319,7 @@ public enum UrgentAlertParser {
             id: alertId,
             botId: botId,
             pageId: page?.id,
+            legacyWake: page != nil && userInfo["pageId"] == nil ? true : nil,
             level: userInfo["level"] as? String,
             environmentId: environmentId,
             threadId: threadId,

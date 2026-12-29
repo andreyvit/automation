@@ -270,8 +270,9 @@ struct VoiceScreenView: View {
                             botName: resolvedBot?.name ?? alert.botId,
                             accentColor: resolvedBot.map { Color(hex: $0.accentHex) } ?? activeAccent,
                             validationError: appState.activeUrgentAlertValidationError,
-                            onAcknowledge: { appState.acknowledgeUrgentAlert(displayed: alert) },
-                            onDismiss: { appState.dismissActiveUrgentAlert(displayed: alert) }
+                            response: appState.pageResponse(for: alert),
+                            onRespond: { appState.respond(to: alert, decision: $0) },
+                            onDismiss: { appState.closeUrgentAlert(displayed: alert) }
                         )
                         .task(id: appState.alertOpen.candidate) {
                             guard !Task.isCancelled, scenePhase == .active, !alertObscured,

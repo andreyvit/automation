@@ -187,6 +187,17 @@ public struct UrgentAlertStore: Sendable, Equatable {
         return unseen
     }
 
+    public func wasReplaced(_ id: String) -> Bool { replacedPages.contains(id) }
+
+    public func hasReplacement(for alert: UrgentAlert, delivered: [UrgentAlert]) -> Bool {
+        guard let id = alert.pageId, !wasReplaced(id) else { return true }
+        let known = [activeAlert, cachedAlert(id: alert.id)].compactMap { $0 } + queuedAlerts.map(\.alert)
+        return (known + delivered).contains {
+            $0.sameDestination(alert) && $0.pageId != nil && $0.pageId != id &&
+                (Self.supersedes($0, alert) || $0.receivedAt > alert.receivedAt)
+        }
+    }
+
     private static func supersedes(_ incoming: UrgentAlert, _ existing: UrgentAlert) -> Bool {
         if incoming.priority != existing.priority { return incoming.priority > existing.priority }
         return incoming.receivedAt > existing.receivedAt
@@ -384,6 +395,7 @@ public struct UrgentAlertStore: Sendable, Equatable {
                 id: incoming.id,
                 botId: incoming.botId,
                 pageId: incoming.pageId ?? existing.pageId,
+                legacyWake: incoming.legacyWake,
                 level: incoming.level ?? existing.level,
                 environmentId: environmentId,
                 threadId: threadId,

@@ -107,7 +107,7 @@ final class AutomationMobileAppDelegate: NSObject, UIApplicationDelegate, UNUser
         case .active: break
         }
         guard let alert = UrgentAlertParser.parseAPNsUserInfo(userInfo) else { return .noData }
-        return await WakeRequest.ring(wake, title: alert.title) ? .newData : .noData
+        return await WakeRequest.ring(wake, alert: alert) ? .newData : .noData
     }
 
     nonisolated func userNotificationCenter(
@@ -151,7 +151,7 @@ final class AutomationMobileAppDelegate: NSObject, UIApplicationDelegate, UNUser
                     let audible = active && hasSound && remaining > 0 && remaining <= 901
                     completion.handler(audible ? [.banner, .sound, .list] : [.banner, .list])
                 }
-                if let alert { _ = await WakeRequest.ring(wake, title: alert.title) }
+                if let alert { _ = await WakeRequest.ring(wake, alert: alert) }
                 return
             }
             let options: UNNotificationPresentationOptions =
@@ -182,6 +182,7 @@ final class AutomationMobileAppDelegate: NSObject, UIApplicationDelegate, UNUser
             }
             if let wake, acknowledged {
                 WakeRequest.acknowledge(wake.id)
+                AlarmPageResume().clear(wake.id)
                 if action == nil {
                     self?.coldLaunchBuffer.cancelUrgentPage(wake.id)
                     self?.appState?.dismissAcknowledgedPage(wake.id)
@@ -230,7 +231,7 @@ struct AcknowledgeWake: LiveActivityIntent {
     init() {}
     init(_ id: String) { wakeID = id }
     func perform() async throws -> some IntentResult {
-        await WakeRequest.acknowledge(wakeID)
+        await WakeRequest.stopFromAlarm(wakeID)
         return .result()
     }
 }
@@ -259,6 +260,7 @@ enum WakeRequest {
     }
 
     static func stop(_ id: String) {
+        AlarmPageResume().clear(id)
         if !PagerStopStore.stop(id) {
             // Keep the app from rearming even if the shared container is temporarily unwritable.
             UserDefaults.standard.set(true, forKey: "mobile.failedStop." + id)
@@ -272,7 +274,7 @@ enum WakeRequest {
         try? AlarmManager.shared.cancel(id: uuid)
     }
 
-    static func ring(_ wake: PagerDelivery, title: String) async -> Bool {
+    static func ring(_ wake: PagerDelivery, alert: UrgentAlert) async -> Bool {
         let manager = AlarmManager.shared
         guard let alarmID = PagerStopStore.alarmID(wake.id), manager.authorizationState == .authorized else { return false }
         return await wake.ring {
@@ -280,16 +282,23 @@ enum WakeRequest {
         } hasAlarm: {
             try manager.alarms.contains { $0.id == alarmID }
         } schedule: { fireDate in
-            let presentation = AlarmPresentation(alert: .init(title: "\(title)", stopButton:
+            let presentation = AlarmPresentation(alert: .init(title: "\(alert.title)", stopButton:
                 .init(text: "I’m awake", textColor: .white, systemImageName: "checkmark")))
             let attributes = AlarmAttributes(presentation: presentation, metadata: WakeMetadata(), tintColor: .orange)
             guard fireDate > Date() else { throw CancellationError() }
+            AlarmPageResume().scheduled(alert)
             _ = try await AlarmManager.shared.schedule(id: alarmID, configuration: .alarm(
                 schedule: .fixed(fireDate), attributes: attributes, stopIntent: AcknowledgeWake(wake.id),
                 sound: .named("Wake.wav")))
         } cancel: {
             cancelAlarm(wake.id)
         }
+    }
+
+    static func stopFromAlarm(_ id: String) {
+        guard PagerStopStore.alarmID(id) != nil, status(id) != .stopped else { return }
+        acknowledge(id)
+        AlarmPageResume().stopped(id)
     }
 
     static func acknowledge(_ id: String) {

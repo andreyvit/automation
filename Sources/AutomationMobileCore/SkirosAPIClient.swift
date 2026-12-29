@@ -861,3 +861,40 @@ public struct SkirosAPIClient: Sendable {
         return String(text.prefix(200))
     }
 }
+
+extension SkirosAPIClient {
+    public func respondToPage(_ pageID: String, decision: PageDecision) async -> PageResponseResult {
+        guard pageID.utf8.count == 32, pageID.allSatisfy({ $0.isASCII && $0.isHexDigit && !$0.isUppercase }),
+              !bearerToken.isEmpty else { return .terminal("Invalid page or setup. Close with X.") }
+        let request = HTTPRequest(method: "POST", url: baseURL.appending(path: "v1/mobile/page/respond"),
+            headers: ["Authorization": "Bearer " + bearerToken, "Content-Type": "application/json"],
+            body: try? JSONEncoder().encode(["pageId": pageID, "state": decision.rawValue]), timeoutInterval: 10)
+        guard let response = try? await http.send(request) else { return .retry }
+        struct Receipt: Decodable {
+            let pageId: String?
+            let state: String?
+            let error: SkirosErrorEnvelope.Detail?
+        }
+        let receipt = try? JSONDecoder().decode(Receipt.self, from: response.body)
+        switch response.statusCode {
+        case 200:
+            guard receipt?.pageId == pageID, receipt?.state == decision.rawValue, receipt?.error == nil else { return .retry }
+            return .confirmed
+        case 409:
+            guard receipt?.pageId == pageID, receipt?.error?.code == "page_conflict" else { return .retry }
+            switch receipt?.state {
+            case "accepted": return .terminal("Already accepted. Close with X.")
+            case "declined": return .terminal("Already declined. Close with X.")
+            case "canceled": return .terminal("This page was canceled. Close with X.")
+            case "expired": return .terminal("This page expired. Close with X.")
+            default: return .retry
+            }
+        case 404:
+            return receipt?.error?.code == "page_not_found" ? .terminal("Page not found. Close with X.") : .retry
+        case 422: return .terminal("The server rejected this response. Close with X.")
+        case 401, 403: return .terminal("Check your server setup. Close with X.")
+        case 300...399: return .terminal("Server redirect blocked. Close with X.")
+        default: return .retry
+        }
+    }
+}
