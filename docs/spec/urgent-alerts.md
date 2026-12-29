@@ -42,11 +42,13 @@ For example, opening an E2 after two minutes stops it before the first alarm. An
 
 **Andrey via Chief · 29 Dec 2026, 15:15 · Installed in build 30.** Replace Read aloud on the card and notification with Acknowledge so the user can stop a page silently. Close only that attempt. The notification action leaves the app in the background. If a tap or fresh app open already acknowledged the page, the button just closes it. X only dismisses. An old card cannot acknowledge a replacement. Ignore Acknowledge for 600 ms on an automatically promoted card to avoid double taps. Reply by voice still works from another notification for the acknowledged page. Keep handling Read aloud from older notifications.
 
-**Andrey via Chief · 29 Dec 2026, 15:36 · Build 31, pending server rollout and installation.** Seeing a page stops escalation without promising to act. The app reports seen for a notification tap, notification Acknowledge, voice reply, a fresh open that shows the page, alarm Stop, X or an explicit voice dismissal. Stop locally even offline and retry seen in the background. After alarm Stop, offer that page silently on the next fresh open so the user can still answer. Never rearm it. Discard that offer after display, dismissal, a decision, cancellation or replacement.
+**Andrey via Chief · 29 Dec 2026, 15:36 · Installed in build 31.** Seeing a page stops escalation without promising to act. The app reports seen for a notification tap, notification Acknowledge, voice reply, a fresh open that shows the page, alarm Stop, X or an explicit voice dismissal. Stop locally even offline and retry seen in the background. After alarm Stop, offer that page silently on the next fresh open so the user can still answer. Never rearm it. Discard that offer after display, dismissal, a decision, cancellation or replacement.
 
 On a page card, replace Acknowledge with **I’m on it** (accepted) and **Not now** (declined). Either choice also stops the page immediately, even on a passive card. Protect both choices and X against double taps for 600 ms after promoting the next card. Older alerts without a page keep their single button. Preview choices only close the sample.
 
 Show a small spinner in the chosen button without moving the labels. Send one decision at a time per attempt. Close automatically only when the server confirms the exact page and choice. If confirmation is uncertain, offer the same choice again. Never retry a decision in the background. Show a final conflict or rejection inline with X. X closes without sending a decision or undoing one already sent. An old result cannot close another card.
+
+**29 Dec 2026, 15:46 · Build 31 release check.** After an in-place update on Andrey’s iPhone, `devicectl` confirmed Automation 0.1.0 (31) and launched the app. No live page was sent. The new response buttons and the card after alarm Stop still need a live check.
 
 A passive arrival, an obscured or queued card, recovery from a transient interruption and swiping away do not count. Opening the gentle alert must prevent escalation.
 
@@ -60,7 +62,7 @@ Each loud retry grants at most 90 seconds to start an alarm, bounded by the inci
 
 ## URG-5 · Track the incident separately from each attempt
 
-**Andrey via Chief · 29 Dec 2026 · Build 31 contract, pending rollout.** A page starts pending. Seen (formerly acknowledged) ends ringing and leaves the page open for an answer or cancellation. Pending pages retain the level expiry above. If Skiros receives seen before that cutoff, the user can answer or the sender can cancel until the sender’s original deadline, unless the page was canceled or replaced. The first decision wins. Accepted or declined can arrive before seen. Later seen reports never change the decision. Repeating the same decision confirms it.
+**Andrey via Chief · 29 Dec 2026 · Build 31 installed, server `d486b27` deployed.** A page starts pending. Seen (formerly acknowledged) ends ringing and leaves the page open for an answer or cancellation. Pending pages retain the level expiry above. If Skiros receives seen before that cutoff, the user can answer or the sender can cancel until the sender’s original deadline, unless the page was canceled or replaced. The first decision wins. Accepted or declined can arrive before seen. Later seen reports never change the decision. Repeating the same decision confirms it.
 
 **Phase 1 design · Server §965, 1030–60, 1093–1173.** Agents can send, check status and cancel with a reason. After a timeout check status. Report active, acknowledged, canceled or expired, attempts and push service results. Acceptance by the service proves neither display nor that the person woke up.
 
