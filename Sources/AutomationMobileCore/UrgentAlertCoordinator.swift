@@ -279,20 +279,40 @@ public struct UrgentAlertStore: Sendable, Equatable {
         return item
     }
 
+    private var promotedAlert: UrgentAlert?
+    private var acknowledgeAfter: ContinuousClock.Instant?
+
+    public func canAcknowledge(_ displayed: UrgentAlert, now: ContinuousClock.Instant = .now) -> Bool {
+        guard activeAlert == displayed else { return false }
+        if displayed == promotedAlert, let acknowledgeAfter { return now >= acknowledgeAfter }
+        return true
+    }
+
+    /// Acknowledging a notification hides its card but leaves sibling reply actions valid.
+    public mutating func dismissPage(_ page: String, bots: [BotProfile]) {
+        queuedAlerts.removeAll { $0.alert.pageId == page }
+        if activeAlert?.pageId == page { dismissActiveAlert(bots: bots) }
+    }
+
     /// Dismisses ONLY the current `activeAlert` (by ID) and promotes the next queued alert
     /// for the same bot (if any). Newer queued alerts for this bot and all alerts for other bots
     /// are NEVER deleted.
     @discardableResult
-    public mutating func dismissActiveAlert(bots: [BotProfile]) -> QueuedUrgentAlert? {
+    public mutating func dismissActiveAlert(bots: [BotProfile], now: ContinuousClock.Instant = .now) -> QueuedUrgentAlert? {
         guard let current = activeAlert else { return nil }
         removeFromQueue(current)
         activeAlert = nil
         activeValidationError = nil
 
+        promotedAlert = nil
+        acknowledgeAfter = nil
         // Promote the next queued alert for the same bot if one is waiting.
         if let nextIndex = queuedAlerts.firstIndex(where: { $0.alert.botId == current.botId }) {
             let next = queuedAlerts.remove(at: nextIndex)
             activeAlert = next.alert
+            // Don't let the second half of a double tap acknowledge a different page.
+            promotedAlert = next.alert
+            acknowledgeAfter = now + .milliseconds(600)
             activeValidationError = Self.resolveBot(for: next.alert, in: bots).validationErrorMessage
             return next
         }

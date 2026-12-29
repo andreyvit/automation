@@ -71,7 +71,9 @@ Andrey heard a false alarm two seconds into an ordinary pause. A noise gate can 
 
 ## AUD-5 · Try sounds without sending anything
 
-**User request · Mobile §4169. Build 10 design · §4197–98, 4260–78.** Settings → Previews lets users learn effects without involving an agent. Sounds & Haptics offers the ten cues above, selection, mic tap and successful stop vibrations, a sample urgent card with local narration, and the 24-second wake sound with a loudness warning. Let users stop playback. Build 10 required ending voice use before starting previews. The system default notification tone cannot be previewed directly here.
+**User request · Mobile §4169. Build 10 design · §4197–98, 4260–78.** Settings → Previews lets users learn effects without involving an agent. Sounds & Haptics offers the ten cues above, selection, mic tap and successful stop vibrations, a sample urgent card with local narration, and the wake sound with a loudness warning. Let users stop playback. Build 10 required ending voice use before starting previews. The system default notification tone cannot be previewed directly here.
+
+**Andrey via Chief · 29 Dec 2026 · Installed in build 30.** Acknowledge and X close only the sample card. Use Sample alert narration to play or stop the on-device voice separately. No preview acknowledges a real page. Warn before playback that the 28-second wake sound starts quiet and gets loud over 15 seconds. It stays at full level for 13 seconds.
 
 The [local alarm test](urgent-alerts.md#urg-6--test-the-lock-screen) schedules a real alarm. Playing the sample sound does not schedule an alarm.
 

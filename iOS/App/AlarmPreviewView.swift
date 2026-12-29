@@ -75,7 +75,7 @@ struct AlarmPreviewView: View {
     var body: some View {
         Form {
             Section {
-                Label("This alarm can be loud, even in Silent Mode or Focus.", systemImage: "speaker.wave.3.fill")
+                Label("This alarm starts quiet and gets loud over 15 seconds, even in Silent Mode or Focus.", systemImage: "speaker.wave.3.fill")
                     .foregroundStyle(.orange)
                 Text("This iPhone will ring once. The test uses AlarmKit locally. It won’t send or acknowledge a page.")
             }

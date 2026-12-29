@@ -1364,6 +1364,22 @@ final class AppState {
         speakUrgentAlertThroughEngine(alert, bot: matchedBot, isAutomatic: false)
     }
 
+    func acknowledgeUrgentAlert(displayed: UrgentAlert) {
+        reconcileCanceledPages()
+        guard urgentAlertStore.canAcknowledge(displayed) else { return }
+        if let id = displayed.pageId { WakeRequest.acknowledge(id) }
+        dismissActiveUrgentAlert(displayed: displayed)
+    }
+
+    func dismissAcknowledgedPage(_ page: String) {
+        if let alert = activeUrgentAlert, alert.pageId == page {
+            dismissActiveUrgentAlert(displayed: alert)
+        } else {
+            urgentAlertStore.dismissPage(page, bots: setupBundle?.bots ?? [])
+            syncUrgentAlertPublishedState()
+        }
+    }
+
     func dismissActiveUrgentAlert(displayed: UrgentAlert? = nil) {
         if let displayed, displayed != activeUrgentAlert { return }
         alertOpen.leave(background: false)

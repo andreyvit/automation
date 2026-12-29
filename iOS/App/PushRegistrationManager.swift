@@ -169,13 +169,13 @@ final class PushRegistrationManager {
 
     // MARK: - Notification Categories
 
-    /// Registers the `URGENT_BOT_ALERT` notification category and foreground-authenticated
-    /// `READ_ALOUD` / `REPLY_BY_VOICE` actions with `UNUserNotificationCenter`.
+    /// Registers the `URGENT_BOT_ALERT` notification category and wake-up
+    /// actions. Only a voice reply needs the app in the foreground.
     static func registerNotificationCategories() {
-        let readAloudAction = UNNotificationAction(
-            identifier: UrgentAlert.readAloudActionIdentifier,
-            title: "Read aloud",
-            options: [.foreground, .authenticationRequired]
+        let acknowledgeAction = UNNotificationAction(
+            identifier: UrgentAlert.acknowledgeActionIdentifier,
+            title: "Acknowledge",
+            options: [.authenticationRequired]
         )
         let replyByVoiceAction = UNNotificationAction(
             identifier: UrgentAlert.replyByVoiceActionIdentifier,
@@ -184,11 +184,11 @@ final class PushRegistrationManager {
         )
         let urgentCategory = UNNotificationCategory(
             identifier: UrgentAlert.categoryIdentifier,
-            actions: [readAloudAction, replyByVoiceAction],
+            actions: [acknowledgeAction, replyByVoiceAction],
             intentIdentifiers: [],
             options: []
         )
-        let wake = UNNotificationCategory(identifier: "WAKE_UP", actions: [readAloudAction, replyByVoiceAction],
+        let wake = UNNotificationCategory(identifier: "WAKE_UP", actions: [acknowledgeAction, replyByVoiceAction],
                                           intentIdentifiers: [])
         UNUserNotificationCenter.current().setNotificationCategories([urgentCategory, wake])
     }

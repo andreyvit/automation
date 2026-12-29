@@ -16,7 +16,7 @@ An agent can call attention to something that needs action even when the app is 
 
 **Relayed user choice · Mobile §3383, 3401, 3420.** Use a recognizable app icon. Start the title with the need in one or two words, then the deadline, who needs it and the subject. Example — “Fixes by 3pm for Support on checkout”. Avoid “Alert from the assistant”. Keep the need and deadline visible. Give enough detail in the body to decide what to do without repeating the title. Teach senders this format in the tool. Keep lock-screen text safe to display. Phase 1 adds only the level prefix.
 
-**App behavior · Mobile §679, 912, 3752, 3959.** A tap opens the configured conversation. An arrival alone cannot steal another active conversation or talk over speech. Queue the card if necessary. On an ordinary tap, automatic reading is appropriate on recognized headphones or car audio. Require explicit Read aloud on the speaker or an unknown output. Reply by voice opens the reply path. A newer escalation updates the same visible card. A delayed older alert cannot downgrade it. The updated icon still needs a real notification check.
+**App behavior · Mobile §679, 912, 3752, 3959.** A tap opens the configured conversation. An arrival alone cannot steal another active conversation or talk over speech. Queue the card if necessary. On an ordinary tap, automatic reading is appropriate on recognized headphones or car audio. Stay silent on the speaker or an unknown output unless the user explicitly requests speech. Reply by voice opens the reply path. A newer escalation updates the same visible card. A delayed older alert cannot downgrade it. The updated icon still needs a real notification check.
 
 ## URG-3 · Escalate only as promised
 
@@ -36,9 +36,11 @@ For example, opening an E2 after two minutes stops it before the first alarm. An
 
 **Relayed user decision · Mobile §3752.** No global Quiet switch or extra Stop, On it or I'm out buttons. Any one of these actions acknowledges the page.
 
-- Tap its notification, choose Read aloud or Reply by voice.
+- Tap its notification, choose Acknowledge or Reply by voice.
 - Open the app afresh and actually see the pending card.
 - Stop its ringing alarm.
+
+**Andrey via Chief · 29 Dec 2026, 15:15 · Installed in build 30.** Replace Read aloud on the card and notification with Acknowledge so the user can stop a page silently. Close only that attempt. The notification action leaves the app in the background. If a tap or fresh app open already acknowledged the page, the button just closes it. X only dismisses. An old card cannot acknowledge a replacement. Ignore Acknowledge for 600 ms on an automatically promoted card to avoid double taps. Reply by voice still works from another notification for the acknowledged page. Keep handling Read aloud from older notifications.
 
 A passive arrival, an obscured or queued card, recovery from a transient interruption and swiping away do not count. Opening the gentle alert must prevent escalation.
 
@@ -67,6 +69,10 @@ Chief receives acknowledgment, cancellation and expiry events, plus a 15-minute 
 **User request · Mobile §4169. Build 10 choice · §4198, 4260–4297.** Settings → Previews → Wake-up Alarm offers one local ring. Warn that it can be loud even in Silent Mode or Focus. End the voice session to start. Give the user time to lock the phone. The app chose 15 seconds after permission, within the user's suggested range. Show the scheduled time, explain denied access, and allow cancellation or stopping even if a voice session starts later.
 
 **Andrey · 25 Dec 2026, 15:45 · Installed in build 29, playback unverified.** Both the Lock Screen test and real wake-up alarms must use the bundled 24-second `Wake.wav` heard in Sounds & Haptics. Both previously requested the system tone by default, so the test did not demonstrate the intended sound.
+
+**29 Dec 2026 · Chief · Installed in build 30.** The bundled wake sound rises gradually in perceived loudness for 15 seconds, then plays at its previous level for the remaining 13 seconds. Each retry starts the 28-second sound from its quiet beginning. This gives the listener time to stop it before full volume.
+
+**29 Dec 2026 · Build 30 release check.** After an in-place update, `devicectl` confirmed 0.1.0 (30) on Andrey’s iPhone and launched the app. No live alert was sent. The new actions and wake sound still need a device check.
 
 The build 10 installation check did not verify ringing on a real phone. This test sends no page and acknowledges none. It does not prove remote delivery. The [sound preview](audio-routing-and-cues.md#aud-5--try-sounds-without-sending-anything) plays a sample only.
 

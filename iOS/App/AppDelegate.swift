@@ -180,7 +180,13 @@ final class AutomationMobileAppDelegate: NSObject, UIApplicationDelegate, UNUser
                 completion.handler()
                 return
             }
-            if let wake, acknowledged { WakeRequest.acknowledge(wake.id) }
+            if let wake, acknowledged {
+                WakeRequest.acknowledge(wake.id)
+                if action == nil {
+                    self?.coldLaunchBuffer.cancelUrgentPage(wake.id)
+                    self?.appState?.dismissAcknowledgedPage(wake.id)
+                }
+            }
             if let alert, let action {
                 self?.deliverOrBufferUserAction(alert: alert, action: action)
             }
@@ -288,7 +294,12 @@ enum WakeRequest {
 
     static func acknowledge(_ id: String) {
         guard PagerStopStore.alarmID(id) != nil else { return }
-        guard !PagerStopStore.isCanceled(id) else { cancelAlarm(id); return }
+        // A tap or app open may already have acknowledged the displayed page.
+        guard status(id) != .stopped else {
+            cancelAlarm(id)
+            resumePending()
+            return
+        }
         // A single durable record both suppresses retries and requests the POST.
         if !PagerStopStore.stopAndAcknowledge(id) {
             outbox.enqueue(id)

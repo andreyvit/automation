@@ -269,9 +269,8 @@ struct VoiceScreenView: View {
                             alert: alert,
                             botName: resolvedBot?.name ?? alert.botId,
                             accentColor: resolvedBot.map { Color(hex: $0.accentHex) } ?? activeAccent,
-                            isReadingAloud: appState.isReadingUrgentAlert,
                             validationError: appState.activeUrgentAlertValidationError,
-                            onReadAloud: { appState.readActiveUrgentAlertAloud(displayed: alert) },
+                            onAcknowledge: { appState.acknowledgeUrgentAlert(displayed: alert) },
                             onDismiss: { appState.dismissActiveUrgentAlert(displayed: alert) }
                         )
                         .task(id: appState.alertOpen.candidate) {

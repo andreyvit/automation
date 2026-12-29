@@ -1,5 +1,6 @@
 import AutomationMobileCore
 import AVFAudio
+import CryptoKit
 import Foundation
 
 // Compile the app's actual synthesis code without opening any audio device.
@@ -19,9 +20,30 @@ for buffer in AudioEarcon.allCases.map(AudioCuePlayer.buffer(for:)) + [AudioCueP
 }
 let route = AudioCuePlayer.buffer(for: .routeChanged)
 precondition(route.frameLength == 4440)
-let wake = try AVAudioFile(forReading: URL(fileURLWithPath: "iOS/App/Wake.wav"))
-precondition(Double(wake.length) / wake.processingFormat.sampleRate == 24)
-print("Verified \(waveforms.count) distinct cues and the 24-second wake sound")
+let wake = try AVAudioFile(forReading: URL(fileURLWithPath: "iOS/App/Wake.wav"),
+                           commonFormat: .pcmFormatInt16, interleaved: true)
+let rate = 22_050
+precondition(wake.processingFormat.sampleRate == Double(rate) && wake.processingFormat.channelCount == 1)
+precondition(wake.length == 28 * rate)
+let pcm = AVAudioPCMBuffer(pcmFormat: wake.processingFormat, frameCapacity: 8192)!
+var samples = [Int16]()
+while samples.count < wake.length {
+    try wake.read(into: pcm)
+    precondition(pcm.frameLength > 0, "Unexpected end of wake sound")
+    samples.append(contentsOf: UnsafeBufferPointer(start: pcm.int16ChannelData![0], count: Int(pcm.frameLength)))
+}
+let ramp = 15 * rate
+// The 13-second full-level tail includes two extra repeats of the original two-second chime.
+let tail = samples[ramp...].withUnsafeBytes { Data($0) }
+let digest = SHA256.hash(data: tail).map { String(format: "%02x", $0) }.joined()
+precondition(digest == "1d579cb5f00573f3f3cf0f0289a2093ce796b11ae3cd44496c427261d4fdea25")
+for frame in 0..<ramp {
+    let reference = samples[16 * rate + frame % (2 * rate)]
+    let gainDB = -20 + 20 * Double(frame) / Double(ramp)
+    let expected = Double(reference) * pow(10, gainDB / 20)
+    precondition(abs(Double(samples[frame]) - expected) <= 0.500001, "Wrong gain at frame \(frame)")
+}
+print("Verified \(waveforms.count) distinct cues, 15-second wake ramp and 13-second full-level tail")
 
 func port(_ kind: AudioPortKind, name: String = "Headset") -> AudioPortDescriptor {
     .init(uid: kind.rawValue, name: name, kind: kind)

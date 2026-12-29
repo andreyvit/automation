@@ -24,7 +24,7 @@ public struct PagerDelivery: Sendable {
 
     public static func acknowledges(_ action: String) -> Bool {
         switch action {
-        case "AWAKE", UrgentAlertAction.defaultNotificationActionIdentifier,
+        case "AWAKE", UrgentAlert.acknowledgeActionIdentifier, UrgentAlertAction.defaultNotificationActionIdentifier,
              UrgentAlert.readAloudActionIdentifier, UrgentAlert.replyByVoiceActionIdentifier:
             return true
         default:

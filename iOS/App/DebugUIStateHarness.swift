@@ -452,7 +452,7 @@ enum DebugUIStateHarness {
                 environmentId: "env_demo_01",
                 threadId: planner.threadId,
                 title: "Schedule Conflict",
-                body: "Your 2:00 PM check-in overlaps with airport transit. Tap Read aloud or press the orb to reschedule.",
+                body: "Your 2:00 PM check-in overlaps with airport transit. Press the orb to reschedule.",
                 receivedAt: frozenReferenceDate
             )
             appState.voiceState = VoiceUIState(

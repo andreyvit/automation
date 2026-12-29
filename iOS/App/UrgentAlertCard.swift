@@ -3,15 +3,14 @@ import SwiftUI
 
 /// High-contrast dark urgent alert card pinned near the top of the true-black voice screen.
 ///
-/// Features only a single prominent **Read aloud** button plus a compact dismiss button —
+/// Features a prominent Acknowledge button plus a compact dismiss button —
 /// the giant bottom orb already serves as the Reply control.
 struct UrgentAlertCard: View {
     let alert: UrgentAlert
     let botName: String
     let accentColor: Color
-    var isReadingAloud: Bool = false
     var validationError: String? = nil
-    let onReadAloud: () -> Void
+    let onAcknowledge: () -> Void
     let onDismiss: () -> Void
 
     private var trimmedTitle: String {
@@ -58,11 +57,11 @@ struct UrgentAlertCard: View {
                 }
             }
 
-            Button(action: onReadAloud) {
+            Button(action: onAcknowledge) {
                 HStack(spacing: 8) {
-                    Image(systemName: isReadingAloud ? "waveform" : "speaker.wave.2.fill")
+                    Image(systemName: "checkmark")
                         .font(.body.weight(.semibold))
-                    Text(isReadingAloud ? "Reading aloud…" : "Read aloud")
+                    Text("Acknowledge")
                         .font(.headline)
                 }
                 .foregroundStyle(.white)
@@ -71,8 +70,8 @@ struct UrgentAlertCard: View {
                 .background(accentColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
             .buttonStyle(TactileButtonStyle(shape: RoundedRectangle(cornerRadius: 12)))
-            .accessibilityLabel(isReadingAloud ? "Reading urgent alert aloud" : "Read urgent alert aloud")
-            .accessibilityHint("Reads this alert aloud in \(botName)'s voice")
+            .accessibilityLabel("Acknowledge")
+            .accessibilityHint("Stops this page and closes the alert")
         }
         .padding(16)
         .background(
@@ -139,12 +138,11 @@ struct UrgentAlertCard: View {
                 id: "alt_preview_01",
                 botId: "planner",
                 title: "Schedule Conflict",
-                body: "Your 2:00 PM check-in overlaps with airport transit. Tap Read aloud or press the orb to reschedule."
+                body: "Your 2:00 PM check-in overlaps with airport transit. Press the orb to reschedule."
             ),
             botName: "Planner",
             accentColor: Color(hex: "#3B82F6"),
-            isReadingAloud: false,
-            onReadAloud: {},
+            onAcknowledge: {},
             onDismiss: {}
         )
         .padding()

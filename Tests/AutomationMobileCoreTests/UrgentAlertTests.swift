@@ -292,6 +292,34 @@ final class UrgentAlertTests: XCTestCase {
         }
     }
 
+    func testAcknowledgmentProtectsPromotedCardAndStillAllowsSiblingReply() {
+        let first = UrgentAlert(id: "first", botId: "planner", pageId: "a", title: "", body: "A")
+        let next = UrgentAlert(id: "next", botId: "planner", pageId: "b", title: "", body: "B")
+        var store = UrgentAlertStore()
+        for alert in [first, next] {
+            store.receivePassiveForeground(alert, isVoiceSessionActive: false, isSpeaking: false,
+                                           activeBotId: "planner", bots: syntheticBots)
+        }
+        let now = ContinuousClock.now
+        XCTAssertTrue(store.canAcknowledge(first, now: now))
+        var card = store
+        card.dismissActiveAlert(bots: syntheticBots, now: now)
+        XCTAssertFalse(card.canAcknowledge(first, now: now + .seconds(1)))
+        XCTAssertFalse(card.canAcknowledge(next, now: now + .milliseconds(599)))
+        XCTAssertTrue(card.canAcknowledge(next, now: now + .milliseconds(600)))
+
+        for alert in [first, next] {
+            var notification = store
+            notification.dismissPage(alert.pageId!, bots: syntheticBots)
+            XCTAssertEqual(notification.activeAlert, alert == first ? next : first)
+            XCTAssertTrue(notification.queuedAlerts.isEmpty)
+            let effect = notification.receiveUserAction(alert, action: .replyByVoice,
+                isVoiceSessionActive: false, isSpeaking: false, isCapturingAudio: false,
+                activeBotId: "planner", outputRoute: .unknown, bots: syntheticBots)
+            XCTAssertEqual(effect, .switchAndReplyByVoice(alert: alert, bot: syntheticBots[0]))
+        }
+    }
+
     func testCancellationPromotesNextAndDismissalPreservesOtherBotWithSameIncident() {
         let first = UrgentAlert(id: "same", botId: "planner", pageId: "a", level: "E2", title: "", body: "A")
         let next = UrgentAlert(id: "other", botId: "planner", pageId: "b", level: "E1", title: "", body: "B")

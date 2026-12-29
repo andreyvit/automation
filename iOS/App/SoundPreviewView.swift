@@ -45,19 +45,15 @@ struct SoundPreviewView: View {
                 if showCard {
                     UrgentAlertCard(
                         alert: sample, botName: "Preview", accentColor: .blue,
-                        isReadingAloud: preview.current == .speech,
-                        onReadAloud: { preview.toggle(.speech, text: sample.body, mode: mode) },
-                        onDismiss: {
-                            preview.stop()
-                            showCard = false
-                        }
+                        onAcknowledge: closeSample, onDismiss: closeSample
                     )
                     .listRowInsets(EdgeInsets())
                 } else {
                     Button("Show Urgent Alert") { showCard = true }
                 }
-                playButton(.wake, "Wake-up sound · Loud · 24 sec")
-                    .confirmationDialog("This sound can be loud. Check your volume first.",
+                playButton(.speech, "Sample alert narration")
+                playButton(.wake, "Wake-up sound · Loud · 28 sec")
+                    .confirmationDialog("Starts quiet and gets loud over 15 seconds. Check your volume first.",
                                         isPresented: $confirmWake, titleVisibility: .visible) {
                         Button("Play Wake-up Sound") { if mode == .idle { preview.toggle(.wake, mode: mode) } }
                     }
@@ -105,6 +101,11 @@ struct SoundPreviewView: View {
         }
     }
 
+    private func closeSample() {
+        if preview.current == .speech { preview.stop() }
+        showCard = false
+    }
+
     private func playButton(_ sound: PreviewPlayer.Sound, _ title: String) -> some View {
         let playing = preview.current == sound
         return Button {
@@ -112,7 +113,7 @@ struct SoundPreviewView: View {
                 preview.stop()
                 confirmWake = true
             } else {
-                preview.toggle(sound, mode: mode)
+                preview.toggle(sound, text: sample.body, mode: mode)
             }
         } label: {
             Label(title, systemImage: playing ? "stop.circle.fill" : "play.circle.fill")

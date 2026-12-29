@@ -10,11 +10,29 @@ final class PagerDeliveryTests: XCTestCase {
     }
 
     func testAcknowledgingActions() {
-        for action in ["AWAKE", "READ_ALOUD", "REPLY_BY_VOICE", "com.apple.UNNotificationDefaultActionIdentifier"] {
+        for action in ["ACKNOWLEDGE", "AWAKE", "READ_ALOUD", "REPLY_BY_VOICE", "com.apple.UNNotificationDefaultActionIdentifier"] {
             XCTAssertTrue(PagerDelivery.acknowledges(action), action)
         }
         XCTAssertFalse(PagerDelivery.acknowledges(UrgentAlertAction.dismissNotificationActionIdentifier))
         XCTAssertFalse(PagerDelivery.acknowledges("unknown"))
+    }
+
+    func testSilentAcknowledgmentRetiresOnlyMatchingColdLaunchEvents() {
+        let action = UrgentAlert.acknowledgeActionIdentifier
+        XCTAssertTrue(PagerDelivery.acknowledges(action))
+        XCTAssertNil(UrgentAlertAction.from(notificationActionIdentifier: action))
+        XCTAssertNil(UrgentAlertAction.from(notificationActionIdentifier: "AWAKE"))
+        var buffer = ColdLaunchNotificationBuffer()
+        let old = UrgentAlert(id: "same", botId: "chief", pageId: id, title: "", body: "old")
+        let newer = UrgentAlert(id: "same", botId: "chief", pageId: String(repeating: "a", count: 32), title: "", body: "new")
+        for alert in [old, newer] {
+            buffer.bufferPassiveForegroundAlert(alert)
+            buffer.bufferUserAlertAction(alert, action: .openCard)
+        }
+        buffer.cancelUrgentPage(id)
+        let result = buffer.drain()
+        XCTAssertEqual(result.passiveForegroundAlerts, [newer])
+        XCTAssertEqual(result.userAlertActions.map(\.alert), [newer])
     }
 
     func testServerPayloads() throws {

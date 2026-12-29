@@ -8,6 +8,7 @@ public struct UrgentAlert: Sendable, Equatable, Codable, Identifiable {
     public static let timeSensitiveInterruptionLevel = "time-sensitive"
     public static let notificationCategoryIdentifier = "URGENT_BOT_ALERT"
     public static let categoryIdentifier = notificationCategoryIdentifier
+    public static let acknowledgeActionIdentifier = "ACKNOWLEDGE"
     public static let readAloudActionIdentifier = "READ_ALOUD"
     public static let replyByVoiceActionIdentifier = "REPLY_BY_VOICE"
     public static let deepLinkScheme = "automationmobile"
@@ -77,10 +78,10 @@ public enum UrgentAlertAction: String, Sendable, Equatable, Codable {
     public static let dismissNotificationActionIdentifier = "com.apple.UNNotificationDismissActionIdentifier"
 
     /// Maps a `UNNotificationResponse.actionIdentifier` to an `UrgentAlertAction`.
-    /// Returns `nil` when the notification was dismissed without opening.
+    /// Silent actions never open a card.
     public static func from(notificationActionIdentifier identifier: String) -> UrgentAlertAction? {
         switch identifier {
-        case dismissNotificationActionIdentifier:
+        case dismissNotificationActionIdentifier, UrgentAlert.acknowledgeActionIdentifier, "AWAKE":
             return nil
         case UrgentAlert.readAloudActionIdentifier:
             return .readAloud
