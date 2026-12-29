@@ -22,7 +22,7 @@ func TestPageRecoverInitial(t *testing.T) {
 	} {
 		t.Run(fmt.Sprintf("%s_busy_%t", tc.level, tc.busy), func(t *testing.T) {
 			p := newTestPager(t)
-			j := pageJob{PageStatus: PageStatus{ID: "lost", PageID: strings.Repeat("a", 32), Level: tc.level, State: "active", Busy: tc.busy, Until: p.clock.Add(15 * time.Minute)}, BotID: "planner", Title: tc.level + ": Now", Body: "Check", InitialPending: true}
+			j := pageJob{PageStatus: PageStatus{ID: "lost", PageID: strings.Repeat("a", 32), Level: tc.level, State: "pending", Busy: tc.busy, Until: p.clock.Add(15 * time.Minute)}, BotID: "planner", Title: tc.level + ": Now", Body: "Check", InitialPending: true}
 			if err := p.db.Update(func(tx *bolt.Tx) error { return j.save(tx) }); err != nil {
 				t.Fatal(err)
 			}
@@ -121,7 +121,7 @@ func TestPageReplacedDuringGentle(t *testing.T) {
 		return s
 	}
 	old := check(first, "canceled")
-	current := check(second, "active")
+	current := check(second, "pending")
 	if p.status("race") != current || p.start("race", "W", 600, 200) != old {
 		t.Fatal("wrong receipt")
 	}
@@ -151,7 +151,7 @@ func TestRecoverCommittedCancellation(t *testing.T) {
 	p := newTestPager(t)
 	old := p.start("x", "E2", 600, 202)
 	// Stop after the replacement transaction, before either APNs call.
-	replacement := pageJob{PageStatus: PageStatus{ID: "x", PageID: strings.Repeat("b", 32), Level: "E1", State: "active", Until: p.clock.Add(time.Hour)}, BotID: "planner", InitialPending: true}
+	replacement := pageJob{PageStatus: PageStatus{ID: "x", PageID: strings.Repeat("b", 32), Level: "E1", State: "pending", Until: p.clock.Add(time.Hour)}, BotID: "planner", InitialPending: true}
 	var stopped pageJob
 	err := p.changePages(func(tx *bolt.Tx, jobs []pageJob, now time.Time) error {
 		stopped = jobs[0]
@@ -163,14 +163,7 @@ func TestRecoverCommittedCancellation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := New(p.db, p.bundle, p.routes, p.client)
-	if err != nil {
-		t.Fatal(err)
-	}
-	a.push.send = p.push.send
-	a.push.token = p.push.token
-	a.now = p.now
-	p.API = a
+	p.restart()
 	p.step(1, 3)
 	if p.pushes[1]["pageId"] != old.PageID || p.pushes[1]["canceled"] != true || p.pushes[2]["pageId"] != replacement.PageID {
 		t.Fatal("wrong recovery order")
@@ -201,7 +194,7 @@ func TestLegacyWakeBlocksUpgrade(t *testing.T) {
 
 func TestLateInitialNoAlarmPromise(t *testing.T) {
 	p := newTestPager(t)
-	j := pageJob{PageStatus: PageStatus{ID: "late", PageID: strings.Repeat("a", 32), Level: "E2", State: "active", Until: p.clock.Add(5 * time.Minute)}, BotID: "planner", InitialPending: true}
+	j := pageJob{PageStatus: PageStatus{ID: "late", PageID: strings.Repeat("a", 32), Level: "E2", State: "pending", Until: p.clock.Add(5 * time.Minute)}, BotID: "planner", InitialPending: true}
 	if err := p.db.Update(func(tx *bolt.Tx) error { return j.save(tx) }); err != nil {
 		t.Fatal(err)
 	}

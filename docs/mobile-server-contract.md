@@ -24,6 +24,7 @@ This contract defines the HTTP interface between **Automation Mobile** (iOS) and
     - `POST /v1/mobile/bots/{botID}/messages` and `GET /v1/mobile/bots/{botID}/runs/{runId}`
     - `GET /v1/mobile/config`
     - `PUT /v1/mobile/devices/{installationID}`
+    - `POST /v1/mobile/wake/ack`, `POST /v1/mobile/page/respond`
     - `PUT /v1/health/days/{YYYY-MM-DD}`
     - `GET /healthz`
   - **Bot alert token (`mobile:alerts` scope):** held by trusted T3 bots / alert CLI on your tailnet hosts. Authorized ONLY for:
@@ -126,9 +127,32 @@ Trusted senders use the `mobile:alerts` token. See the [pager contract](../serve
 for timing, receipt fields, idempotency and error codes.
 
 - `POST /v1/mobile/page` takes `alertId`, `botId`, `title`, `body`, `ttlSeconds` and optional `level` (W by default).
-- `POST /v1/mobile/page/status` takes `alertId`.
+- `POST /v1/mobile/page/status` takes `alertId`. Page states are `pending`
+  (legacy `active`), `seen`, `accepted`, `declined`, `expired` and `canceled`.
 - `POST /v1/mobile/page/cancel` requires `alertId`, the observed `pageId` and a lock-screen-safe `reason`.
-- The phone uses device authentication for `POST /v1/mobile/wake/ack` with `wakeId` equal to the attempt's `pageId`.
+
+The phone uses its `mobile:device` bearer token for the following requests.
+
+- `POST /v1/mobile/wake/ack` takes `{"wakeId":"<pageId>"}` and returns
+  `204 No Content`. Opening the alert, closing it with X or stopping its
+  alarm records `seen`. The server queues a durable `seen` callback, stops
+  escalation, releases the alarm slot and suppresses the unanswered milestone.
+  Pending pages expire at the sender’s TTL or the level limit, whichever
+  comes first. E2 has a 15-minute limit, E1 has a 60-minute limit and W
+  has no extra limit. If the server records `seen` before expiry, `expiresAt`
+  becomes the full sender TTL measured from page creation. The page accepts
+  a decision or cancellation until then. A late seen request leaves a
+  terminal state in place.
+- `POST /v1/mobile/page/respond` takes `{"pageId":"<32 lowercase hex digits>","state":"accepted"}`
+  for “I'm on it” or `"state":"declined"` for “Not now”. The first decision
+  wins, even when it arrives before the seen request. The server immediately
+  queues a durable callback for that decision. HTTP 200 returns
+  `{"pageId":"<pageId>","state":"<decision>"}`. An identical retry returns
+  the same result after the TTL or after a replacement attempt.
+  An opposite decision or an attempt already expired or canceled returns
+  HTTP 409 with `{"error":{"code":"page_conflict","message":"..."},"pageId":"<pageId>","state":"<current state>"}`.
+  An unknown attempt returns HTTP 404 `page_not_found`. Invalid input
+  returns HTTP 422 `invalid_response`.
 
 ## 5. Daily Apple Health Upload — `PUT /v1/health/days/{YYYY-MM-DD}`
 

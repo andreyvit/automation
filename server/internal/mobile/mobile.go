@@ -135,6 +135,7 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/mobile/page", a.page)
 	mux.HandleFunc("POST /v1/mobile/page/status", a.pageStatus)
 	mux.HandleFunc("POST /v1/mobile/page/cancel", a.cancelPage)
+	mux.HandleFunc("POST /v1/mobile/page/respond", a.respondPage)
 	mux.HandleFunc("POST /v1/mobile/wake/ack", a.ackWake)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, 200, map[string]string{"status": "ok", "time": a.now().UTC().Format(time.RFC3339)})

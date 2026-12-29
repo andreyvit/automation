@@ -32,7 +32,7 @@ func TestPageEventTransaction(t *testing.T) {
 	}); err != rollback {
 		t.Fatal(err)
 	}
-	events := []string{"e1_15m_unanswered", "acknowledged", "canceled", "expired", "acknowledged"}
+	events := []string{"e1_15m_unanswered", "seen", "accepted", "declined", "canceled", "expired", "seen"}
 	for _, event := range events {
 		if err := a.db.Update(func(tx *bolt.Tx) error { return queueTestPageEvent(tx, event) }); err != nil {
 			t.Fatal(err)
@@ -60,7 +60,7 @@ func TestPageEventTransaction(t *testing.T) {
 		}
 		ids[m.ID] = event
 	}
-	if len(ids) != 4 || f.waits != 0 {
+	if len(ids) != 6 || f.waits != 0 {
 		t.Fatal("unstable identity or waited for completion")
 	}
 	if ok, err := a.submitPageEvent(t.Context()); ok || err != nil {

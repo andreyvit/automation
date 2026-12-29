@@ -22,14 +22,19 @@ func fakeSender(f transportFunc) sender {
 func TestPagerTools(t *testing.T) {
 	const pageID = "abcdef0123456789abcdef0123456789"
 	const common = `"alertId":"incident","botId":"chief","title":"By noon","body":"Review","ttlSeconds":600`
-	const status = `{"alertId":"incident","pageId":"` + pageID + `","level":"E2","state":"active","escalationBusy":true,"expiresAt":"2026-12-25T10:00:00Z"}`
-	for _, tc := range []struct{ name, path, args, want string }{
-		{"mobile_page", "page", `{` + common + `}`, `{` + common + `,"level":"W"}`},
-		{"mobile_page", "page", `{` + common + `,"level":"E2"}`, ""},
-		{"mobile_page_status", "page/status", `{"alertId":"incident"}`, ""},
-		{"mobile_page_cancel", "page/cancel", `{"alertId":"incident","reason":"Alex took over","pageId":"` + pageID + `"}`, ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	type toolCase struct{ name, path, args, want, state string }
+	cases := []toolCase{
+		{"mobile_page", "page", `{` + common + `}`, `{` + common + `,"level":"W"}`, "pending"},
+		{"mobile_page", "page", `{` + common + `,"level":"E2"}`, "", "pending"},
+		{"mobile_page_cancel", "page/cancel", `{"alertId":"incident","reason":"Alex took over","pageId":"` + pageID + `"}`, "", "canceled"},
+	}
+	for _, state := range []string{"pending", "seen", "accepted", "declined", "expired", "canceled", "active"} {
+		cases = append(cases, toolCase{
+			"mobile_page_status", "page/status", `{"alertId":"incident"}`, "", state,
+		})
+	}
+	for _, tc := range cases {
+		t.Run(tc.name+"/"+tc.state, func(t *testing.T) {
 			d := fakeSender(func(r *http.Request) (*http.Response, error) {
 				defer r.Body.Close()
 				if r.Method != "POST" || r.URL.String() != "http://127.0.0.1:3885/v1/mobile/"+tc.path || r.Header.Get("Authorization") != "Bearer fixture" {
@@ -43,8 +48,12 @@ func TestPagerTools(t *testing.T) {
 				if json.NewDecoder(r.Body).Decode(&gotBody) != nil || json.Unmarshal([]byte(want), &wantBody) != nil || !reflect.DeepEqual(gotBody, wantBody) {
 					t.Errorf("got %v want %s", gotBody, want)
 				}
-				reply := status
-				return &http.Response{StatusCode: 202, Body: io.NopCloser(strings.NewReader(reply))}, nil
+				reply := `{"alertId":"incident","pageId":"` + pageID + `","level":"E2","state":"` + tc.state + `","escalationBusy":true,"expiresAt":"2026-12-25T10:00:00Z"}`
+				code := http.StatusOK
+				if tc.path == "page" {
+					code = http.StatusAccepted
+				}
+				return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(reply))}, nil
 			})
 			ctx := t.Context()
 			x, y := mcp.NewInMemoryTransports()
@@ -67,7 +76,7 @@ func TestPagerTools(t *testing.T) {
 				t.Fatal(err, result)
 			}
 			out, ok := result.StructuredContent.(map[string]any)
-			if !ok || out["alertId"] != "incident" || (out["pageId"] != pageID || out["escalationBusy"] != true) {
+			if !ok || out["alertId"] != "incident" || out["pageId"] != pageID || out["escalationBusy"] != true || out["state"] != tc.state {
 				t.Fatal(out)
 			}
 		})

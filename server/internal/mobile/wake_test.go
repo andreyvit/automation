@@ -146,7 +146,7 @@ func TestPageReplacementAndBusy(t *testing.T) {
 	}
 	p.ack(a.PageID)
 	p.ack(b.PageID)
-	if p.status("b").State != "acknowledged" || p.status("c").State != "active" {
+	if p.status("b").State != "seen" || p.status("c").State != "pending" {
 		t.Fatal("wrong ack")
 	}
 	p.step(60, 6)
@@ -168,7 +168,7 @@ func TestPageReplacementAndBusy(t *testing.T) {
 	}
 	p.step(180, 9)
 	p.step(120, 9)
-	p.events("canceled,acknowledged,canceled,expired")
+	p.events("canceled,seen,canceled,expired,expired")
 }
 
 func TestPageDefaultAndValidation(t *testing.T) {
@@ -197,7 +197,7 @@ func TestPageDefaultAndValidation(t *testing.T) {
 	p.ack(b.PageID)
 	p.ack(b.PageID)
 	p.step(300, 3)
-	p.events("canceled,acknowledged")
+	p.events("canceled,seen,expired")
 }
 
 func TestAckDuringRetry(t *testing.T) {
@@ -218,7 +218,7 @@ func TestAckDuringRetry(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if s := p.status("a"); s.State != "acknowledged" || s.Accepted != 2 {
+	if s := p.status("a"); s.State != "seen" || s.Accepted != 2 {
 		t.Fatal(s)
 	}
 	p.step(300, 1)
@@ -241,15 +241,7 @@ func TestPageCadenceAndRestart(t *testing.T) {
 		t.Fatal(next)
 	}
 	p.events("e1_15m_unanswered")
-	// Rebuild the API on the same store, with no in-memory scheduler state.
-	a, err := New(p.db, p.bundle, p.routes, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	a.now = p.now
-	a.push.send = p.push.send
-	a.push.token = p.push.token
-	p.API = a
+	p.restart()
 	p.step(269, 20)
 	p.step(1, 21)
 	p.step(2430, 21)
@@ -300,9 +292,9 @@ func TestBusyE1Milestone(t *testing.T) {
 	}
 	p.ack(a.PageID)
 	p.step(899, 2)
-	p.events("acknowledged")
+	p.events("seen")
 	p.step(1, 2)
-	p.events("acknowledged,e1_15m_unanswered")
+	p.events("seen,e1_15m_unanswered")
 	p.step(300, 2)
 }
 func TestPageDeviceBuild(t *testing.T) {
@@ -331,4 +323,17 @@ func TestPageDeviceBuild(t *testing.T) {
 	p.step(60, 1)
 	p.post("/cancel", `{"alertId":"a","pageId":"`+s.PageID+`","reason":"Handled"}`, 200)
 	p.step(45, 1)
+}
+
+func (p *testPager) restart() {
+	p.t.Helper()
+	// Rebuild the API on the same store, with no in-memory scheduler state.
+	a, err := New(p.db, p.bundle, p.routes, p.client)
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	a.now = p.now
+	a.push.send = p.push.send
+	a.push.token = p.push.token
+	p.API = a
 }

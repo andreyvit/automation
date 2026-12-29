@@ -12,11 +12,11 @@ Lead with the need and deadline. Skiros adds the level prefix. Keep the
 title, body and cancellation reason safe for the lock screen.
 
 Every page starts with one Time Sensitive notification. TTL is 1–86400
-seconds, minimum 300 for E1 and E2. The earlier of TTL and the level limit
-ends retries. E1 and E2 can ring at any hour. Reserve them for emergencies
-or explicit requests to page Andrey.
+seconds, minimum 300 for E1 and E2. Pending pages expire at the earlier of the
+sender’s TTL and the level limit. E1 and E2 can ring at any hour. Reserve them
+for emergencies or explicit requests to page Andrey.
 
-| Level | First alarm attempt | Further attempts | Limit from start |
+| Level | First alarm attempt | Further attempts | Pending limit from start |
 | --- | --- | --- | --- |
 | W (default) | Never | None | TTL |
 | E2 | 3 min | Every 45 s | 15 min |
@@ -40,14 +40,24 @@ downgrading an active page (E1 to E2 or W, or E2 to W), explicitly cancel
 it with its current `pageId` and a reason. After a timeout check
 `mobile_page_status(alertId)` before retrying.
 
-- `mobile_page_status(alertId)` reads the latest attempt. States are
-  `active`, `acknowledged`, `canceled` and `expired`. APNs acceptance does
-  not prove delivery. Acknowledgment records interaction.
+- `mobile_page_status(alertId)` reads the latest attempt. APNs acceptance
+  does not prove delivery.
+
+| State | Meaning |
+| --- | --- |
+| `pending` (legacy `active`) | Skiros has recorded no interaction. |
+| `seen` | Andrey opened the alert, closed it with X or stopped its alarm. The page still awaits a decision. |
+| `accepted` | Andrey chose “I'm on it” and committed to act. |
+| `declined` | Andrey chose “Not now”. |
+| `expired` | The pending limit or the seen page’s deadline passed. |
+| `canceled` | The page was canceled. |
+
 - `mobile_page_cancel(alertId, reason, pageId)` stops retries and requests
-  a silent visible update naming who took over or why. The observed
-  `pageId` is required. Omission returns 422. An in-flight push can still arrive.
-- Chief of Staff receives acknowledgment, cancellation and expiry events,
-  plus `e1_15m_unanswered` if E1 remains active and unanswered at minute 15
+  a silent visible update naming who took over or why. Both pending and seen
+  pages can be canceled before `expiresAt`. The observed `pageId` is required.
+  Omission returns 422. An in-flight push can still arrive.
+- Chief of Staff receives `seen`, `accepted`, `declined`, `canceled` and
+  `expired` events, plus `e1_15m_unanswered` if E1 remains pending at minute 15
   with `ttlSeconds > 900`. This includes E1 pages with `escalationBusy: true`.
   Skiros queues events durably and retries while Acrux is offline.
 
@@ -57,9 +67,32 @@ attempt’s status (200 or 202). A missing page returns 404 and invalid input re
 An active downgrade to an unused level returns 409 `active_page_cancel_first`. A stale cancel
 guard returns 409 `page_id_mismatch`.
 
-The iOS app still posts to `/v1/mobile/wake/ack` with its device token.
-It sends the attempt’s `pageId` as `wakeId` to stop retries. Both legacy
-sender tools and their send endpoints have been retired.
+## iPhone responses
+
+The iOS app uses its device bearer token for both requests.
+
+- `POST /v1/mobile/wake/ack` with `{"wakeId":"<pageId>"}` returns 204. Skiros
+  records `seen` and queues its durable callback, stops escalation, releases
+  the alarm slot and suppresses the unanswered milestone. If the server records
+  `seen` before expiry, `expiresAt` becomes the full sender TTL measured from
+  page creation.
+  For example, an E2 with a one-hour TTL seen at 14 minutes 50 seconds
+  accepts a decision or cancellation until minute 60.
+  A late seen request after a terminal state is a no-op.
+- `POST /v1/mobile/page/respond` takes `{"pageId":"<32 lowercase hex digits>","state":"accepted"}`
+  or the same body with `"state":"declined"`. Skiros records the first
+  decision even if the seen request has yet to arrive. It immediately queues
+  a durable callback for the decision. Success returns HTTP 200 and
+  `{"pageId":"<pageId>","state":"<decision>"}`. Identical retries return the
+  same success even after the original TTL or a replacement attempt.
+  The opposite decision or a request for an expired or canceled attempt returns
+  HTTP 409 with `{"error":{"code":"page_conflict","message":"..."},"pageId":"<pageId>","state":"<current state>"}`.
+  An unknown page ID returns 404 `page_not_found`. Invalid input returns
+  422 `invalid_response`.
+
+Both legacy sender tools and their send endpoints have been retired.
+
+## Recovery and upgrades
 
 For upgrades from a pre-pager server, let the old wake finish. Run the candidate with `-check`
 against the stopped service's database. If a legacy wake is active or unreadable,

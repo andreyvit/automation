@@ -310,7 +310,7 @@ func (a *API) dispatchPage(parent context.Context, j *pageJob, loud bool, reason
 			}); err != nil {
 				return nil, err
 			}
-			if s.PageID != j.PageID || s.State != "active" {
+			if s.PageID != j.PageID || s.State != "pending" {
 				break
 			}
 		}
@@ -335,7 +335,7 @@ func (a *API) dispatchPage(parent context.Context, j *pageJob, loud bool, reason
 		res.Environment = t.d.APNSEnvironment
 		results = append(results, res)
 	}
-	err = a.db.Update(func(tx *bolt.Tx) error {
+	err = a.changePages(func(tx *bolt.Tx, _ []pageJob, _ time.Time) error {
 		s, err := j.receipt(tx)
 		if err != nil {
 			return err
@@ -366,7 +366,7 @@ func (a *API) dispatchPage(parent context.Context, j *pageJob, loud bool, reason
 			s.Attempts++
 		}
 		j.PageStatus = s
-		if s.State == "active" {
+		if s.open() {
 			var current pageJob
 			if err := json.Unmarshal(tx.Bucket(activePages).Get([]byte(j.ID)), &current); err != nil {
 				return err
