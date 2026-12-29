@@ -17,7 +17,7 @@ final class NotificationService: UNNotificationServiceExtension {
         let alreadyExpired = lock.withLock {
             completion = { audible in
                 if audible {
-                    content.sound = UNNotificationSound(named: UNNotificationSoundName("Wake.wav"))
+                    content.sound = UNNotificationSound(named: UNNotificationSoundName("WakeRamp50.wav"))
                 }
                 contentHandler(content)
             }

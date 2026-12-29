@@ -20,7 +20,10 @@ for buffer in AudioEarcon.allCases.map(AudioCuePlayer.buffer(for:)) + [AudioCueP
 }
 let route = AudioCuePlayer.buffer(for: .routeChanged)
 precondition(route.frameLength == 4440)
-let wake = try AVAudioFile(forReading: URL(fileURLWithPath: "iOS/App/Wake.wav"),
+let wakeURL = URL(fileURLWithPath: "iOS/App/WakeRamp50.wav")
+let selected = SHA256.hash(data: try Data(contentsOf: wakeURL)).map { String(format: "%02x", $0) }.joined()
+precondition(selected == "9ab5158d4fc93da2963dbad1707c27924c696d996599c63172a79c8fcdff45ea")
+let wake = try AVAudioFile(forReading: wakeURL,
                            commonFormat: .pcmFormatInt16, interleaved: true)
 let rate = 22_050
 precondition(wake.processingFormat.sampleRate == Double(rate) && wake.processingFormat.channelCount == 1)
@@ -39,11 +42,11 @@ let digest = SHA256.hash(data: tail).map { String(format: "%02x", $0) }.joined()
 precondition(digest == "1d579cb5f00573f3f3cf0f0289a2093ce796b11ae3cd44496c427261d4fdea25")
 for frame in 0..<ramp {
     let reference = samples[16 * rate + frame % (2 * rate)]
-    let gainDB = -20 + 20 * Double(frame) / Double(ramp)
+    let gainDB = -50 + 50 * Double(frame) / Double(ramp)
     let expected = Double(reference) * pow(10, gainDB / 20)
     precondition(abs(Double(samples[frame]) - expected) <= 0.500001, "Wrong gain at frame \(frame)")
 }
-print("Verified \(waveforms.count) distinct cues, 15-second wake ramp and 13-second full-level tail")
+print("Verified \(waveforms.count) distinct cues, 15-second wake ramp from -50 dB and 13-second full-level tail")
 
 func port(_ kind: AudioPortKind, name: String = "Headset") -> AudioPortDescriptor {
     .init(uid: kind.rawValue, name: name, kind: kind)

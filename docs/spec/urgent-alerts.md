@@ -84,6 +84,10 @@ Chief receives acknowledgment, cancellation and expiry events, plus a 15-minute 
 
 **29 Dec 2026 · Build 30 release check.** After an in-place update, `devicectl` confirmed 0.1.0 (30) on Andrey’s iPhone and launched the app. No live alert was sent. The new actions and wake sound still need a device check.
 
+**Andrey via Chief · 29 Dec 2026 · Installed in build 32.** Andrey chose option 2 from the Telegram previews for a quieter start. Use the exact `WakeRamp50.wav` for real alarms, the Lock Screen test, the notification service extension and Sounds & Haptics. Each play starts at −50 dB relative to the original chime, rises to full level over 15 seconds and stays there for 13 seconds. Keep the alarm schedule, retries and volume settings unchanged.
+
+**29 Dec 2026, 18:01 · Build 32 release check.** The signed app contained a byte-for-byte copy of the selected sound. After the in-place update, `devicectl` confirmed 0.1.0 (32) on Andrey’s iPhone. iOS blocked launch while the phone was locked. No live alert was sent. Playback remains unverified.
+
 The build 10 installation check did not verify ringing on a real phone. This test sends no page and acknowledges none. It does not prove remote delivery. The [sound preview](audio-routing-and-cues.md#aud-5--try-sounds-without-sending-anything) plays a sample only.
 
 **Open checks · Mobile §3752, 3974.** Verify real tap routing, offline stop, late retries after the app is closed, and how long an untouched alarm rings. Focus filters and a separate chat command for paging are future ideas (Server §965).

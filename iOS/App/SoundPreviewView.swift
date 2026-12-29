@@ -54,7 +54,7 @@ struct SoundPreviewView: View {
                 }
                 playButton(.speech, "Sample alert narration")
                 playButton(.wake, "Wake-up sound · Loud · 28 sec")
-                    .confirmationDialog("Starts quiet and gets loud over 15 seconds. Check your volume first.",
+                    .confirmationDialog("Starts almost silent and gets loud over 15 seconds. Don’t turn up the volume.",
                                         isPresented: $confirmWake, titleVisibility: .visible) {
                         Button("Play Wake-up Sound") { if mode == .idle { preview.toggle(.wake, mode: mode) } }
                     }
@@ -226,7 +226,7 @@ private final class PreviewPlayer {
             case .tick:
                 buffer = AudioCuePlayer.softTickBuffer
             case .wake:
-                guard let url = Bundle.main.url(forResource: "Wake", withExtension: "wav") else {
+                guard let url = Bundle.main.url(forResource: "WakeRamp50", withExtension: "wav") else {
                     throw CocoaError(.fileNoSuchFile)
                 }
                 let file = try AVAudioFile(forReading: url)

@@ -220,7 +220,7 @@ extension AlarmManager.AlarmConfiguration {
     static func wakeAlarm(after seconds: TimeInterval, attributes: AlarmAttributes<Metadata>,
                           stopIntent: (any LiveActivityIntent)? = nil) -> Self {
         .alarm(schedule: .fixed(Date().addingTimeInterval(seconds)), attributes: attributes,
-               stopIntent: stopIntent, sound: .named("Wake.wav"))
+               stopIntent: stopIntent, sound: .named("WakeRamp50.wav"))
     }
 }
 
@@ -289,7 +289,7 @@ enum WakeRequest {
             AlarmPageResume().scheduled(alert)
             _ = try await AlarmManager.shared.schedule(id: alarmID, configuration: .alarm(
                 schedule: .fixed(fireDate), attributes: attributes, stopIntent: AcknowledgeWake(wake.id),
-                sound: .named("Wake.wav")))
+                sound: .named("WakeRamp50.wav")))
         } cancel: {
             cancelAlarm(wake.id)
         }

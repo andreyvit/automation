@@ -75,6 +75,8 @@ Andrey heard a false alarm two seconds into an ordinary pause. A noise gate can 
 
 **Andrey via Chief · 29 Dec 2026 · Installed in build 30.** Acknowledge and X close only the sample card. Use Sample alert narration to play or stop the on-device voice separately. No preview acknowledges a real page. Warn before playback that the 28-second wake sound starts quiet and gets loud over 15 seconds. It stays at full level for 13 seconds.
 
+**Andrey via Chief · 29 Dec 2026 · Installed in build 32.** Both wake previews use [option 2](urgent-alerts.md#urg-6--test-the-lock-screen). Warn that the sound starts almost silent and gets loud over 15 seconds. Tell the listener not to turn up the volume during the quiet start.
+
 The [local alarm test](urgent-alerts.md#urg-6--test-the-lock-screen) schedules a real alarm. Playing the sample sound does not schedule an alarm.
 
 **AUD-5 update · Andrey, 25 Dec 2026 at 15:45. Implemented, pending installation and device checks.** Andrey heard the previews through the quiet call earpiece, even the wake sound. Play cues, sample narration and the wake sound through the iPhone loudspeaker when using the phone’s own output. Keep headphones or another selected accessory private. If that output disappears, stop instead of moving the sound to the loudspeaker. Idle previews use media volume and leave the microphone off. This change does not choose the sound for a real alarm.
