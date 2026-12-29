@@ -10,7 +10,7 @@ An agent can call attention to something that needs action even when the app is 
 
 **Andrey · 25 Dec 2026, 15:45 · Installed in build 29.** Offer Wake-up Alarms alongside the other permissions during setup so the first emergency does not depend on a visit to Settings. For people who already finished setup, ask once on an active launch if iOS has no decision yet. Skip the prompt during voice sessions and urgent alerts. Skipping or denying alarms leaves voice and chat available. After denial, Open Settings leads to the app’s iPhone settings. The permission display refreshes on return.
 
-**29 Dec 2026 · Andrey lifted the Phase 1 hold.** The iPhone reports 0.1.0 (29) after an in-place update. This build includes the pager fixes in `000092d` that build 28 omitted. `devicectl` confirmed a successful launch. Registration, server and caller rollout, live escalation and alarm playback remain unverified in this release check. See the [rollout contract](../../server/urgent.md).
+**29 Dec 2026 · Andrey lifted the Phase 1 hold.** The iPhone reports 0.1.0 (29) after an in-place update. This build includes the pager fixes in `000092d` that build 28 omitted. `devicectl` confirmed a successful launch. Skiros verified registration. Chief and Andrey confirmed all four device tests passed. W sent one notification and expired, E1 rang on the locked phone and acknowledged on stop, opening E2 prevented the alarm, and canceling E2 by page ID succeeded. Andrey requested retiring both legacy tools after these tests. Use only `mobile_page`, `mobile_page_status` and `mobile_page_cancel`. See the [rollout contract](../../server/urgent.md).
 
 ## URG-2 · Make the first glance useful
 
@@ -60,7 +60,7 @@ Repeat the same incident and level to retrieve its receipt without sending again
 
 Chief receives acknowledgment, cancellation and expiry events, plus a 15-minute unanswered event for an E1 still active then, including a busy E1. Preserve events across restarts and retry while Chief is offline. Keep these events out of human chat history. A crash between reserving and sending the initial push can still lose it.
 
-**Server rehearsal S1–S6 · 26 Dec 2026 · Server deployment unverified in the phone release check.** Require the observed `pageId` on every cancellation so a delayed request cannot stop a replacement. Recover pending cancellation updates on restart. A silent update can repeat if the server crashes after sending it. Keep Chief callbacks independent of the phone profile list. Drain legacy wakes before upgrading. Omit the alarm promise when the grace period reaches or exceeds the remaining time. Report loss of the last capable token in the same dispatch.
+**Server rehearsal S1–S6 · 26 Dec 2026 · Deployed 29 Dec 2026.** Require the observed `pageId` on every cancellation so a delayed request cannot stop a replacement. Recover pending cancellation updates on restart. A silent update can repeat if the server crashes after sending it. Keep Chief callbacks independent of the phone profile list. Drain legacy wakes before upgrading. Omit the alarm promise when the grace period reaches or exceeds the remaining time. Report loss of the last capable token in the same dispatch.
 
 ## URG-6 · Test the Lock Screen
 

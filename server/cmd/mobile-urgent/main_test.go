@@ -28,7 +28,6 @@ func TestPagerTools(t *testing.T) {
 		{"mobile_page", "page", `{` + common + `,"level":"E2"}`, ""},
 		{"mobile_page_status", "page/status", `{"alertId":"incident"}`, ""},
 		{"mobile_page_cancel", "page/cancel", `{"alertId":"incident","reason":"Alex took over","pageId":"` + pageID + `"}`, ""},
-		{"mobile_urgent_alert", "alerts", `{` + common + `,"environmentId":"env","threadId":"thread"}`, `{` + common + `,"environmentId":"env","threadId":"thread","interruptionLevel":"time-sensitive"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := fakeSender(func(r *http.Request) (*http.Response, error) {
@@ -45,9 +44,6 @@ func TestPagerTools(t *testing.T) {
 					t.Errorf("got %v want %s", gotBody, want)
 				}
 				reply := status
-				if tc.path == "alerts" {
-					reply = `{"alertId":"incident","results":[]}`
-				}
 				return &http.Response{StatusCode: 202, Body: io.NopCloser(strings.NewReader(reply))}, nil
 			})
 			ctx := t.Context()
@@ -63,7 +59,7 @@ func TestPagerTools(t *testing.T) {
 			}
 			defer c.Close()
 			list, err := c.ListTools(ctx, nil)
-			if err != nil || len(list.Tools) != 4 {
+			if err != nil || len(list.Tools) != 3 {
 				t.Fatal(err, list)
 			}
 			result, err := c.CallTool(ctx, &mcp.CallToolParams{Name: tc.name, Arguments: json.RawMessage(tc.args)})
@@ -71,7 +67,7 @@ func TestPagerTools(t *testing.T) {
 				t.Fatal(err, result)
 			}
 			out, ok := result.StructuredContent.(map[string]any)
-			if !ok || out["alertId"] != "incident" || tc.path != "alerts" && (out["pageId"] != pageID || out["escalationBusy"] != true) {
+			if !ok || out["alertId"] != "incident" || (out["pageId"] != pageID || out["escalationBusy"] != true) {
 				t.Fatal(out)
 			}
 		})

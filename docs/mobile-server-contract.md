@@ -4,7 +4,7 @@ This contract defines the HTTP interface between **Automation Mobile** (iOS) and
 
 1. Health probe / reachability check (`GET /healthz`)
 2. APNs device token registration (`PUT /v1/mobile/devices/{installationID}`)
-3. Bot-triggered urgent Time Sensitive push alerts (`POST /v1/mobile/alerts`)
+3. Bot-triggered urgent Time Sensitive push alerts (`POST /v1/mobile/page`)
 4. Daily Apple Health snapshot uploads (`PUT /v1/health/days/{YYYY-MM-DD}`)
 5. Rotating OTP device enrollment (`POST /v1/mobile/enroll`) and authenticated config sync (`GET /v1/mobile/config`)
 
@@ -27,7 +27,7 @@ This contract defines the HTTP interface between **Automation Mobile** (iOS) and
     - `PUT /v1/health/days/{YYYY-MM-DD}`
     - `GET /healthz`
   - **Bot alert token (`mobile:alerts` scope):** held by trusted T3 bots / alert CLI on your tailnet hosts. Authorized ONLY for:
-    - `POST /v1/mobile/alerts`
+    - `POST /v1/mobile/page`, `POST /v1/mobile/page/status`, `POST /v1/mobile/page/cancel`
     - `GET /healthz`
   - Keeping scopes separate ensures a compromised phone token cannot forge urgent alerts and a compromised bot token cannot overwrite Health data, read mobile config, or hijack APNs device registration.
 
@@ -120,75 +120,15 @@ Idempotently registers or refreshes an iOS installation's APNs device token.
 
 ---
 
-## 4. Urgent Bot Alert — `POST /v1/mobile/alerts`
+## 4. Urgent pages
 
-Dispatches an urgent Time Sensitive APNs notification to registered Automation Mobile devices.
+Trusted senders use the `mobile:alerts` token. See the [pager contract](../server/urgent.md)
+for timing, receipt fields, idempotency and error codes.
 
-- **Auth scope:** `mobile:alerts`
-- **Request body:**
-
-```json
-{
-  "alertId": "alt_01JFK7Q8Z3M2N5P9R1T4V6W8X0",
-  "botId": "ops-bot",
-  "environmentId": "env-example-1",
-  "threadId": "thread-example-1",
-  "title": "Ops Bot",
-  "body": "Deployment check stalled on database migration. Tap to hear summary.",
-  "ttlSeconds": 3600,
-  "interruptionLevel": "time-sensitive"
-}
-```
-
-- **Field validation (`422` on violation):**
-  - `alertId`: non-empty client-supplied **idempotency key** (recommended UUID or ULID). Re-sending the same `alertId` within the deduplication window (>= 24h) MUST NOT send a duplicate APNs push and returns the original dispatch summary.
-  - `botId`, `environmentId`, `threadId`: non-empty identifiers used by iOS to open `automationmobile://bot/<botId>?alert=<alertId>` straight into the alerting bot (e.g. `ops-bot`, `assistant-1`, `daily-coach`).
-  - `title`, `body`: non-empty strings (server may truncate `body` cleanly if needed for APNs 4 KB payload limits).
-  - `ttlSeconds`: integer `1...86400` (mapped to APNs `apns-expiration = now + ttlSeconds`).
-  - `interruptionLevel`: MUST be `"time-sensitive"` in M1 (`422` for unsupported values such as `"critical"`).
-- **APNs payload sent by server:**
-  - Header `apns-push-type: alert`, `apns-priority: 10`, `apns-topic: <bundleId>`, `apns-expiration: <unix_epoch>`, `apns-collapse-id: <alertId>`.
-  - JSON body:
-    ```json
-    {
-      "aps": {
-        "alert": { "title": "...", "body": "..." },
-        "sound": "default",
-        "interruption-level": "time-sensitive",
-        "category": "URGENT_BOT_ALERT"
-      },
-      "alertId": "alt_01JFK7Q8Z3M2N5P9R1T4V6W8X0",
-      "botId": "ops-bot",
-      "environmentId": "env-example-1",
-      "threadId": "thread-example-1",
-      "deepLink": "automationmobile://bot/ops-bot?alert=alt_01JFK7Q8Z3M2N5P9R1T4V6W8X0"
-    }
-    ```
-- **Response (`202 Accepted` or `200 OK` on idempotent replay):**
-  Explicitly distinguishes **APNs gateway acceptance** from **end-user device delivery** (APNs does not guarantee delivery or confirm when the phone displays an alert).
-
-```json
-{
-  "alertId": "alt_01JFK7Q8Z3M2N5P9R1T4V6W8X0",
-  "deduplicated": false,
-  "acceptedByApnsCount": 1,
-  "failedCount": 0,
-  "deliveryNote": "apns_accepted_not_delivery_confirmed",
-  "results": [
-    {
-      "installationID": "550e8400-e29b-41d4-a716-446655440000",
-      "apnsEnvironment": "production",
-      "status": "accepted_by_apns",
-      "apnsId": "8f2a9c40-1b6d-4e92-9e14-2c8a4b7d9f01",
-      "acceptedAt": "2026-12-18T20:15:02Z"
-    }
-  ]
-}
-```
-
-Possible per-device `status` values: `"accepted_by_apns"`, `"unregistered_token"`, `"apns_rejected"`, `"apns_unreachable"`. If no active devices are registered, return `200 OK` with `acceptedByApnsCount: 0` and `results: []` (not `5xx`).
-
----
+- `POST /v1/mobile/page` takes `alertId`, `botId`, `title`, `body`, `ttlSeconds` and optional `level` (W by default).
+- `POST /v1/mobile/page/status` takes `alertId`.
+- `POST /v1/mobile/page/cancel` requires `alertId`, the observed `pageId` and a lock-screen-safe `reason`.
+- The phone uses device authentication for `POST /v1/mobile/wake/ack` with `wakeId` equal to the attempt's `pageId`.
 
 ## 5. Daily Apple Health Upload — `PUT /v1/health/days/{YYYY-MM-DD}`
 

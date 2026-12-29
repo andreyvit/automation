@@ -132,7 +132,6 @@ func (a *API) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("PUT /v1/health/days/{day}", a.putHealthDay)
 	mux.HandleFunc("PUT /v1/mobile/devices/{id}", a.registerPush)
-	mux.HandleFunc("POST /v1/mobile/alerts", a.alert)
 	mux.HandleFunc("POST /v1/mobile/page", a.page)
 	mux.HandleFunc("POST /v1/mobile/page/status", a.pageStatus)
 	mux.HandleFunc("POST /v1/mobile/page/cancel", a.cancelPage)

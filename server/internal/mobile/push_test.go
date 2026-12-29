@@ -42,7 +42,7 @@ func TestUrgent(t *testing.T) {
 	issue := func(id string) string { a.Mint(); token, _, _, _ := a.redeem(a.code, id); return token }
 	phone, second := issue(id), issue(other)
 	const path = "/v1/mobile/devices/"
-	const post = "/v1/mobile/alerts"
+	const post = "/v1/mobile/page"
 	reg := strings.ReplaceAll(fixture(t, "device-registration"), "com.andreyvit.AutomationMobile", "com.tarantsov.automation.mobile")
 	check := func(method, path, body, token string, status int) map[string]any {
 		t.Helper()
@@ -78,21 +78,21 @@ func TestUrgent(t *testing.T) {
 	})}}
 	a.push.send = p.send
 	alert := func(id, level string) string {
-		raw, _ := json.Marshal(Alert{id, "planner", "env", "thread", "Urgent", "Action", 60, level})
+		raw, _ := json.Marshal(map[string]any{"alertId": id, "botId": "planner", "title": "Urgent", "body": "Action", "ttlSeconds": 60, "level": level})
 		return string(raw)
 	}
 	check("POST", post, alert("a", "critical"), sender, 422)
 	send := func(id string, status int) map[string]any {
-		return check("POST", post, alert(id, "time-sensitive"), sender, status)
+		return check("POST", post, alert(id, "W"), sender, status)
 	}
-	if send("a", 202)["acceptedByApnsCount"] != float64(1) || send("a", 200)["deduplicated"] != true || calls != 1 {
+	if send("a", 202)["apnsAcceptances"] != float64(1) || send("a", 200)["attempts"] != float64(1) || calls != 1 {
 		t.Fatal("deduplication")
 	}
-	if send("b", 202)["failedCount"] != float64(1) || len(send("c", 200)["results"].([]any)) != 0 || calls != 2 {
+	if send("b", 202)["failedCount"] != float64(1) || send("c", 200)["attempts"] != float64(0) || calls != 2 {
 		t.Fatal("bad token remained active")
 	}
 	check("PUT", path+other, reg, second, 200)
-	if send("d", 202)["acceptedByApnsCount"] != float64(1) || calls != 3 || p.expires.Before(time.Now()) {
+	if send("d", 202)["apnsAcceptances"] != float64(1) || calls != 3 || p.expires.Before(time.Now()) {
 		t.Fatal("re-registration")
 	}
 }

@@ -1,13 +1,8 @@
 # Urgent iPhone pages
 
-**Phase 1 rollout is on hold.** Keep the deployed server and
-`mobile_wake_up` running until Andrey installs Phase 1 iOS build 8 or
-later and Skiros confirms it in his device registration. Check the build
-number in parentheses at the end of `appVersion`, for example `0.1.0 (8)`.
-The marketing version can differ. Then deploy server and MCP together,
-switch callers to the page tools and retire the old wake tool.
-Keep `mobile_urgent_alert` as a W alias during migration. Use local
-fixtures and fake transports for tests. Never send a real test page.
+Phase 1 passed the four live checks on build 29. Use only the three page
+tools below. Reconnect old MCP sessions to refresh the tool list. Use
+fixtures and fake transports for automated tests.
 
 ## Sending a page
 
@@ -59,8 +54,7 @@ The tools POST JSON to `/v1/mobile/page`, `/v1/mobile/page/status` and
 `/v1/mobile/page/cancel` with sender bearer auth. Success returns the requested
 attempt’s status (200 or 202). A missing page returns 404 and invalid input returns 422.
 An active downgrade to an unused level returns 409 `active_page_cancel_first`. A stale cancel
-guard returns 409 `page_id_mismatch`. The legacy alias keeps its environment and thread
-arguments and the existing `/v1/mobile/alerts` response.
+guard returns 409 `page_id_mismatch`.
 
 Before switching, let the old wake finish. Run the candidate with `-check`
 against the stopped service's database. If a legacy wake is active or unreadable,
@@ -78,8 +72,7 @@ between reservation and recording the result leaves delivery uncertain.
 Skiros does not repeat that gentle push. Alarm grace starts at dispatch and
 the original incident deadline still applies.
 
-Skiros treats pre-pager alert receipts as W receipts. A retry through the
-old alias returns the saved summary. A W retry through the pager returns
+Skiros treats pre-pager alert receipts as W receipts. A W retry through the pager returns
 `legacy` with the original counts, empty `pageId` and zero `expiresAt`.
 Status also returns `legacy` until a newer attempt exists. A pending old
 receipt returns 503 `dispatch_outcome_unknown`. Neither case sends another

@@ -136,14 +136,11 @@ func deactivate(b *bolt.Bucket, id string) error {
 }
 
 type Alert struct {
-	AlertID       string `json:"alertId"`
-	BotID         string `json:"botId"`
-	EnvironmentID string `json:"environmentId"`
-	ThreadID      string `json:"threadId"`
-	Title         string `json:"title"`
-	Body          string `json:"body"`
-	TTL           int    `json:"ttlSeconds"`
-	Level         string `json:"interruptionLevel"`
+	AlertID string `json:"alertId"`
+	BotID   string `json:"botId"`
+	Title   string `json:"title"`
+	Body    string `json:"body"`
+	TTL     int    `json:"ttlSeconds"`
 }
 
 type Result struct {
@@ -155,10 +152,8 @@ type Result struct {
 }
 type Summary struct {
 	ID       string   `json:"alertId"`
-	Replay   bool     `json:"deduplicated"`
 	Accepted int      `json:"acceptedByApnsCount"`
 	Failed   int      `json:"failedCount"`
-	Note     string   `json:"deliveryNote"`
 	Results  []Result `json:"results"`
 }
 

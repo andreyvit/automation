@@ -274,9 +274,10 @@ func TestActivePageDowngradeAndLateRetry(t *testing.T) {
 	first := p.start("a", "E1", 600, 202)
 	p.start("a", "", 600, 409)
 	p.start("a", "E2", 600, 409)
-	legacy := `{"alertId":"a","botId":"planner","title":"Now","body":"Check","ttlSeconds":60,"interruptionLevel":"time-sensitive"}`
-	if w := request(p.API, "POST", "/v1/mobile/alerts", legacy, p.push.token); w.Code != 409 || !strings.Contains(w.Body.String(), "active_page_cancel_first") {
-		t.Fatal(w.Body)
+	for _, path := range []string{"/v1/mobile/alerts", "/v1/mobile/wake"} {
+		if w := request(p.API, "POST", path, "{}", p.push.token); w.Code != 404 {
+			t.Fatal(path, w.Code)
+		}
 	}
 	if p.status("a") != first {
 		t.Fatal("active E1 downgraded")

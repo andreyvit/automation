@@ -94,29 +94,28 @@ func loadStatus(tx *bolt.Tx, id string) (s PageStatus, err error) {
 var legacyAlerts = []byte("mobile.alerts")
 var legacyPending = errors.New("legacy dispatch outcome unknown")
 
-func legacyReceipt(tx *bolt.Tx, id string) (Summary, PageStatus, error) {
+func legacyReceipt(tx *bolt.Tx, id string) (PageStatus, error) {
 	var summary Summary
 	var status PageStatus
 	b := tx.Bucket(legacyAlerts)
 	if b == nil {
-		return summary, status, nil
+		return status, nil
 	}
 	raw := b.Get([]byte(id))
 	if raw == nil {
-		return summary, status, nil
+		return status, nil
 	}
 	if string(raw) == "pending" {
-		return summary, status, legacyPending
+		return status, legacyPending
 	}
 	if err := json.Unmarshal(raw, &summary); err != nil {
-		return summary, status, err
+		return status, err
 	}
-	summary.Replay = true
 	status = PageStatus{ID: id, Level: "W", State: "legacy", Accepted: summary.Accepted, Failed: summary.Failed}
 	if len(summary.Results) > 0 || summary.Accepted+summary.Failed > 0 {
 		status.Attempts = 1
 	}
-	return summary, status, nil
+	return status, nil
 }
 
 // A level change can finish this attempt while its HTTP request is in flight.
@@ -233,11 +232,7 @@ func (a *API) sender(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
-func (a *API) alert(w http.ResponseWriter, r *http.Request) { a.startPage(w, r, true) }
-
-func (a *API) page(w http.ResponseWriter, r *http.Request) { a.startPage(w, r, false) }
-
-func (a *API) startPage(w http.ResponseWriter, r *http.Request, legacy bool) {
+func (a *API) page(w http.ResponseWriter, r *http.Request) {
 	if !a.sender(w, r) {
 		return
 	}
@@ -246,12 +241,12 @@ func (a *API) startPage(w http.ResponseWriter, r *http.Request, legacy bool) {
 		Severity string `json:"level"`
 	}
 	raw, err := readPush(r)
-	if err != nil || json.Unmarshal(raw, &v) != nil || !nonempty(v.AlertID, v.Title, v.Body) || a.routes[v.BotID] == "" || len(v.AlertID) > 64 || strings.ContainsAny(v.AlertID, "\r\n\x00") || v.TTL < 1 || v.TTL > 86400 || legacy && v.Level != "time-sensitive" {
+	if err != nil || json.Unmarshal(raw, &v) != nil || !nonempty(v.AlertID, v.Title, v.Body) || a.routes[v.BotID] == "" || len(v.AlertID) > 64 || strings.ContainsAny(v.AlertID, "\r\n\x00") || v.TTL < 1 || v.TTL > 86400 {
 		fail(w, 422, "invalid_page")
 		return
 	}
 	level := v.Severity
-	if legacy || level == "" {
+	if level == "" {
 		level = "W"
 	}
 	if level != "W" && (level != "E1" && level != "E2" || v.TTL < 300) {
@@ -268,7 +263,6 @@ func (a *API) startPage(w http.ResponseWriter, r *http.Request, legacy bool) {
 	var stopped []stop
 	downgrade := false
 	replay := false
-	var prior Summary
 
 	err = a.changePages(func(tx *bolt.Tx, jobs []pageJob, now time.Time) error {
 		old, err := loadStatus(tx, j.ID)
@@ -291,7 +285,7 @@ func (a *API) startPage(w http.ResponseWriter, r *http.Request, legacy bool) {
 		}
 		if level == "W" {
 			var status PageStatus
-			prior, status, err = legacyReceipt(tx, j.ID)
+			status, err = legacyReceipt(tx, j.ID)
 			if err != nil {
 				return err
 			}
@@ -352,7 +346,6 @@ func (a *API) startPage(w http.ResponseWriter, r *http.Request, legacy bool) {
 		return
 	}
 	code := 200
-	results := []Result{}
 	if !replay {
 		a.signalWake()
 		// Once committed, finish bounded delivery even if the sender
@@ -360,7 +353,7 @@ func (a *API) startPage(w http.ResponseWriter, r *http.Request, legacy bool) {
 		for _, old := range stopped {
 			_, _ = a.dispatchPage(context.WithoutCancel(r.Context()), &old.job, false, old.reason)
 		}
-		results, err = a.dispatchPage(context.WithoutCancel(r.Context()), &j, false, "")
+		_, err = a.dispatchPage(context.WithoutCancel(r.Context()), &j, false, "")
 		if err != nil {
 			fail(w, 500, "storage_error")
 			return
@@ -369,13 +362,7 @@ func (a *API) startPage(w http.ResponseWriter, r *http.Request, legacy bool) {
 			code = 202
 		}
 	}
-	if legacy && prior.Replay {
-		reply(w, 200, prior)
-	} else if legacy {
-		reply(w, code, Summary{ID: j.ID, Replay: replay, Accepted: j.Accepted, Failed: j.Failed, Note: "apns_accepted_not_delivery_confirmed", Results: results})
-	} else {
-		reply(w, code, j.PageStatus)
-	}
+	reply(w, code, j.PageStatus)
 }
 
 func (a *API) pageStatus(w http.ResponseWriter, r *http.Request) { a.lookupPage(w, r, false) }
@@ -398,7 +385,7 @@ func (a *API) lookupPage(w http.ResponseWriter, r *http.Request, cancel bool) {
 		var err error
 		s, err = loadStatus(tx, v.AlertID)
 		if err == nil && s.ID == "" {
-			_, s, err = legacyReceipt(tx, v.AlertID)
+			s, err = legacyReceipt(tx, v.AlertID)
 		}
 		if err != nil || !cancel || s.State != "active" || v.PageID != s.PageID {
 			return err

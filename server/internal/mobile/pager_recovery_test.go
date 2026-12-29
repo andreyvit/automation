@@ -57,7 +57,7 @@ func TestPageRecoverInitial(t *testing.T) {
 
 func TestLegacyAlertReceipts(t *testing.T) {
 	p := newTestPager(t)
-	prior := Summary{ID: "old", Accepted: 2, Failed: 1, Note: "apns_accepted_not_delivery_confirmed", Results: []Result{{ID: "retained"}}}
+	prior := Summary{ID: "old", Accepted: 2, Failed: 1, Results: []Result{{ID: "retained"}}}
 	if err := p.db.Update(func(tx *bolt.Tx) error {
 		if err := pagePut(tx, []byte("mobile.alerts"), prior.ID, prior); err != nil {
 			return err
@@ -66,21 +66,10 @@ func TestLegacyAlertReceipts(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	legacy := func(id string) *httptest.ResponseRecorder {
-		return request(p.API, "POST", "/v1/mobile/alerts", fmt.Sprintf(`{"alertId":%q,"botId":"planner","interruptionLevel":"time-sensitive","title":"Now","body":"Check","ttlSeconds":600}`, id), p.push.token)
-	}
 	replay := func() {
 		t.Helper()
-		w := legacy("old")
-		var got Summary
-		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || !got.Replay || got.Accepted != 2 || got.Failed != 1 || len(got.Results) != 1 || got.Results[0].ID != "retained" {
-			t.Fatal(w.Body)
-		}
 		if s := p.start("old", "W", 600, 200); s.State != "legacy" || s.Accepted != 2 || s.Failed != 1 || s.PageID != "" {
 			t.Fatal(s)
-		}
-		if w := legacy("unknown"); w.Code != 503 || !strings.Contains(w.Body.String(), "dispatch_outcome_unknown") {
-			t.Fatal(w.Body)
 		}
 		p.start("unknown", "", 600, 503)
 	}
