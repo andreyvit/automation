@@ -13,7 +13,8 @@ title, body and cancellation reason safe for the lock screen.
 
 Every page starts with one Time Sensitive notification. TTL is 1–86400
 seconds, minimum 300 for E1 and E2. The earlier of TTL and the level limit
-ends retries. Reserve alarms for emergencies or explicit wake requests.
+ends retries. E1 and E2 can ring at any hour. Reserve them for emergencies
+or explicit requests to page Andrey.
 
 | Level | First alarm attempt | Further attempts | Limit from start |
 | --- | --- | --- | --- |
@@ -56,7 +57,11 @@ attempt’s status (200 or 202). A missing page returns 404 and invalid input re
 An active downgrade to an unused level returns 409 `active_page_cancel_first`. A stale cancel
 guard returns 409 `page_id_mismatch`.
 
-Before switching, let the old wake finish. Run the candidate with `-check`
+The iOS app still posts to `/v1/mobile/wake/ack` with its device token.
+It sends the attempt’s `pageId` as `wakeId` to stop retries. Both legacy
+sender tools and their send endpoints have been retired.
+
+For upgrades from a pre-pager server, let the old wake finish. Run the candidate with `-check`
 against the stopped service's database. If a legacy wake is active or unreadable,
 restart the previous binary immediately. The pager refuses to start in this case.
 An old notification already in transit can still sound.
