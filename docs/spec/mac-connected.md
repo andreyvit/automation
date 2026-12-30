@@ -22,7 +22,9 @@
 
 Check for duplicates first. Use the preferred Mac, falling back only before a write could have happened. If a connection drops after submission, reconcile before acting again. Verify the saved identity, list, title, due time and repeat. Report uncertainty instead of claiming success. See [Phone services](phone-services.md) for the complete request flow.
 
-**In progress.** Local code supports timed daily, weekly, monthly and yearly repeats with intervals. Weekly selections must include the first due weekday. End by date or count. Do not silently turn an unsupported repeat into a one-off. Deployment on both Macs remains unverified.
+**Repeat rules.** Set a timed daily, weekly, monthly or yearly repeat on creation. Choose an interval and optionally end by date or count. Weekly selections must include the first due weekday. Do not silently turn an unsupported repeat into a one-off.
+
+**Acrux live · Flame pending · 30 Dec 2026 · `aa46ab4`.** On Acrux, the live check created a weekly INBOX reminder, read it by ID, verified the UTC due time, weekday and two-occurrence limit, then deleted it by ID and confirmed it was gone. Acrux rejected `recurrenceRules` as an input field without creating a reminder. Developer ID signing on Acrux timed out after 30 seconds before transfer. Flame still runs the previous version without `recurrence`.
 
 ## MAC-25 · Keep shared skills discoverable
 

@@ -41,7 +41,9 @@ For example, if a person types while a voice request is running, its eventual re
 4. Read back the saved item by ID. Verify title, list, first due time and repeat rule. If a write timed out, reconcile by reading. A second write on either host could duplicate the task.
 5. Briefly confirm the verified time and repeat, or explain what failed or remains uncertain.
 
-**Current implementation · Mac §2441–84, 2671–85. Mobile §2276, 2764, 2852.** The shared Automation tool uses the Mac's Reminders permission. Keep host names in private configuration. Local repeat support covers daily, weekly, monthly and yearly intervals, selected weekdays for weekly rules and optional end conditions. Deployment to both Macs remains unverified.
+**Current implementation · Mac §2441–84, 2671–85. Mobile §2276, 2764, 2852.** The shared Automation tool uses the Mac's Reminders permission. Keep host names in private configuration. Repeat support covers daily, weekly, monthly and yearly intervals, selected weekdays for weekly rules and optional end conditions.
+
+**Acrux live · Flame pending · 30 Dec 2026 · `aa46ab4`.** The Mac tool on Acrux created a weekly INBOX reminder, read it by ID with the expected due time and repeat rule, deleted it by ID and confirmed it was gone. Signing timed out before deployment to Flame. The check did not cover the phone request flow. See [MAC-24](mac-connected.md#mac-24--avoid-duplicate-phone-reminders).
 
 ## PHN-4 · Open a link once, or check without opening
 
