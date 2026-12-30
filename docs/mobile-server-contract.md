@@ -554,7 +554,9 @@ On `204`, the server accepted the reply and the phone resumes polling. On `404`,
 
 ### Privacy and verification
 
-Automation Server keeps photo data in memory only. T3 and the model provider may retain explicitly requested images. The phone and server keep private diagnostics for 72 hours. The server filters speech on a best-effort basis. The [private on-device voice log](spec/phone-services.md#phn-8--diagnose-voice-failures-privately) preserves the text it receives, including spoken secrets and URLs. Neither collects raw audio or photo attachments for diagnostics.
+Automation Server keeps photo data in memory only. T3 and the model provider may retain explicitly requested images. The phone and server keep private diagnostics for 72 hours. The [private on-device voice log](spec/phone-services.md#phn-8--diagnose-voice-failures-privately) and the server preserve the text they receive, including spoken secrets and URLs. Neither collects raw audio or photo attachments for diagnostics.
+
+The server saves the transcript before dispatch so a 503 leaves the full text available. It saves reply text verbatim too. It excludes HTTP headers, voice headers, playback context, configured credentials and separate link or probe URLs as metadata. Files in `mobile-diagnostics/` (0700) have mode 0600 and expire 72 hours after request start, including across restarts.
 
 Swift tests use a stub HTTP transport and a fake photo source to check authenticated listing, detail retrieval without an active voice run. They do not verify a live iPhone round trip through PhotoKit, Skiros and Acrux. That check remains open.
 

@@ -68,21 +68,20 @@ func TestExpiryRestart(t *testing.T) {
 		return a
 	}
 	a := start()
-	a.record(receipt{Bot: "chief", MessageHash: "hash", Start: now}, "run", "submit", "hello "+a.bundle.JevKey+" password: sentinel")
+	a.record(receipt{Bot: "chief", MessageHash: "hash", Start: now}, "run", "submit", "hello")
 	files := func() []string { f, _ := filepath.Glob(filepath.Join(dir, "mobile-diagnostics", "*.json")); return f }
-	b, _ := os.ReadFile(files()[0])
-	if strings.Contains(string(b), "sentinel") || strings.Contains(string(b), a.bundle.JevKey) || !strings.Contains(string(b), "hello") {
-		t.Fatal("redaction")
-	}
 	now = now.Add(71 * time.Hour)
 	a = start()
+	if len(files()) != 1 {
+		t.Fatal("early expiry")
+	}
 	a.record(receipt{Bot: "chief", MessageHash: "hash", Start: now}, "run", "completed", "reply")
 	now = now.Add(time.Hour)
 	start()
 	if len(files()) != 1 {
 		t.Fatal("expiry")
 	}
-	b, _ = os.ReadFile(files()[0])
+	b, _ := os.ReadFile(files()[0])
 	if !strings.Contains(string(b), "reply") {
 		t.Fatal("wrong deletion")
 	}
@@ -90,6 +89,9 @@ func TestExpiryRestart(t *testing.T) {
 
 func TestURLProbe(t *testing.T) {
 	a := setup(t)
+	if err := a.Diagnostics(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
 	f := &fakeClient{}
 	a.client = f
 	a.Mint()
@@ -133,7 +135,12 @@ func TestURLProbe(t *testing.T) {
 			t.Fatal("status mismatch")
 		}
 	}
-	if strings.Contains(a.redact("try custom:private-value or tg://private-value"), "private-value") {
-		t.Fatal("URL in diagnostics")
+	files, err := os.ReadDir(a.dir)
+	if err != nil || len(files) != 1 {
+		t.Fatal("expected only the submission diagnostic", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(a.dir, files[0].Name()))
+	if err != nil || bytes.Contains(raw, []byte("demo://")) {
+		t.Fatal("unexpected probe URL or unreadable diagnostic", err)
 	}
 }

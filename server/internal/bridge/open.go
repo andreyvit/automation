@@ -36,6 +36,16 @@ var voiceHeader = regexp.MustCompile(`^\$mobile-voice-message ([0-9]{4}-[0-9]{2}
 
 // VoiceBody extracts the transcript for history and action checks only.
 func VoiceBody(text string) (string, bool) {
+	body, ok := VerbatimVoiceBody(text)
+	if ok {
+		body = strings.TrimSpace(body)
+	}
+	return body, ok
+}
+
+// VerbatimVoiceBody removes recognized voice headers and playback context
+// without trimming the transcript saved in private diagnostics.
+func VerbatimVoiceBody(text string) (string, bool) {
 	if m := voiceHeader.FindStringSubmatch(text); m != nil {
 		if t, err := time.Parse("2006-01-02T15:04", m[1]); err != nil || t.Year() == 0 {
 			return text, false
@@ -62,8 +72,7 @@ func transcript(original, body string) (string, bool) {
 			body = tail
 		}
 	}
-	body = strings.TrimSpace(body)
-	if body == "" {
+	if strings.TrimSpace(body) == "" {
 		return original, false
 	}
 	return body, true

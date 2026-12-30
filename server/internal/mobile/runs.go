@@ -122,7 +122,7 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if rec.Run == "" {
-		body, _ := bridge.VoiceBody(input.Text)
+		body, _ := bridge.VerbatimVoiceBody(input.Text)
 		a.record(rec, key, "submit", body)
 		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 		defer cancel()
