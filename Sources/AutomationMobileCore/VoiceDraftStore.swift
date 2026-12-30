@@ -22,26 +22,128 @@ public struct VoiceDraftStore: Sendable {
         try loadDraft(bot).text
     }
 
-    // Existing drafts are plain UTF-8. An invalid UTF-8 prefix keeps a question
-    // and its answer atomic and unambiguous even when the user dictates JSON.
-    func loadDraft(_ bot: BotProfile) throws -> (text: String, requestId: String?) {
+    struct Snapshot: Codable {
+        var text = ""
+        var requestId: String?
+        var outbox: [VoiceOutboxItem] = []
+    }
+
+    // Engine replacement can briefly leave two writers. Serialize read/modify/write
+    // across instances, and reject writes based on a superseded snapshot.
+    private static let lock = NSLock()
+    private static let writers = NSMapTable<NSURL, Versions>.strongToWeakObjects()
+    private final class Versions: @unchecked Sendable {
+        // Access only under VoiceDraftStore.lock.
+        var retired = Set<URL>()
+        var seen: [URL: SHA256.Digest] = [:]
+    }
+    private let versions = Versions()
+
+    private enum Failure: Error { case staleSnapshot, conflictingSend }
+
+    private func read(_ target: URL) throws -> (Snapshot, SHA256.Digest) {
         let data: Data
-        do { data = try Data(contentsOf: file(bot)) }
-        catch CocoaError.fileReadNoSuchFile { return ("", nil) }
-        if data.first != 0xff {
+        do { data = try Data(contentsOf: target) }
+        catch CocoaError.fileReadNoSuchFile { return (Snapshot(), SHA256.hash(data: Data())) }
+        let snapshot: Snapshot
+        // Both markers are invalid UTF-8, so dictated JSON stays plain text.
+        switch data.first {
+        case 0xfe:
+            snapshot = try JSONDecoder().decode(Snapshot.self, from: data.dropFirst())
+            guard Set(snapshot.outbox.map(\.messageId)).count == snapshot.outbox.count,
+                  Set(snapshot.outbox.map(\.commandId)).count == snapshot.outbox.count
+            else { throw CocoaError(.fileReadCorruptFile) }
+        case 0xff:
+            let answer = try JSONDecoder().decode(BotQuestion.self, from: data.dropFirst())
+            snapshot = Snapshot(text: answer.text, requestId: answer.requestId)
+        default:
             guard let text = String(data: data, encoding: .utf8) else { throw CocoaError(.fileReadCorruptFile) }
-            return (text, nil)
+            snapshot = Snapshot(text: text)
         }
-        let answer = try JSONDecoder().decode(BotQuestion.self, from: data.dropFirst())
-        return (answer.text, answer.requestId)
+        return (snapshot, SHA256.hash(data: data))
+    }
+
+    /// Engine startup takes over writing from the previous engine. Read-only
+    /// callers use loadDraft/loadOutbox so inspection cannot retire a writer.
+    func loadSnapshot(_ bot: BotProfile) throws -> Snapshot {
+        try readSnapshot(bot, takeOwnership: true)
+    }
+
+    private func readSnapshot(_ bot: BotProfile, takeOwnership: Bool = false) throws -> Snapshot {
+        try Self.lock.withLock {
+            let target = try file(bot)
+            let (snapshot, version) = try read(target)
+            if takeOwnership {
+                guard !versions.retired.contains(target) else { throw Failure.staleSnapshot }
+                if let previous = Self.writers.object(forKey: target as NSURL), previous !== versions {
+                    previous.retired.insert(target)
+                }
+                Self.writers.setObject(versions, forKey: target as NSURL)
+            }
+            versions.seen[target] = version
+            return snapshot
+        }
+    }
+
+    func loadDraft(_ bot: BotProfile) throws -> (text: String, requestId: String?) {
+        let snapshot = try readSnapshot(bot)
+        return (snapshot.text, snapshot.requestId)
+    }
+
+    func loadOutbox(_ bot: BotProfile) throws -> [VoiceOutboxItem] {
+        try readSnapshot(bot).outbox
     }
 
     func save(_ text: String, for bot: BotProfile, requestId: String? = nil) throws {
-        let target = try file(bot)
-        if text.isEmpty {
+        try update(bot) { snapshot in
+            snapshot.text = text
+            snapshot.requestId = text.isEmpty ? nil : requestId
+        }
+    }
+
+    func saveOutbox(_ items: [VoiceOutboxItem], for bot: BotProfile, clearingDraft: Bool = false) throws {
+        try update(bot) { snapshot in
+            var commands = [String: VoiceOutboxItem](), messages = Set<String>()
+            for item in items {
+                guard commands.updateValue(item, forKey: item.commandId) == nil, messages.insert(item.messageId).inserted
+                else { throw Failure.conflictingSend }
+            }
+            for saved in snapshot.outbox {
+                if let item = commands[saved.commandId] {
+                    guard item.sameSubmission(as: saved) else { throw Failure.conflictingSend }
+                } else if messages.contains(saved.messageId) {
+                    throw Failure.conflictingSend
+                }
+            }
+            snapshot.outbox = items
+            if clearingDraft {
+                snapshot.text = ""
+                snapshot.requestId = nil
+            }
+        }
+    }
+
+    private func update(_ bot: BotProfile, change: (inout Snapshot) throws -> Void) throws {
+        try Self.lock.withLock {
+            let target = try file(bot)
+            guard !versions.retired.contains(target) else { throw Failure.staleSnapshot }
+            if let owner = Self.writers.object(forKey: target as NSURL), owner !== versions {
+                throw Failure.staleSnapshot
+            }
+            let (current, version) = try read(target)
+            var snapshot = current
+            if let seen = versions.seen[target], seen != version { throw Failure.staleSnapshot }
+            try change(&snapshot)
+            let data = try write(snapshot, to: target)
+            versions.seen[target] = SHA256.hash(data: data)
+        }
+    }
+
+    private func write(_ snapshot: Snapshot, to target: URL) throws -> Data {
+        if snapshot.text.isEmpty && snapshot.outbox.isEmpty {
             do { try FileManager.default.removeItem(at: target) }
             catch CocoaError.fileNoSuchFile {}
-            return
+            return Data()
         }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
@@ -49,9 +151,8 @@ public struct VoiceDraftStore: Sendable {
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try folder.setResourceValues(values)
-        let data = try requestId.map {
-            try Data([0xff]) + JSONEncoder().encode(BotQuestion(requestId: $0, text: text))
-        } ?? Data(text.utf8)
+        let data = try Data([0xfe]) + JSONEncoder().encode(snapshot)
         try data.write(to: target, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        return data
     }
 }
