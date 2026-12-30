@@ -5,111 +5,46 @@ enum EventKitDateParsing {
     struct ParsedInput: Equatable, Sendable {
         var date: Date
         var isDateOnly: Bool
+        /// Fixed offset from the input, or nil for local dates and times.
+        var timeZone: TimeZone?
         var components: DateComponents
     }
 
     static let defaultReadWindowDays = 14
 
-    private static let dateOnlyRegex = try! NSRegularExpression(pattern: #"^(\d{4})-(\d{2})-(\d{2})$"#)
-    private static let localDateTimeRegex = try! NSRegularExpression(
-        pattern: #"^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?(?:\.(\d{1,6}))?$"#
-    )
-    private static let tzDateTimeRegex = try! NSRegularExpression(
-        pattern: #"^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?(?:\.(\d{1,6}))?(Z|[+-]\d{2}:?\d{2})$"#,
-        options: [.caseInsensitive]
-    )
-    private static let dateOnlyWithTzRegex = try! NSRegularExpression(
-        pattern: #"^(\d{4})-(\d{2})-(\d{2})(Z|[+-]\d{2}:?\d{2})$"#,
+    private static let dateTimeRegex = try! NSRegularExpression(
+        pattern: #"^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?(?:\.(\d{1,6}))?)?(Z|[+-]\d{2}:?\d{2})?$"#,
         options: [.caseInsensitive]
     )
 
-    /// Parses date-only (`YYYY-MM-DD`), local datetime (`YYYY-MM-DD HH:mm[:ss]`), or ISO 8601 with offset/`Z`.
-    /// Rejects out-of-range calendar dates (e.g. `2025-02-30`).
+    /// Keep wall-clock components in the supplied offset so recurring weekdays stay local to the caller.
     static func parse(_ raw: String, timeZone: TimeZone = .current) -> ParsedInput? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let fullRange = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let match = dateTimeRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let year = intGroup(match, 1, in: text),
+              let month = intGroup(match, 2, in: text),
+              let day = intGroup(match, 3, in: text) else { return nil }
 
+        var offset: TimeZone?
+        if let zone = stringGroup(match, 8, in: text) {
+            guard let parsed = parseTimeZoneOffset(zone) else { return nil }
+            offset = parsed
+        }
         var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = timeZone
+        calendar.timeZone = offset ?? timeZone
+        let hour = intGroup(match, 4, in: text)
+        let minute = intGroup(match, 5, in: text)
+        let second = intGroup(match, 6, in: text) ?? 0
+        let fraction = stringGroup(match, 7, in: text)
+        let nanoseconds = fraction.flatMap { Int($0.padding(toLength: 9, withPad: "0", startingAt: 0)) }
+        guard let whole = exactDate(year: year, month: month, day: day, hour: hour ?? 0,
+                                    minute: minute ?? 0, second: second, calendar: calendar) else { return nil }
 
-        if let m = dateOnlyRegex.firstMatch(in: trimmed, range: fullRange),
-           let y = intGroup(m, 1, in: trimmed),
-           let mo = intGroup(m, 2, in: trimmed),
-           let d = intGroup(m, 3, in: trimmed)
-        {
-            guard let date = exactDate(year: y, month: mo, day: d, hour: 0, minute: 0, second: 0, calendar: calendar) else {
-                return nil
-            }
-            var comps = DateComponents()
-            comps.calendar = calendar
-            comps.timeZone = timeZone
-            comps.year = y
-            comps.month = mo
-            comps.day = d
-            return ParsedInput(date: date, isDateOnly: true, components: comps)
-        }
-
-        if let m = localDateTimeRegex.firstMatch(in: trimmed, range: fullRange),
-           let y = intGroup(m, 1, in: trimmed),
-           let mo = intGroup(m, 2, in: trimmed),
-           let d = intGroup(m, 3, in: trimmed),
-           let h = intGroup(m, 4, in: trimmed),
-           let mi = intGroup(m, 5, in: trimmed)
-        {
-            let s = intGroup(m, 6, in: trimmed) ?? 0
-            guard let date = exactDate(year: y, month: mo, day: d, hour: h, minute: mi, second: s, calendar: calendar) else {
-                return nil
-            }
-            var comps = DateComponents()
-            comps.calendar = calendar
-            comps.timeZone = timeZone
-            comps.year = y
-            comps.month = mo
-            comps.day = d
-            comps.hour = h
-            comps.minute = mi
-            comps.second = s
-            return ParsedInput(date: date, isDateOnly: false, components: comps)
-        }
-
-        if let m = dateOnlyWithTzRegex.firstMatch(in: trimmed, range: fullRange),
-           let y = intGroup(m, 1, in: trimmed),
-           let mo = intGroup(m, 2, in: trimmed),
-           let d = intGroup(m, 3, in: trimmed),
-           let tzStr = stringGroup(m, 4, in: trimmed),
-           let parsedTZ = parseTimeZoneOffset(tzStr)
-        {
-            var tzCal = Calendar(identifier: .gregorian)
-            tzCal.timeZone = parsedTZ
-            guard let date = exactDate(year: y, month: mo, day: d, hour: 0, minute: 0, second: 0, calendar: tzCal) else {
-                return nil
-            }
-            let localComps = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
-            return ParsedInput(date: date, isDateOnly: true, components: localComps)
-        }
-
-        if let m = tzDateTimeRegex.firstMatch(in: trimmed, range: fullRange),
-           let y = intGroup(m, 1, in: trimmed),
-           let mo = intGroup(m, 2, in: trimmed),
-           let d = intGroup(m, 3, in: trimmed),
-           let h = intGroup(m, 4, in: trimmed),
-           let mi = intGroup(m, 5, in: trimmed),
-           let tzStr = stringGroup(m, 8, in: trimmed),
-           let parsedTZ = parseTimeZoneOffset(tzStr)
-        {
-            let s = intGroup(m, 6, in: trimmed) ?? 0
-            var tzCal = Calendar(identifier: .gregorian)
-            tzCal.timeZone = parsedTZ
-            guard let date = exactDate(year: y, month: mo, day: d, hour: h, minute: mi, second: s, calendar: tzCal) else {
-                return nil
-            }
-            var localComps = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
-            localComps.timeZone = timeZone
-            return ParsedInput(date: date, isDateOnly: false, components: localComps)
-        }
-
-        return nil
+        let components = DateComponents(calendar: calendar, timeZone: calendar.timeZone,
+            year: year, month: month, day: day, hour: hour, minute: minute,
+            second: hour == nil ? nil : second, nanosecond: nanoseconds)
+        let date = whole.addingTimeInterval(Double(nanoseconds ?? 0) / 1_000_000_000)
+        return ParsedInput(date: date, isDateOnly: hour == nil, timeZone: offset, components: components)
     }
 
     static func formatWallClock(_ date: Date, timeZone: TimeZone = .current, dateOnly: Bool = false) -> String {

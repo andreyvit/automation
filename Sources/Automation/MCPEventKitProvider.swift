@@ -19,9 +19,10 @@ final class MCPEventKitProvider: MCPToolProvider, @unchecked Sendable {
     let tools: [MCPToolDefinition] = [
         MCPToolDefinition(
             name: "reminders_tasks",
-            description: "Manages reminder tasks. Supports reading, creating, updating, and deleting reminders with tags and subtasks.",
+            description: "Reads, creates, updates and deletes reminders with tags and subtasks. Timed reminders include dueDateISO in UTC. If recurrenceRules is absent, the reminder is a one-off.",
             inputSchema: [
                 "type": "object",
+                "additionalProperties": false,
                 "properties": [
                     "action": [
                         "type": "string",
@@ -30,7 +31,18 @@ final class MCPEventKitProvider: MCPToolProvider, @unchecked Sendable {
                     ],
                     "id": ["type": "string", "description": "Unique identifier of the reminder (required for update/delete; optional for read)."],
                     "title": ["type": "string", "description": "Title of the reminder (required for create)."],
-                    "dueDate": ["type": "string", "description": "Due date in YYYY-MM-DD, YYYY-MM-DD HH:mm:ss, or ISO 8601 format."],
+                    "recurrence": [
+                        "type": ["object", "null"], "description": "Create only. Requires a timed dueDate. Omit or pass null for no rule.",
+                        "additionalProperties": false, "required": ["frequency"],
+                        "properties": [
+                            "frequency": ["type": "string", "enum": ["daily", "weekly", "monthly", "yearly"]],
+                            "interval": ["type": "integer", "minimum": 1],
+                            "daysOfWeek": ["type": "array", "description": "Weekly only. Sunday=1 ... Saturday=7. Include first due weekday.", "items": ["type": "integer", "minimum": 1, "maximum": 7]],
+                            "occurrenceCount": ["type": "integer", "minimum": 1],
+                            "endDate": ["type": "string", "description": "Inclusive end timestamp with an explicit time. Date-only values are invalid. Omit occurrenceCount when using endDate."],
+                        ],
+                    ],
+                    "dueDate": ["type": "string", "description": "YYYY-MM-DD, YYYY-MM-DD HH:mm:ss, or ISO 8601. Recurring reminders require a time. Weekly days use the supplied offset or local time."],
                     "note": ["type": "string", "description": "Additional notes for the reminder."],
                     "url": ["type": "string", "description": "URL to associate with the reminder."],
                     "completed": ["type": "boolean", "description": "Completion status of the reminder (for update)."],
@@ -44,7 +56,7 @@ final class MCPEventKitProvider: MCPToolProvider, @unchecked Sendable {
                         "enum": ["today", "tomorrow", "this-week", "overdue", "no-date"],
                         "description": "Filter by due date range (for read).",
                     ],
-                    "startDate": ["type": "string", "description": "Window lower bound (read) or start date (update)."],
+                    "startDate": ["type": "string", "description": "Window lower bound (read) or start date (one-off update). Recurring reminders start at dueDate."],
                     "endDate": ["type": "string", "description": "Window upper bound for read."],
                     "filterPriority": [
                         "type": "string",
@@ -213,8 +225,9 @@ final class MCPEventKitProvider: MCPToolProvider, @unchecked Sendable {
                 try await ensureRemindersAuthorized()
                 return try await runOnQueue { try self.handleRemindersLists(arguments) }
             case "reminders_tasks":
+                let action = try Self.validateReminderArguments(arguments)
                 try await ensureRemindersAuthorized()
-                return try await handleRemindersTasks(arguments)
+                return try await handleRemindersTasks(action, arguments)
             case "reminders_subtasks":
                 try await ensureRemindersAuthorized()
                 return try await runOnQueue { try self.handleRemindersSubtasks(arguments) }
@@ -539,12 +552,47 @@ final class MCPEventKitProvider: MCPToolProvider, @unchecked Sendable {
 
     // MARK: - reminders_tasks
 
-    private func handleRemindersTasks(_ args: [String: JSONValue]) async throws -> MCPToolResult {
-        guard let action = args["action"]?.stringValue else {
-            throw err("Missing required field: action")
+    enum ReminderAction: String {
+        case read, create, update, delete
+    }
+
+    static func validateReminderArguments(_ args: [String: JSONValue]) throws -> ReminderAction {
+        guard let raw = args["action"]?.stringValue else { throw Self.reminderError("Missing required field: action") }
+        guard let action = ReminderAction(rawValue: raw) else {
+            throw Self.reminderError("Unsupported reminders_tasks action: '\(raw)'")
         }
+        let writable: Set<String> = ["title", "note", "url", "dueDate", "priority", "targetList", "tags"]
+        let allowed: Set<String>
         switch action {
-        case "read":
+        case .read:
+            allowed = ["id", "filterList", "showCompleted", "search", "dueWithin", "startDate", "endDate",
+                       "filterPriority", "filterRecurring", "filterLocationBased", "filterTags"]
+        case .create:
+            allowed = writable.union(["recurrence", "subtasks"])
+        case .update:
+            if let recurrence = args["recurrence"], !recurrence.isNull {
+                throw Self.reminderError("Updating recurrence rules is not supported on existing reminders; do not create a duplicate reminder without deleting the original first.")
+            }
+            allowed = writable.union(["id", "completed", "startDate", "addTags", "removeTags"])
+        case .delete:
+            allowed = ["id"]
+        }
+        var unexpected = Set(args.keys).subtracting(allowed)
+        unexpected.remove("action")
+        if args["recurrence"] == .null { unexpected.remove("recurrence") }
+        if !unexpected.isEmpty {
+            throw Self.reminderError("Unsupported reminders_tasks \(raw) field(s): \(unexpected.sorted().joined(separator: ", ")).")
+        }
+        return action
+    }
+
+    private static func reminderError(_ message: String) -> NSError {
+        NSError(domain: "Automation.Reminders", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    private func handleRemindersTasks(_ action: ReminderAction, _ args: [String: JSONValue]) async throws -> MCPToolResult {
+        switch action {
+        case .read:
             if let id = args["id"]?.stringValue, !id.isEmpty {
                 return try await runOnQueue {
                     guard let reminder = self.findReminder(id: id) else {
@@ -582,7 +630,7 @@ final class MCPEventKitProvider: MCPToolProvider, @unchecked Sendable {
             )
             return structuredResult("Read reminders.", records: filtered.map(mapReminder))
 
-        case "create":
+        case .create:
             return try await runOnQueue {
                 guard let title = args["title"]?.stringValue, !title.isEmpty else {
                     throw self.err("Missing required field: title")
@@ -601,9 +649,7 @@ final class MCPEventKitProvider: MCPToolProvider, @unchecked Sendable {
                 }
                 if let notes, !notes.isEmpty { reminder.notes = notes }
                 if let urlStr = args["url"]?.stringValue { reminder.url = try self.parseURL(urlStr) }
-                if let dueStr = args["dueDate"]?.stringValue {
-                    reminder.dueDateComponents = try self.parseReminderComponents(dueStr)
-                }
+                try self.setInitialSchedule(args, on: reminder)
                 if let priority = args["priority"]?.intValue {
                     reminder.priority = priority
                 }
@@ -613,7 +659,7 @@ final class MCPEventKitProvider: MCPToolProvider, @unchecked Sendable {
                 return self.structuredResult("Created reminder.", records: [self.mapReminder(saved)])
             }
 
-        case "update":
+        case .update:
             return try await runOnQueue {
                 guard let id = args["id"]?.stringValue, !id.isEmpty else {
                     throw self.err("Missing required field: id")
@@ -621,53 +667,13 @@ final class MCPEventKitProvider: MCPToolProvider, @unchecked Sendable {
                 guard let reminder = self.findReminder(id: id) else {
                     throw self.err("Reminder '\(id)' not found.")
                 }
-                if let title = args["title"]?.stringValue { reminder.title = title }
-                if let targetList = args["targetList"]?.stringValue {
-                    reminder.calendar = try self.resolveCalendar(named: targetList, for: .reminder)
-                }
-                let newNote = args["note"]?.stringValue
-                let tags = args["tags"]?.arrayValue?.compactMap(\.stringValue)
-                let addTags = args["addTags"]?.arrayValue?.compactMap(\.stringValue)
-                let removeTags = args["removeTags"]?.arrayValue?.compactMap(\.stringValue)
-                let shouldRebuildNotes = newNote != nil || tags != nil ||
-                    !(addTags?.isEmpty ?? true) || !(removeTags?.isEmpty ?? true)
-                if shouldRebuildNotes {
-                    let rebuilt = ReminderNotesFormat.rebuildNotesForUpdate(
-                        currentNotes: reminder.notes,
-                        newNote: newNote,
-                        tags: tags,
-                        addTags: addTags,
-                        removeTags: removeTags
-                    )
-                    reminder.notes = rebuilt.isEmpty ? nil : rebuilt
-                }
-                if let urlValue = args["url"] {
-                    if urlValue.isNull {
-                        reminder.url = nil
-                    } else if let urlStr = urlValue.stringValue {
-                        reminder.url = try self.parseURL(urlStr)
-                    }
-                }
-                if let completed = args["completed"]?.boolValue {
-                    reminder.isCompleted = completed
-                    reminder.completionDate = completed ? Date() : nil
-                }
-                if let dueStr = args["dueDate"]?.stringValue {
-                    reminder.dueDateComponents = dueStr.isEmpty ? nil : try self.parseReminderComponents(dueStr)
-                }
-                if let startStr = args["startDate"]?.stringValue {
-                    reminder.startDateComponents = startStr.isEmpty ? nil : try self.parseReminderComponents(startStr)
-                }
-                if let priority = args["priority"]?.intValue {
-                    reminder.priority = priority
-                }
-
+                try self.applyReminderUpdate(args, to: reminder)
                 try self.store.save(reminder, commit: true)
                 let saved = self.findReminder(id: reminder.calendarItemIdentifier) ?? reminder
                 return self.structuredResult("Updated reminder.", records: [self.mapReminder(saved)])
             }
 
-        case "delete":
+        case .delete:
             return try await runOnQueue {
                 guard let id = args["id"]?.stringValue, !id.isEmpty else {
                     throw self.err("Missing required field: id")
@@ -678,9 +684,76 @@ final class MCPEventKitProvider: MCPToolProvider, @unchecked Sendable {
                 try self.store.remove(reminder, commit: true)
                 return self.structuredResult("Deleted reminder.", records: [["id": .string(id)]])
             }
+        }
+    }
 
-        default:
-            throw err("Unsupported reminders_tasks action: '\(action)'")
+    func setInitialSchedule(_ args: [String: JSONValue], on reminder: EKReminder) throws {
+        let due = try args["dueDate"]?.stringValue.map(parseReminderDate)
+        if let recurrence = args["recurrence"], !recurrence.isNull {
+            let rule = try ReminderRepeat.makeRule(recurrence, due: due)
+            reminder.dueDateComponents = due?.components
+            reminder.startDateComponents = due?.components
+            reminder.addRecurrenceRule(rule)
+        } else {
+            reminder.dueDateComponents = due?.components
+        }
+    }
+
+    func applyReminderUpdate(_ args: [String: JSONValue], to reminder: EKReminder) throws {
+        if args["dueDate"] != nil || args["startDate"] != nil {
+            let due = args["dueDate"]?.stringValue
+            let parsed = try due.flatMap { $0.isEmpty ? nil : try parseReminderDate($0) }
+            if let rules = reminder.recurrenceRules, !rules.isEmpty {
+                guard args["startDate"] == nil else {
+                    throw err("Recurring reminders start at dueDate. Omit startDate and reschedule with dueDate.")
+                }
+                let components = try ReminderRepeat.rescheduledComponents(parsed, rules: rules)
+                // EventKit ignores a zone change while the start is date-only. Set both times first,
+                // then copy the normalized due components back after EventKit applies the new zone.
+                reminder.startDateComponents = components
+                reminder.dueDateComponents = components
+                reminder.timeZone = components.timeZone
+                reminder.startDateComponents = reminder.dueDateComponents
+            } else {
+                if let start = args["startDate"]?.stringValue {
+                    reminder.startDateComponents = start.isEmpty ? nil : try parseReminderDate(start).components
+                }
+                if due != nil { reminder.dueDateComponents = parsed?.components }
+            }
+        }
+        if let title = args["title"]?.stringValue { reminder.title = title }
+        if let targetList = args["targetList"]?.stringValue {
+            reminder.calendar = try self.resolveCalendar(named: targetList, for: .reminder)
+        }
+        let newNote = args["note"]?.stringValue
+        let tags = args["tags"]?.arrayValue?.compactMap(\.stringValue)
+        let addTags = args["addTags"]?.arrayValue?.compactMap(\.stringValue)
+        let removeTags = args["removeTags"]?.arrayValue?.compactMap(\.stringValue)
+        let shouldRebuildNotes = newNote != nil || tags != nil ||
+            !(addTags?.isEmpty ?? true) || !(removeTags?.isEmpty ?? true)
+        if shouldRebuildNotes {
+            let rebuilt = ReminderNotesFormat.rebuildNotesForUpdate(
+                currentNotes: reminder.notes,
+                newNote: newNote,
+                tags: tags,
+                addTags: addTags,
+                removeTags: removeTags
+            )
+            reminder.notes = rebuilt.isEmpty ? nil : rebuilt
+        }
+        if let urlValue = args["url"] {
+            if urlValue.isNull {
+                reminder.url = nil
+            } else if let urlStr = urlValue.stringValue {
+                reminder.url = try self.parseURL(urlStr)
+            }
+        }
+        if let completed = args["completed"]?.boolValue {
+            reminder.isCompleted = completed
+            reminder.completionDate = completed ? Date() : nil
+        }
+        if let priority = args["priority"]?.intValue {
+            reminder.priority = priority
         }
     }
 
@@ -957,11 +1030,11 @@ final class MCPEventKitProvider: MCPToolProvider, @unchecked Sendable {
         }
     }
 
-    private func parseReminderComponents(_ raw: String) throws -> DateComponents {
+    private func parseReminderDate(_ raw: String) throws -> EventKitDateParsing.ParsedInput {
         guard let parsed = EventKitDateParsing.parse(raw) else {
             throw err("Invalid reminder date: '\(raw)'. Use YYYY-MM-DD, YYYY-MM-DD HH:mm:ss, or ISO 8601.")
         }
-        return parsed.components
+        return parsed
     }
 
     // MARK: - Mapping to wire JSON
@@ -1045,7 +1118,7 @@ final class MCPEventKitProvider: MCPToolProvider, @unchecked Sendable {
         return .object(obj)
     }
 
-    private func mapReminder(_ reminder: EKReminder) -> JSONValue {
+    func mapReminder(_ reminder: EKReminder) -> JSONValue {
         var obj: [String: JSONValue] = [
             "id": .string(reminder.calendarItemIdentifier),
             "title": .string(reminder.title ?? ""),
@@ -1056,8 +1129,11 @@ final class MCPEventKitProvider: MCPToolProvider, @unchecked Sendable {
         if let ext = reminder.calendarItemExternalIdentifier { obj["externalId"] = .string(ext) }
         if let notes = reminder.notes, !notes.isEmpty { obj["notes"] = .string(notes) }
         if let url = reminder.url?.absoluteString { obj["url"] = .string(url) }
-        if let due = EventKitDateParsing.formatDateComponents(reminder.dueDateComponents) {
+        if let components = reminder.dueDateComponents, let due = EventKitDateParsing.formatDateComponents(components) {
             obj["dueDate"] = .string(due)
+            if components.hour != nil, components.minute != nil, let date = Calendar.current.date(from: components) {
+                obj["dueDateISO"] = .string(EventKitDateParsing.formatUTCISO8601(date))
+            }
         }
         if let start = EventKitDateParsing.formatDateComponents(reminder.startDateComponents) {
             obj["startDate"] = .string(start)
