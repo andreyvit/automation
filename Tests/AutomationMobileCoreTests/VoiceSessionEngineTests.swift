@@ -426,7 +426,7 @@ private final class FakeScribeFactory: ScribeSessionFactory, @unchecked Sendable
     }
 }
 
-private actor FakeT3Transport: T3VoiceTransport, BotLiveHistorySource, BotQuestionTransport {
+private actor FakeT3Transport: T3VoiceTransport, RoutedVoiceTransport, BotLiveHistorySource, BotQuestionTransport {
     private(set) var answers: [String] = []
     var stale = false
     func closeQuestion() { stale = true }
@@ -588,6 +588,19 @@ private actor FakeT3Transport: T3VoiceTransport, BotLiveHistorySource, BotQuesti
         if shouldFailSync {
             throw T3WebSocketError.rpcFailed("Sync failed")
         }
+    }
+
+    var voiceFailure: (any Error)?
+    func failVoice(_ error: (any Error)?) { voiceFailure = error }
+
+    func dispatchVoice(_ item: VoiceOutboxItem, threadId: String) async throws -> T3DispatchResult {
+        if let voiceFailure {
+            attemptedDispatches.append(DispatchedMessage(threadId: threadId, text: item.wrappedText,
+                                                        commandId: item.commandId, messageId: item.messageId))
+            throw voiceFailure
+        }
+        return try await dispatchUserMessage(threadId: threadId, text: item.wrappedText,
+                                             commandId: item.commandId, messageId: item.messageId)
     }
 
     func dispatchUserMessage(
@@ -1854,6 +1867,321 @@ final class VoiceSessionEngineTests: XCTestCase {
         XCTAssertEqual(try store.load(bot), "")
         await restarted.engine.shutdown()
         await h.engine.shutdown()
+    }
+
+    private func voiceStore() -> VoiceDraftStore {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        return VoiceDraftStore(directory: folder, server: "test", installation: "one")
+    }
+
+    private func dictate(_ text: String, _ h: EngineHarness) async throws {
+        let input = try XCTUnwrap(h.scribeFactory.latestSession)
+        await input.emit(.partial(text))
+        await h.clock.waitUntil { await h.engine.currentState().liveDraftText == text }
+    }
+
+    private func voiceHTTP(_ status: Int, _ clock: FakeVoiceClock, rejected: Bool = false,
+                           after: Int? = nil) -> MessageHTTPFailure {
+        let response = HTTPURLResponse(url: URL(string: "https://example.test")!, statusCode: status,
+            httpVersion: nil, headerFields: after.map { ["Retry-After": String($0)] })!
+        return MessageHTTPFailure(response, data: rejected ? Data(#"{"error":{"code":"dispatch_rejected"}}"#.utf8) : Data(),
+                                  now: clock.now)
+    }
+
+    func testVoiceOutboxStopBackgroundAndRelaunchKeepExactSubmission() async throws {
+        let bot = EngineHarness.chiefBot
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = VoiceDraftStore(directory: folder, server: "test", installation: "one")
+        let h = await EngineHarness.make(draftStore: store)
+        await h.engine.tapOrb()
+        let text = Array(repeating: "café", count: 5297).joined(separator: " ")
+        try await dictate(text, h)
+        let stale = await h.engine.exportPreservedBotStates()
+        await h.transport.setSuspendDispatch(true)
+        await h.transport.setShouldFailDispatch(true)
+        await h.engine.tapOrb()
+        await h.clock.waitUntil { await h.transport.isDispatchSuspended }
+        let item = try XCTUnwrap(store.loadOutbox(bot).first)
+        XCTAssertEqual(item.text, text)
+        XCTAssertEqual(try store.load(bot), "")
+        try await dictate("New thought", h)
+        await h.engine.stopSession()
+        let quiet = h.recorder.snapshot()
+        await h.engine.setForeground(false)
+        await h.transport.releaseSuspendedDispatch()
+        await h.clock.waitUntil { await !h.engine.currentState().sendingVoice }
+        await h.transport.failVoice(URLError(.networkConnectionLost))
+        await h.engine.setForeground(true)
+        await h.clock.waitUntil { await h.transport.attemptedDispatches.count == 2 }
+        XCTAssertEqual(h.recorder.snapshot(), quiet)
+        await h.engine.shutdown()
+        let restartedStore = VoiceDraftStore(directory: folder, server: "test", installation: "one")
+        let reopened = await EngineHarness.make(draftStore: restartedStore)
+        await reopened.engine.restorePreservedBotStates(stale)
+        await reopened.clock.waitUntil { await reopened.engine.currentState().acceptedVoiceIDs.contains(item.messageId) }
+        let sent = await reopened.transport.dispatched
+        let attempts = await h.transport.attemptedDispatches
+        XCTAssertEqual(attempts, sent + sent)
+        XCTAssertTrue(sent.first?.text.utf8.elementsEqual(item.wrappedText.utf8) == true)
+        XCTAssertEqual(sent.first?.commandId, item.commandId)
+        XCTAssertEqual(sent.first?.messageId, item.messageId)
+        XCTAssertEqual(try store.load(bot), "New thought")
+        XCTAssertTrue(try store.loadOutbox(bot).isEmpty)
+        let state = await reopened.engine.currentState()
+        XCTAssertEqual(state.liveDraftText, "New thought")
+        XCTAssertEqual(state.phase, .idle)
+        XCTAssertTrue(reopened.recorder.snapshot().isEmpty)
+        await reopened.engine.shutdown()
+    }
+
+    func testVoiceOutboxStopPauseDisconnectAndSwitchDuringFinalCommit() async throws {
+        for action in ["stop", "pause", "disconnect", "switch"] {
+            let store = voiceStore()
+            let h = await EngineHarness.make(draftStore: store)
+            await h.engine.tapOrb()
+            await h.transport.failVoice(voiceHTTP(503, h.clock))
+            let input = try XCTUnwrap(h.scribeFactory.latestSession)
+            await input.setEmitCommitAutomatically(false)
+            try await dictate("Final words", h)
+            let send = Task { await h.engine.tapOrb() }
+            await h.clock.waitUntil { await input.commitCount == 1 }
+            switch action {
+            case "stop": await h.engine.stopSession()
+            case "pause": await h.engine.longPressOrb()
+            case "disconnect": await h.engine.handleAudioRouteDisconnected()
+            default: await h.engine.selectBot(id: EngineHarness.helperBot.id)
+            }
+            await send.value
+            await h.clock.waitUntil { await h.transport.attemptedDispatches.count == 1 }
+            XCTAssertEqual(try store.loadOutbox(EngineHarness.chiefBot).map(\.text), ["Final words"], action)
+            XCTAssertEqual(try store.load(EngineHarness.chiefBot), "")
+            await h.engine.shutdown()
+        }
+    }
+
+    func testVoiceOutboxTwoIdenticalSendsAndLateEventPreserveNextDraft() async throws {
+        let store = voiceStore(), bot = EngineHarness.chiefBot
+        let h = await EngineHarness.make(draftStore: store)
+        await h.engine.tapOrb()
+        await h.transport.setSuspendDispatch(true)
+        try await dictate("yes", h)
+        await h.engine.tapOrb()
+        await h.clock.waitUntil { await h.transport.isDispatchSuspended }
+        try await dictate("yes", h)
+        await h.engine.tapOrb()
+        try await dictate("next", h)
+        let queue = try store.loadOutbox(bot)
+        XCTAssertEqual(queue.map(\.text), ["yes", "yes"])
+        XCTAssertEqual(Set(queue.map(\.commandId)).count, 2)
+        let first = try XCTUnwrap(queue.first)
+        await h.transport.emit(.working(threadId: bot.threadId, runId: "real", userMessageId: first.messageId))
+        await h.clock.waitUntil { await h.engine.currentState().pendingVoiceIDs.count == 1 }
+        XCTAssertEqual(try store.loadOutbox(bot), Array(queue.dropFirst()))
+        await h.transport.setShouldFailDispatch(true)
+        await h.transport.setSuspendDispatch(false)
+        await h.transport.releaseSuspendedDispatch()
+        await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 2) }
+        await h.transport.setShouldFailDispatch(false)
+        await h.transport.emit(.reconnected)
+        await h.clock.waitUntil { await h.engine.currentState().pendingVoiceIDs.isEmpty }
+        let attempts = await h.transport.attemptedDispatches
+        XCTAssertEqual(attempts.map(\.messageId), queue.map(\.messageId) + [try XCTUnwrap(queue.last).messageId])
+        XCTAssertEqual(try store.load(bot), "next")
+        let ui = await h.engine.currentState()
+        XCTAssertEqual(ui.currentSessionTurns.map(\.id), queue.map(\.messageId))
+        await h.engine.shutdown()
+    }
+
+    func testVoiceOutboxRejectionRetryKeepsIdentityAndDeadline() async throws {
+        let store = voiceStore(), bot = EngineHarness.chiefBot
+        let h = await EngineHarness.make(draftStore: store)
+        await h.engine.tapOrb()
+        await h.transport.failVoice(voiceHTTP(503, h.clock, rejected: true))
+        try await dictate("test", h)
+        await h.engine.tapOrb()
+        await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 2) }
+        await h.transport.failVoice(voiceHTTP(503, h.clock))
+        await h.clock.advance(by: 2)
+        await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 4) }
+        XCTAssertEqual(try store.loadOutbox(bot).first?.rejectionCount, 0)
+        await h.transport.failVoice(voiceHTTP(503, h.clock, rejected: true))
+        for delay in [4.0, 8.0] {
+            await h.clock.advance(by: delay)
+            await h.clock.waitUntil { h.clock.hasSleeper(dueIn: delay * 2) }
+        }
+        await h.transport.failVoice(voiceHTTP(503, h.clock, rejected: true, after: 60))
+        await h.clock.advance(by: 16)
+        await h.clock.waitUntil { await h.engine.currentState().retryableVoiceIDs.count == 1 }
+        let item = try XCTUnwrap(store.loadOutbox(bot).first)
+        await h.transport.failVoice(nil)
+        await h.engine.retryVoiceMessage(id: item.messageId)
+        await h.transport.emit(.reconnected)
+        await h.clock.advance(by: 43)
+        let before = await h.transport.attemptedDispatches
+        XCTAssertEqual(before.count, 5)
+        XCTAssertNil(try store.loadOutbox(bot).first?.rejectionCount)
+        await h.clock.advance(by: 1)
+        await h.clock.waitUntil { await h.engine.currentState().pendingVoiceIDs.isEmpty }
+        let sent = await h.transport.dispatched
+        XCTAssertEqual(sent, Array(before.prefix(1)))
+        await h.engine.shutdown()
+    }
+
+    func testVoiceOutboxRefreshAndRouteMismatchPreserveQueue() async throws {
+        let store = voiceStore(), bot = EngineHarness.chiefBot
+        let h = await EngineHarness.make(draftStore: store, profiles: [EngineHarness.helperBot])
+        await h.engine.updateBots([bot])
+        await h.engine.tapOrb()
+        await h.transport.failVoice(voiceHTTP(503, h.clock))
+        try await dictate("saved", h)
+        await h.engine.tapOrb()
+        await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 2) }
+        await h.engine.updateBots([EngineHarness.helperBot])
+        let changed = BotProfile(id: bot.id, name: bot.name, threadId: bot.threadId, environmentId: bot.environmentId,
+                                 voiceId: bot.voiceId, accentHex: bot.accentHex, turnPolicy: .brisk, pinned: true, routeId: "B")
+        await h.engine.updateBots([changed])
+        await h.clock.waitUntil { await h.engine.currentState().failedVoiceMessages.count == 1 }
+        let item = try XCTUnwrap(store.loadOutbox(bot).first)
+        await h.engine.retryVoiceMessage(id: item.messageId)
+        await h.transport.emit(.reconnected)
+        await h.clock.advance(by: 60)
+        let attempts = await h.transport.attemptedDispatches
+        XCTAssertEqual(attempts.count, 1)
+        XCTAssertEqual(try store.loadOutbox(bot).first?.text, "saved")
+        await h.engine.shutdown()
+    }
+
+    func testVoiceOutboxRouteChangeParksDraftAcrossRefreshAndRebuild() async throws {
+        let original = EngineHarness.chiefBot, store = voiceStore()
+        let changed = BotProfile(id: original.id, name: original.name, threadId: original.threadId,
+            environmentId: original.environmentId, voiceId: original.voiceId, accentHex: original.accentHex,
+            turnPolicy: .brisk, pinned: true, routeId: "B")
+        let h = await EngineHarness.make(draftStore: store, profiles: [original])
+        await h.engine.tapOrb()
+        try await dictate("Only for A", h)
+        let preserved = await h.engine.exportPreservedBotStates()
+        await h.engine.updateBots([changed])
+        let blank = await h.engine.currentState()
+        XCTAssertEqual(blank.liveDraftText, "")
+        XCTAssertFalse(blank.isCapturing)
+        await h.engine.tapOrb()
+        try await dictate("Only for B", h)
+        await h.engine.shutdown()
+        let rebuilt = await EngineHarness.make(draftStore: store, profiles: [changed])
+        await rebuilt.engine.restorePreservedBotStates(preserved)
+        let restored = await rebuilt.engine.currentState()
+        XCTAssertEqual(restored.liveDraftText, "Only for B")
+        await rebuilt.engine.updateBots([original])
+        let returned = await rebuilt.engine.currentState()
+        XCTAssertEqual(returned.liveDraftText, "Only for A")
+        XCTAssertEqual(try store.load(changed), "Only for B")
+        await rebuilt.engine.shutdown()
+    }
+
+    func testVoiceOutboxRunlessSteerDoesNotSilenceOriginalStream() async throws {
+        for historyFirst in [true, false] {
+            let h = await EngineHarness.make(draftStore: voiceStore())
+            let thread = EngineHarness.chiefBot.threadId
+            await h.engine.tapOrb()
+            await h.transport.emit(.working(threadId: thread, runId: "shared", userMessageId: "old"))
+            await h.clock.waitUntil { await h.engine.currentState().isBusy }
+            try await dictate("One more thing", h)
+            await h.engine.sendAndStop()
+            await h.clock.waitUntil { await h.engine.currentState().acceptedVoiceIDs.contains { $0 != "old" } }
+            let reply = historyRow("final", "Combined", run: "shared")
+            if historyFirst { await h.transport.snapshot([reply], fresh: ["final"]) }
+            await h.transport.emit(.completed(threadId: thread, runId: "shared", userMessageId: "old",
+                                              answerText: "Combined", messageId: "final"))
+            await h.clock.waitUntil { await !h.engine.currentState().isBusy }
+            if !historyFirst { await h.transport.snapshot([reply], fresh: ["final"]) }
+            await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+            await h.clock.advance(by: 1)
+            let calls = await h.tts.calls
+            XCTAssertEqual(calls.map(\.text), ["Combined"])
+            await h.engine.shutdown()
+        }
+    }
+
+    func testVoiceOutboxRecoveredRunSpeaksFinalOnceInEitherOrder() async throws {
+        for historyFirst in [true, false] {
+            let h = await EngineHarness.make(draftStore: voiceStore())
+            await h.engine.tapOrb()
+            await h.transport.failVoice(URLError(.networkConnectionLost))
+            try await dictate("Hello", h)
+            await h.engine.sendAndStop()
+            await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 2) }
+            let reply = historyRow("answer", "Only once", run: "real")
+            if historyFirst {
+                await h.transport.snapshot([reply], fresh: ["answer"])
+                await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+                await h.clock.advance(by: 1)
+            }
+            await h.transport.failVoice(nil)
+            await h.transport.setReceiptRun("real")
+            await h.transport.emit(.reconnected)
+            await h.clock.waitUntil { await h.engine.currentState().isBusy }
+            let accepted = await h.transport.dispatched
+            let sent = try XCTUnwrap(accepted.first)
+            await h.transport.emit(.completed(threadId: sent.threadId, runId: "real", userMessageId: sent.messageId,
+                                              answerText: "Only once", messageId: "answer"))
+            await h.clock.waitUntil { await !h.engine.currentState().isBusy }
+            if !historyFirst {
+                await h.transport.snapshot([reply], fresh: ["answer"])
+                await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+            }
+            await h.clock.advance(by: 2)
+            let calls = await h.tts.calls
+            XCTAssertEqual(calls.map(\.text), ["Only once"])
+            await h.engine.shutdown()
+        }
+    }
+
+    func testVoiceOutboxWriteFailureKeepsDraftAndDoesNotSend() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = VoiceDraftStore(directory: folder, server: "test", installation: "one")
+        let h = await EngineHarness.make(draftStore: store)
+        await h.engine.tapOrb()
+        try await dictate("keep this", h)
+        // Simulate losing write ownership between dictation and Send.
+        let replacement = VoiceDraftStore(directory: folder, server: "test", installation: "one")
+        _ = try replacement.loadSnapshot(EngineHarness.chiefBot)
+        await h.engine.tapOrb()
+        await h.clock.waitUntil { h.recorder.snapshot().contains { $0.kind == "earcon:error" } }
+        let state = await h.engine.currentState()
+        XCTAssertNotNil(state.activeError)
+        XCTAssertEqual(state.liveDraftText, "keep this")
+        XCTAssertTrue(state.pendingVoiceIDs.isEmpty)
+        XCTAssertEqual(try replacement.load(EngineHarness.chiefBot), "keep this")
+        let attempts = await h.transport.attemptedDispatches
+        XCTAssertTrue(attempts.isEmpty)
+        XCTAssertFalse(h.recorder.snapshot().contains { $0.kind == "earcon:sent" })
+        await h.engine.shutdown()
+    }
+
+    func testVoiceOutboxAcceptedWithoutRunReleasesLiveSpeech() async throws {
+        for buffered in [true, false] {
+            let h = await EngineHarness.make(draftStore: voiceStore())
+            await h.engine.tapOrb()
+            await h.transport.setSuspendDispatch(true)
+            try await dictate("Hello", h)
+            await h.engine.sendAndStop()
+            await h.clock.waitUntil { await h.transport.isDispatchSuspended }
+            let reply = historyRow("reply", "Answer", run: "unknown")
+            if buffered { await h.transport.snapshot([reply], fresh: ["reply"]) }
+            await h.transport.releaseSuspendedDispatch()
+            await h.clock.waitUntil { await h.engine.currentState().acceptedVoiceIDs.count == 1 }
+            if !buffered { await h.transport.snapshot([reply], fresh: ["reply"]) }
+            await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 0.12) }
+            await h.clock.advance(by: 1)
+            let calls = await h.tts.calls
+            XCTAssertEqual(calls.map(\.text), ["Answer"])
+            let state = await h.engine.currentState()
+            XCTAssertFalse(state.isBusy)
+            await h.engine.shutdown()
+        }
     }
 
     func testAcceptedDispatchRemovesSavedDraft() async throws {
@@ -5663,7 +5991,7 @@ extension VoiceSessionEngineTests {
         defer { Task { await h.engine.shutdown() } }
         let response = try XCTUnwrap(HTTPURLResponse(url: URL(string: "https://example.org")!, statusCode: 429,
             httpVersion: nil, headerFields: ["Retry-After": "45"]))
-        await h.transport.failPhotoOnce(PhotoHTTPFailure(response, now: h.clock.now))
+        await h.transport.failPhotoOnce(MessageHTTPFailure(response, now: h.clock.now))
         try await h.engine.sendPhoto(jpeg: Data([1, 2, 3]), botID: EngineHarness.chiefBot.id, routeID: "RouteA")
         await h.clock.waitUntil { h.clock.hasSleeper(dueIn: 45) }
         let queued = try await store.items(scope: "test")

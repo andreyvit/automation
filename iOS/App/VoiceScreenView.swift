@@ -21,6 +21,60 @@ struct TactileButtonStyle<S: Shape>: ButtonStyle {
     }
 }
 
+private struct DictationRow: View {
+    let source: String
+    let fontSize: CGFloat
+    let pending: Bool
+    let accepted: Bool
+    let failure: String?
+    let retry: (() -> Void)?
+    let didCopy: () -> Void
+
+    private var delivery: DictationText.Delivery {
+        if failure != nil { return .history }
+        if pending { return .sending }
+        return accepted ? .accepted : .history
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            DictationText(source: source, fontSize: fontSize, delivery: delivery)
+            if let failure {
+                Text(verbatim: "Delivery unconfirmed. \(failure)")
+                    .font(.subheadline)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 20) { actions }
+                    VStack(alignment: .leading, spacing: 4) { actions }
+                }
+                .font(.subheadline.weight(.semibold))
+            }
+        }
+    }
+
+    @ViewBuilder private var actions: some View {
+        if let retry {
+            Button(action: retry) {
+                Label("Retry", systemImage: "arrow.clockwise")
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityHint("Retries the same message")
+        }
+        Button {
+            UIPasteboard.general.string = source
+            UIAccessibility.post(notification: .announcement, argument: "Copied")
+            didCopy()
+        } label: {
+            Label("Copy", systemImage: "doc.on.doc")
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Copy full message")
+    }
+}
+
 private struct HistoryNotice: View {
     let state: VoiceHistoryState
     let isEmpty: Bool
@@ -999,9 +1053,14 @@ struct VoiceScreenView: View {
                                 .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                                 .id(turn.id)
                         } else if turn.role == .user {
-                            DictationText(source: turn.fullText, fontSize: replyFontSize,
-                                          delivery: turn.id == voiceState.sendingMessageID ? .sending
-                                              : turn.id == voiceState.lastAcceptedMessageID ? .accepted : .history)
+                            let id = turn.userMessageId ?? turn.id
+                            DictationRow(source: turn.fullText, fontSize: replyFontSize,
+                                         pending: voiceState.pendingVoiceIDs.contains(id),
+                                         accepted: voiceState.acceptedVoiceIDs.contains(id),
+                                         failure: voiceState.failedVoiceMessages[id],
+                                         retry: voiceState.retryableVoiceIDs.contains(id)
+                                             ? { appState.retryVoiceMessage(id: id) } : nil,
+                                         didCopy: { copyConfirmation = UUID() })
                                 .id(turn.id)
                         } else {
                             botReplyRow(turn)

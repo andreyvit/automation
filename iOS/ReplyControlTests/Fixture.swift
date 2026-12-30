@@ -5,6 +5,8 @@ import SwiftUI
         WindowGroup {
             if CommandLine.arguments.contains("--history") {
                 HistoryFixture()
+            } else if CommandLine.arguments.contains("--delivery") {
+                DeliveryFixture()
             } else {
                 Chat()
             }
@@ -43,5 +45,31 @@ private struct HistoryFixture: View {
             Button("Load") { state = .loaded }
             Button("Toggle content") { empty.toggle() }
         }
+    }
+}
+
+private struct DeliveryFixture: View {
+    @State private var accepted = false
+    @State private var failed = false
+    @State private var copied = false
+    @State private var retryable = false
+    private let original = "First line.\nSecond line with *literal* text."
+
+    var body: some View {
+        VStack {
+            DictationRow(source: original, fontSize: 22, pending: !failed, accepted: false,
+                         failure: failed ? "Request expired." : nil,
+                         retry: retryable ? { failed = false } : nil,
+                         didCopy: { copied = UIPasteboard.general.string == original })
+            DictationRow(source: "Next message", fontSize: 22, pending: !accepted,
+                         accepted: accepted, failure: nil, retry: nil, didCopy: {})
+            DictationText(source: "Still talking", fontSize: 22, delivery: .draft)
+            Button("Accept second") { accepted = true }
+            Button("Fail first") { failed = true }
+            Button("Allow retry") { retryable = true }
+            if copied { Text("Copied exact original") }
+        }
+        .frame(width: 224)
+        .preferredColorScheme(.dark)
     }
 }

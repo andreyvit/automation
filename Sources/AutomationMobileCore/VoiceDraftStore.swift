@@ -26,6 +26,33 @@ public struct VoiceDraftStore: Sendable {
         var text = ""
         var requestId: String?
         var outbox: [VoiceOutboxItem] = []
+        var draftRouteId: String?
+
+        struct Draft: Codable {
+            let text: String
+            let requestId: String?
+        }
+        private(set) var parked: [String: Draft]?
+
+        // The queue spans routes so old sends stay recoverable. A draft and its
+        // question belong to one route. Reserve "" for a missing route, and nil
+        // for legacy snapshots whose destination has never been recorded.
+        mutating func select(_ route: String) throws {
+            if !text.isEmpty && draftRouteId == nil {
+                if !route.isEmpty { draftRouteId = route }
+                return
+            }
+            guard draftRouteId != route else { return }
+            if let previous = draftRouteId, !text.isEmpty {
+                guard parked?[previous] == nil else { throw CocoaError(.fileReadCorruptFile) }
+                if parked == nil { parked = [:] }
+                parked?[previous] = Draft(text: text, requestId: requestId)
+            }
+            let draft = parked?.removeValue(forKey: route)
+            text = draft?.text ?? ""
+            requestId = draft?.requestId
+            draftRouteId = draft == nil ? nil : route
+        }
     }
 
     // Engine replacement can briefly leave two writers. Serialize read/modify/write
@@ -72,9 +99,15 @@ public struct VoiceDraftStore: Sendable {
     private func readSnapshot(_ bot: BotProfile, takeOwnership: Bool = false) throws -> Snapshot {
         try Self.lock.withLock {
             let target = try file(bot)
-            let (snapshot, version) = try read(target)
+            var (snapshot, version) = try read(target)
+            let route = bot.routeId ?? ""
+            let pinLegacy = !snapshot.text.isEmpty && snapshot.draftRouteId == nil && !route.isEmpty
+            try snapshot.select(route)
             if takeOwnership {
                 guard !versions.retired.contains(target) else { throw Failure.staleSnapshot }
+                if pinLegacy {
+                    version = SHA256.hash(data: try write(snapshot, to: target))
+                }
                 if let previous = Self.writers.object(forKey: target as NSURL), previous !== versions {
                     previous.retired.insert(target)
                 }
@@ -98,6 +131,7 @@ public struct VoiceDraftStore: Sendable {
         try update(bot) { snapshot in
             snapshot.text = text
             snapshot.requestId = text.isEmpty ? nil : requestId
+            snapshot.draftRouteId = text.isEmpty ? nil : (bot.routeId ?? "")
         }
     }
 
@@ -119,6 +153,7 @@ public struct VoiceDraftStore: Sendable {
             if clearingDraft {
                 snapshot.text = ""
                 snapshot.requestId = nil
+                snapshot.draftRouteId = nil
             }
         }
     }
@@ -133,6 +168,7 @@ public struct VoiceDraftStore: Sendable {
             let (current, version) = try read(target)
             var snapshot = current
             if let seen = versions.seen[target], seen != version { throw Failure.staleSnapshot }
+            try snapshot.select(bot.routeId ?? "")
             try change(&snapshot)
             let data = try write(snapshot, to: target)
             versions.seen[target] = SHA256.hash(data: data)
@@ -140,7 +176,7 @@ public struct VoiceDraftStore: Sendable {
     }
 
     private func write(_ snapshot: Snapshot, to target: URL) throws -> Data {
-        if snapshot.text.isEmpty && snapshot.outbox.isEmpty {
+        if snapshot.text.isEmpty && snapshot.outbox.isEmpty && snapshot.parked?.isEmpty != false {
             do { try FileManager.default.removeItem(at: target) }
             catch CocoaError.fileNoSuchFile {}
             return Data()

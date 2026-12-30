@@ -37,6 +37,13 @@ A cough, throat clear or uncertain fragment may briefly delay an answer. It cann
 - Persisting accidental capture makes **Clear** essential. Swipe right from Clear to remove only unsent dictation. A short release cancels. Stay listening if already listening. Never submit the text or delete history. Current listening Clear is immediate. While paused, a discard offers five seconds to undo. Undo restores text still paused.
 - Keep the bubble visible through sending. After dispatch the next words start a new draft immediately. If sending fails, recover the failed text without erasing the next thought. Retries must not create duplicate submissions. See [delivery feedback](voice-modes-and-chat.md).
 
+**Andrey via Chief, 31 Dec 2026 · Build 34 in source, phone release pending.** After a 5,297-word send, Stop and a network failure left the message undelivered. Save each submission on the phone before releasing its draft. If saving fails, keep the words in the draft and report the error. If Stop interrupts final transcription, queue the words available at that point. Stop silences the phone. It does not cancel delivery.
+
+- When a bot’s destination changes, park its draft and any open answer with the original destination. Restore them when that destination returns. Bind older drafts without a destination to the first known route.
+- Send queued messages in order per chat. Keep each gray check until a receipt or matching run event confirms acceptance. A receipt can confirm delivery without a run to follow. In that case, the selected chat gets the reply through live history.
+- Retry temporary failures with backoff, including after reconnect, foreground return or relaunch. iOS can suspend delivery while the app is in the background. Reuse the exact wrapped text, command and message IDs, installation, server, bot and route. Never send to a changed destination.
+- Keep unconfirmed text available to copy, separate from newer dictation. After three consecutive dispatch rejections, pause and offer Retry with the same IDs. Honor the server’s retry deadline. A conflict or changed route allows copying only. Check the chat before sending a new copy.
+
 *User Mobile §108, §1443, §2718, §2892, §3023, §3271. Relay §2636. Current §1188, §1878, §2736–2762, §2939, §3137, §3348, §3717–3750. Force quit and in-place reinstall were exercised in a simulator.*
 
 ## TT3 · Calm captions

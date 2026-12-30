@@ -1,6 +1,43 @@
 import XCTest
 
 @MainActor final class ReplyControlTests: XCTestCase {
+    func testIndependentDeliveryAndCopy() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--delivery"]
+        app.launch()
+        let first = app.otherElements.matching(NSPredicate(format: "label BEGINSWITH %@", "First line.")).firstMatch
+        let next = app.otherElements["Next message"]
+        let draft = app.otherElements["Still talking"]
+        XCTAssertTrue(first.waitForExistence(timeout: 4))
+        XCTAssertEqual(first.value as? String, "Sending")
+        XCTAssertEqual(next.value as? String, "Sending")
+        let frame = next.frame
+        app.buttons["Accept second"].tap()
+        XCTAssertEqual(next.value as? String, "Accepted by server")
+        XCTAssertEqual(next.frame, frame)
+        XCTAssertEqual(first.value as? String, "Sending")
+        app.buttons["Fail first"].tap()
+        XCTAssertTrue(app.staticTexts["Delivery unconfirmed. Request expired."].exists)
+        XCTAssertEqual(first.value as? String ?? "", "")
+        XCTAssertEqual(next.value as? String, "Accepted by server")
+        XCTAssertEqual(draft.value as? String, "Draft")
+        let retry = app.buttons["Retry"]
+        XCTAssertFalse(retry.exists)
+        let copy = app.buttons["Copy full message"]
+        XCTAssertGreaterThanOrEqual(copy.frame.height, 44)
+        copy.tap()
+        XCTAssertTrue(app.staticTexts["Copied exact original"].exists)
+        app.buttons["Allow retry"].tap()
+        XCTAssertGreaterThanOrEqual(retry.frame.height, 44)
+        XCTAssertFalse(retry.frame.intersects(copy.frame))
+        retry.tap()
+        XCTAssertFalse(copy.exists)
+        XCTAssertFalse(retry.exists)
+        XCTAssertEqual(first.value as? String, "Sending")
+        XCTAssertEqual(next.value as? String, "Accepted by server")
+        XCTAssertEqual(draft.value as? String, "Draft")
+    }
+
     func testHistoryNotice() {
         let app = XCUIApplication()
         app.launchArguments = ["--history"]

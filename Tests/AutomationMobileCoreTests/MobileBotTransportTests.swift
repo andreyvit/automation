@@ -74,6 +74,29 @@ private final class BotProtocol: URLProtocol, @unchecked Sendable {
                 ["id": String(index), "role": "user", "text": text, "createdAt": "2026-12-20T00:00:00Z"]
             }
             body = String(decoding: try! JSONEncoder().encode(["messages": rows]), as: UTF8.self)
+        case ("POST", "/v1/mobile/bots/voice/messages"), ("POST", "/v1/mobile/bots/rejected/messages"),
+             ("POST", "/v1/mobile/bots/malformed/messages"), ("POST", "/v1/mobile/bots/acceptedPhoto/messages"):
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Mobile-Accepted-Receipt"), "1")
+            let stream = request.httpBodyStream ?? InputStream(data: request.httpBody ?? Data())
+            stream.open()
+            defer { stream.close() }
+            var bytes = [UInt8](repeating: 0, count: 4096)
+            let count = stream.read(&bytes, maxLength: bytes.count)
+            let fields = try? JSONDecoder().decode([String: String].self, from: Data(bytes.prefix(max(0, count))))
+            XCTAssertEqual(fields?["text"], "wrapped\ntext")
+            XCTAssertEqual(fields?["commandId"], "cmd")
+            XCTAssertEqual(fields?["messageId"], "local")
+            XCTAssertEqual(fields?["routeId"], "pinned")
+            let rejected = url.path.contains("/rejected/")
+            let malformed = url.path.contains("/malformed/")
+            let payload = rejected ? #"{"error":{"code":"dispatch_rejected"}}"#
+                : malformed ? #"{"accepted":true,"userMessageId":""}"#
+                : #"{"accepted":true,"userMessageId":"canonical"}"#
+            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: rejected ? 503 : 202,
+                httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(payload.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+            return
         case ("POST", "/v1/mobile/bots/photo/messages"):
             XCTAssertEqual(request.networkServiceType, .background)
             let data: Data
@@ -141,6 +164,32 @@ private final class BotProtocol: URLProtocol, @unchecked Sendable {
 }
 
 final class MobileBotTransportTests: XCTestCase {
+    func testRoutedVoiceWireAndAcceptanceWithoutRun() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [BotProtocol.self]
+        let client = MobileBotTransport(origin: URL(string: "https://example.test")!, token: "fixture", configuration: config)
+        let item = VoiceOutboxItem(commandId: "cmd", messageId: "local", text: "text", wrappedText: "wrapped\ntext",
+                                   routeId: "pinned", createdAt: Date())
+        let receipt = try await client.dispatchVoice(item, threadId: "voice")
+        XCTAssertEqual(receipt, T3DispatchResult(commandId: "cmd", messageId: "local", sequence: 0,
+                                                 userMessageId: "canonical"))
+        let photo = try await client.dispatchPhoto(threadId: "acceptedPhoto", routeID: item.routeId, text: item.wrappedText,
+                                                   commandId: item.commandId, messageId: item.messageId, jpeg: BotProtocol.testJPEG)
+        XCTAssertEqual(photo, receipt)
+        do {
+            _ = try await client.dispatchVoice(item, threadId: "malformed")
+            XCTFail("Missing canonical ID")
+        } catch URLError.cannotParseResponse {}
+        do {
+            _ = try await client.dispatchVoice(item, threadId: "rejected")
+            XCTFail("Missing rejection")
+        } catch let failure as MessageHTTPFailure {
+            XCTAssertEqual(failure.status, 503)
+            XCTAssertTrue(failure.rejected)
+        }
+        await client.disconnect()
+    }
+
     func testPhotoTransferReportsActualBytesAndReservesReceipt() {
         final class Samples: @unchecked Sendable {
             let lock = NSLock()

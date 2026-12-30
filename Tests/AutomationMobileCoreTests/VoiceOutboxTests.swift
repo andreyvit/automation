@@ -16,7 +16,7 @@ final class VoiceOutboxTests: XCTestCase {
     }
 
     private func bot(_ id: String = "bot", environment: String = "env", thread: String = "thread",
-                     route: String = "route") -> BotProfile {
+                     route: String? = "route") -> BotProfile {
         BotProfile(id: id, name: id, threadId: thread, environmentId: environment, voiceId: "voice",
                    accentHex: "ffffff", turnPolicy: .patient, pinned: false, routeId: route)
     }
@@ -179,5 +179,62 @@ final class VoiceOutboxTests: XCTestCase {
         XCTAssertEqual(saved.text, text)
         XCTAssertEqual(saved.requestId, "original")
         XCTAssertEqual(saved.outbox, [item(1)])
+    }
+
+    func testRouteChangeParksDraftAndQuestionThroughSendAndAcceptance() throws {
+        let a = bot(route: "A"), b = bot()
+        let first = store()
+        try first.save("answer on A", for: a, requestId: "question A")
+        let second = store()
+        let blank = try second.loadSnapshot(b)
+        XCTAssertEqual(blank.text, "")
+        XCTAssertNil(blank.requestId)
+        XCTAssertNil(blank.draftRouteId)
+        try second.save("draft on B", for: b)
+        XCTAssertEqual(try second.loadSnapshot(a).text, "answer on A")
+        XCTAssertEqual(try second.loadSnapshot(b).text, "draft on B")
+        try second.saveOutbox([item(1)], for: b, clearingDraft: true)
+        XCTAssertNil(try second.loadSnapshot(b).draftRouteId)
+        let restarted = store()
+        let original = try restarted.loadSnapshot(a)
+        XCTAssertEqual(original.outbox, [item(1)])
+        XCTAssertEqual(original.draftRouteId, "A")
+        XCTAssertEqual(original.text, "answer on A")
+        XCTAssertEqual(original.requestId, "question A")
+        try restarted.saveOutbox([], for: b)
+        try restarted.save("", for: b)
+        XCTAssertEqual(try store().load(a), "answer on A")
+        XCTAssertEqual(try store().load(b), "")
+        try restarted.save("", for: a)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
+    }
+
+    func testHandoffWithoutPriorReadCannotClearAnotherRoute() throws {
+        let a = bot(route: "A"), b = bot()
+        try store().save("stay on A", for: a)
+        try store().saveOutbox([item(1)], for: b, clearingDraft: true)
+        XCTAssertEqual(try store().load(a), "stay on A")
+        XCTAssertEqual(try store().load(b), "")
+        try store().save("offline", for: bot(route: nil))
+        XCTAssertEqual(try store().load(a), "stay on A")
+        XCTAssertEqual(try store().load(b), "")
+        XCTAssertEqual(try store().load(bot(route: nil)), "offline")
+    }
+
+    func testLegacyDraftPinsOnlyWhenKnownRouteTakesOwnership() throws {
+        let a = bot(route: "A"), b = bot(route: "B")
+        try store().save("initial", for: a)
+        let file = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: directory,
+            includingPropertiesForKeys: nil).first)
+        let legacy = Data([0xfe]) + Data(#"{"text":"legacy","requestId":"q","outbox":[]}"#.utf8)
+        try legacy.write(to: file)
+        XCTAssertEqual(try store().load(b), "legacy")
+        XCTAssertEqual(try store().loadSnapshot(bot(route: nil)).text, "legacy")
+        XCTAssertEqual(try Data(contentsOf: file), legacy)
+        XCTAssertEqual(try store().loadSnapshot(a).draftRouteId, "A")
+        XCTAssertEqual(try store().loadSnapshot(b).text, "")
+        XCTAssertNil(try store().loadDraft(b).requestId)
+        XCTAssertEqual(try store().loadDraft(a).requestId, "q")
+        XCTAssertEqual(try store().load(a), "legacy")
     }
 }

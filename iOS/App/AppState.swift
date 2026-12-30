@@ -86,7 +86,7 @@ final class AppState {
               let origin = try? SetupBundle.normalizeOriginURL(bundle.skirosBaseURL) else { return nil }
         return origin.absoluteString + "|" + pushRegistrationManager.installationID
     }
-    private var photoBackground = UIBackgroundTaskIdentifier.invalid
+    private var deliveryBackground = UIBackgroundTaskIdentifier.invalid
     var keychainError: String?
     var onboardingCompleted: Bool
     var isEnrolling: Bool = false
@@ -448,13 +448,14 @@ final class AppState {
         try await voiceEngine.sendPhoto(jpeg: jpeg, botID: botID, routeID: routeID)
     }
 
+    func retryVoiceMessage(id: String) { Task { [voiceEngine] in await voiceEngine?.retryVoiceMessage(id: id) } }
     func retryPhoto(id: String) { Task { await voiceEngine?.retryPhoto(id: id) } }
     func discardPhoto(id: String) { Task { await voiceEngine?.discardPhoto(id: id) } }
 
-    private func finishPhotoBackgroundTime() {
-        guard photoBackground != .invalid else { return }
-        UIApplication.shared.endBackgroundTask(photoBackground)
-        photoBackground = .invalid
+    private func finishDeliveryBackgroundTime() {
+        guard deliveryBackground != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(deliveryBackground)
+        deliveryBackground = .invalid
     }
 
     func clearVisibleDraft(botID: String) async {
@@ -933,7 +934,8 @@ final class AppState {
         voiceEngineRebuildGeneration &+= 1
         let targetRebuildGen = voiceEngineRebuildGeneration
 
-        if preserveConversations, let previousEngine = voiceEngine {
+        if preserveConversations, let previousEngine = voiceEngine,
+           installedVoiceEngineBundle?.skirosBaseURL == setupBundle?.skirosBaseURL {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let preserved = await previousEngine.exportPreservedBotStates()
@@ -959,7 +961,7 @@ final class AppState {
         botClient = nil
         let previousEngine = voiceEngine
         let shutdown = Task { await previousEngine?.shutdown() }
-        finishPhotoBackgroundTime()
+        finishDeliveryBackgroundTime()
 
         guard let bundle = setupBundle,
               let skirosURL = try? SetupBundle.normalizeOriginURL(bundle.skirosBaseURL),
@@ -1083,12 +1085,13 @@ final class AppState {
 
     private func applyVoiceState(_ snapshot: VoiceUIState) {
         let wasActive = isVoiceSessionActive
-        if snapshot.uploadingPhoto && photoBackground == .invalid && !voiceState.uploadingPhoto {
-            photoBackground = UIApplication.shared.beginBackgroundTask(withName: "Upload photo") { [weak self] in
-                self?.finishPhotoBackgroundTime()
+        let sending = snapshot.uploadingPhoto || snapshot.sendingVoice
+        if sending && deliveryBackground == .invalid && !voiceState.uploadingPhoto && !voiceState.sendingVoice {
+            deliveryBackground = UIApplication.shared.beginBackgroundTask(withName: "Send mobile message") { [weak self] in
+                self?.finishDeliveryBackgroundTime()
             }
-        } else if !snapshot.uploadingPhoto {
-            finishPhotoBackgroundTime()
+        } else if !sending {
+            finishDeliveryBackgroundTime()
         }
         if voiceState.activeBot?.id != snapshot.activeBot?.id { restoreSpeed(for: snapshot.activeBot?.id) }
         voiceState = snapshot

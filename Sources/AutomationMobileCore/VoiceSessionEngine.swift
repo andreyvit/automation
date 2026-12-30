@@ -376,6 +376,11 @@ public struct VoiceUIState: Sendable, Equatable {
     public let pendingPhotoIDs: [String]
     public let photoProgress: [String: Double]
     public let uploadingPhoto: Bool
+    public let retryableVoiceIDs: Set<String>
+    public let pendingVoiceIDs: Set<String>
+    public let failedVoiceMessages: [String: String]
+    public let acceptedVoiceIDs: Set<String>
+    public let sendingVoice: Bool
     public let sendingMessageID: String?
     public let lastAcceptedMessageID: String?
     public let question: BotQuestion?
@@ -403,6 +408,11 @@ public struct VoiceUIState: Sendable, Equatable {
         phase: VoicePhase,
         orbLabel: String,
         currentSessionTurns: [VoiceTurn],
+        retryableVoiceIDs: Set<String> = [],
+        pendingVoiceIDs: Set<String> = [],
+        failedVoiceMessages: [String: String] = [:],
+        acceptedVoiceIDs: Set<String> = [],
+        sendingVoice: Bool = false,
         sendingMessageID: String? = nil,
         lastAcceptedMessageID: String? = nil,
         liveDraftText: String,
@@ -445,6 +455,11 @@ public struct VoiceUIState: Sendable, Equatable {
         self.historyState = historyState
         self.question = question
         self.lastSpokenTurnID = lastSpokenTurnID
+        self.retryableVoiceIDs = retryableVoiceIDs
+        self.pendingVoiceIDs = pendingVoiceIDs
+        self.failedVoiceMessages = failedVoiceMessages
+        self.acceptedVoiceIDs = acceptedVoiceIDs
+        self.sendingVoice = sendingVoice
         self.sendingMessageID = sendingMessageID
         self.lastAcceptedMessageID = lastAcceptedMessageID
         self.currentSessionTurns = currentSessionTurns
@@ -585,6 +600,9 @@ public actor VoiceSessionEngine {
         var answeredRequestID: String?
         var draftRequestID: String?
         var undoRequestID: String?
+        var outbox: [VoiceOutboxItem] = []
+        var outboxDirty = false
+        var sendingVoiceID: String?
         var photos: [PhotoOutbox.Item] = []
         var sendingPhoto: String?
         var uploadAttempt: UUID?
@@ -627,6 +645,11 @@ public actor VoiceSessionEngine {
                                          fullText: pending.text, spokenText: pending.text,
                                          createdAt: pending.displayDate, userMessageId: pending.messageId))
             }
+            for item in outbox where !visible.contains(where: { $0.id == item.messageId }) {
+                visible.append(VoiceTurn(id: item.messageId, role: .user, botId: botId,
+                                         fullText: item.text, spokenText: item.text,
+                                         createdAt: item.createdAt, userMessageId: item.messageId))
+            }
             for photo in photos where !turns.contains(where: { $0.id == photo.messageID }) {
                 visible.append(photo.turn())
             }
@@ -658,7 +681,7 @@ public actor VoiceSessionEngine {
         // reuse the run ID, so the boundary is a message, not the whole run.
         mutating func drainHistory() -> [VoiceTurn] {
             var ready: [VoiceTurn] = []
-            guard pendingDispatch?.inFlight != true, sendingPhoto == nil,
+            guard pendingDispatch?.inFlight != true, sendingVoiceID == nil, sendingPhoto == nil,
                   !activeRuns.values.contains(where: { $0.runId == $0.userMessageId }) else { return [] }
             for (index, turn) in turns.enumerated() {
                 guard let id = turn.canonicalMessageId, bufferedIDs.contains(id) else { continue }
@@ -679,7 +702,10 @@ public actor VoiceSessionEngine {
                     continue
                 }
                 bufferedIDs.remove(id)
-                if handledIDs.insert(id).inserted { ready.append(turn) }
+                if handledIDs.insert(id).inserted {
+                    if turn.hasSpeech, !turn.markedProgress { spokenHistoryIDs.insert(id) }
+                    ready.append(turn)
+                }
             }
             return ready
         }
@@ -703,7 +729,7 @@ public actor VoiceSessionEngine {
         }
         var lastSpokenTurnID: String?
         var replayCursorID: String?
-        var replayedHistoryIDs = Set<String>()
+        var spokenHistoryIDs = Set<String>()
         var lastBotSentence: String?
 
         var isBusy: Bool {
@@ -776,6 +802,7 @@ public actor VoiceSessionEngine {
             _ userMessageId: String?,
             botId: String,
             at timestamp: Date,
+            supersedesRuns: Bool = true,
             queue: inout [VoiceTurn]
         ) {
             guard let userMessageId, !userMessageId.isEmpty else { return }
@@ -787,7 +814,36 @@ public actor VoiceSessionEngine {
                 }
                 return
             }
-            guard let pending = pendingDispatch, pending.messageId == userMessageId else { return }
+            let text: String
+            if let index = outbox.firstIndex(where: { $0.messageId == userMessageId }) {
+                text = outbox.remove(at: index).text
+                outboxDirty = true
+                if sendingVoiceID == userMessageId { sendingVoiceID = nil }
+            } else if let pending = pendingDispatch, pending.messageId == userMessageId {
+                text = pending.text
+                pendingDispatch = nil
+                unheard = nil
+                mixedSpeech = false
+                draft.clearDispatched(expectedRevision: pending.expectedRevision,
+                                      committedSegmentCount: pending.committedSegmentCount, sentText: text)
+            } else { return }
+            if !turns.contains(where: { $0.id == userMessageId }) {
+                turns.append(
+                    VoiceTurn(
+                        id: userMessageId,
+                        role: .user,
+                        botId: botId,
+                        fullText: text,
+                        spokenText: text,
+                        createdAt: timestamp,
+                        runId: nil,
+                        userMessageId: userMessageId
+                    )
+                )
+            }
+            // A runless receipt may have steered a run we already follow.
+            // Keep its stream and any final that arrived just before the receipt.
+            guard supersedesRuns else { return }
             // A transport event naming the message proves acceptance even if its ACK was lost.
             // Supersede older answers and reject subsequent stale callbacks.
             // An update already admitted to speech survives a change of owner.
@@ -801,28 +857,6 @@ public actor VoiceSessionEngine {
                     (turn.userMessageId != nil || held.contains(turn.id))
             }
             pendingRepliesToSpeak.removeAll { $0.userMessageId != userMessageId }
-            pendingDispatch = nil
-            unheard = nil
-            mixedSpeech = false
-            draft.clearDispatched(
-                expectedRevision: pending.expectedRevision,
-                committedSegmentCount: pending.committedSegmentCount,
-                sentText: pending.text
-            )
-            if !turns.contains(where: { $0.id == pending.messageId }) {
-                turns.append(
-                    VoiceTurn(
-                        id: pending.messageId,
-                        role: .user,
-                        botId: botId,
-                        fullText: pending.text,
-                        spokenText: pending.text,
-                        createdAt: timestamp,
-                        runId: nil,
-                        userMessageId: pending.messageId
-                    )
-                )
-            }
         }
 
         func existingRun(runId: String, userMessageId: String?) -> BotRunState? {
@@ -927,6 +961,7 @@ public actor VoiceSessionEngine {
         awaitingBaseline = true
         if let state = botStates[bot.id] {
             awaitingOwners.formUnion(state.activeRuns.values.compactMap(\.userMessageId))
+            awaitingOwners.formUnion(state.outbox.map(\.messageId))
             if let id = state.pendingDispatch?.messageId { awaitingOwners.insert(id) }
         }
         // A live connection can emit only heartbeats, or retry forever. Give
@@ -1021,9 +1056,9 @@ public actor VoiceSessionEngine {
         let recent = snapshot.turns.filter { $0.botId == bot.id }.suffix(20)
         var local = state.turns.filter { !state.historyIDs.contains($0.id) }
         var merged: [VoiceTurn] = []
-        let pending = state.pendingDispatch
+        let pending = state.pendingDispatch.flatMap { $0.inFlight ? $0 : nil }
         let pendingRow = recent.last { row in
-            row.role == .user && pending?.inFlight == true && pending?.text == row.fullText &&
+            row.role == .user && pending?.text == row.fullText &&
                 !state.historyIDs.contains(row.id) && !state.turns.contains(where: { $0.canonicalMessageId == row.canonicalMessageId })
         }
         for row in recent {
@@ -1076,14 +1111,14 @@ public actor VoiceSessionEngine {
         var failed = false
         for bot in bots {
             guard let state = botStates[bot.id] else { continue }
+            guard savedDrafts[bot.id] != nil else { failed = true; continue }
             let text = state.draft.fullText
-            guard savedDrafts[bot.id] != text || savedRequestIDs[bot.id] != state.draftRequestID else { continue }
             do {
-                // Never overwrite a snapshot we couldn't read.
-                if savedDrafts[bot.id] == nil, !(try draftStore.load(bot)).isEmpty {
-                    failed = true
-                    continue
+                if state.outboxDirty {
+                    try draftStore.saveOutbox(state.outbox, for: bot)
+                    botStates[bot.id]?.outboxDirty = false
                 }
+                guard savedDrafts[bot.id] != text || savedRequestIDs[bot.id] != state.draftRequestID else { continue }
                 try draftStore.save(text, for: bot, requestId: state.draftRequestID)
                 savedRequestIDs[bot.id] = state.draftRequestID
                 savedDrafts[bot.id] = text
@@ -1247,18 +1282,24 @@ public actor VoiceSessionEngine {
         self.activeBotId = selected?.id
 
         for bot in bots {
-            var state = PerBotState()
-            if let draftStore {
-                do {
-                    let (text, requestID) = try draftStore.loadDraft(bot)
-                    state.draftRequestID = requestID
-                    savedRequestIDs[bot.id] = requestID
-                    savedDrafts[bot.id] = text
-                    if !text.isEmpty { state.draft.replace(with: text) }
-                } catch { draftStorageError = true }
-            }
-            self.botStates[bot.id] = state
+            let state = Self.loadState(bot, from: draftStore)
+            if state == nil { draftStorageError = true }
+            savedDrafts[bot.id] = state?.draft.fullText
+            savedRequestIDs[bot.id] = state?.draftRequestID
+            botStates[bot.id] = state ?? PerBotState()
         }
+    }
+
+    private static func loadState(_ bot: BotProfile, from store: VoiceDraftStore?) -> PerBotState? {
+        var state = PerBotState()
+        guard let store else { return state }
+        guard let snapshot = try? store.loadSnapshot(bot),
+              Set(snapshot.outbox.map(\.messageId)).count == snapshot.outbox.count,
+              Set(snapshot.outbox.map(\.commandId)).count == snapshot.outbox.count else { return nil }
+        state.outbox = snapshot.outbox
+        state.draftRequestID = snapshot.requestId
+        if !snapshot.text.isEmpty { state.draft.replace(with: snapshot.text) }
+        return state
     }
 
     // MARK: - State Stream & Inspection
@@ -1308,7 +1349,16 @@ public actor VoiceSessionEngine {
             phase: phase,
             orbLabel: computeOrbLabel(for: phase, canUndo: canUndo),
             currentSessionTurns: activeBot.map { activeState.visibleTurns(botId: $0.id) } ?? [],
-            sendingMessageID: activeState.pendingDispatch.flatMap { $0.inFlight ? $0.messageId : nil }
+            retryableVoiceIDs: Set(activeState.outbox.filter {
+                $0.failure != nil && $0.retryable == true && $0.routeId == activeBot?.routeId && !voiceAuthPaused
+            }.map(\.messageId)),
+            pendingVoiceIDs: Set(activeState.outbox.filter { $0.failure == nil }.map(\.messageId)),
+            failedVoiceMessages: Dictionary(uniqueKeysWithValues: activeState.outbox.compactMap { item in
+                item.failure.map { (item.messageId, $0) }
+            }),
+            acceptedVoiceIDs: activeState.acceptedUserMessageIds.subtracting(activeState.sentPhotos),
+            sendingVoice: botStates.values.contains { $0.sendingVoiceID != nil },
+            sendingMessageID: activeState.sendingVoiceID ?? activeState.pendingDispatch.flatMap { $0.inFlight ? $0.messageId : nil }
                 ?? activeState.sendingPhoto,
             lastAcceptedMessageID: activeState.turns.last(where: { $0.role == .user })?.userMessageId.flatMap {
                 activeState.acceptedUserMessageIds.contains($0) ? $0 : nil
@@ -1363,6 +1413,7 @@ public actor VoiceSessionEngine {
 
     public struct PreservedBotState: Sendable, Equatable {
         public let threadId: String
+        public let routeId: String?
         public let draft: DraftBuffer
         public let turns: [VoiceTurn]
         public let lastSpokenTurnID: String?
@@ -1378,6 +1429,7 @@ public actor VoiceSessionEngine {
 
         public init(
             threadId: String,
+            routeId: String? = nil,
             draft: DraftBuffer,
             turns: [VoiceTurn],
             lastBotSentence: String?,
@@ -1392,6 +1444,7 @@ public actor VoiceSessionEngine {
             draftRequestID: String? = nil
         ) {
             self.threadId = threadId
+            self.routeId = routeId
             self.draft = draft
             self.turns = turns
             self.lastSpokenTurnID = lastSpokenTurnID
@@ -1432,6 +1485,7 @@ public actor VoiceSessionEngine {
                 || !state.settledUserMessageIds.isEmpty {
                 result[bot.id] = PreservedBotState(
                     threadId: bot.threadId,
+                    routeId: bot.routeId,
                     draft: state.draft,
                     turns: state.turns,
                     lastBotSentence: state.lastBotSentence,
@@ -1456,14 +1510,14 @@ public actor VoiceSessionEngine {
         guard !preserved.isEmpty else { return }
         var restoredAny = false
         for bot in bots {
-            guard let saved = preserved[bot.id], saved.threadId == bot.threadId else { continue }
+            guard let saved = preserved[bot.id], saved.threadId == bot.threadId, saved.routeId == bot.routeId else { continue }
             var state = botStates[bot.id] ?? PerBotState()
             state.unheard = saved.unheard
             state.mixedSpeech = saved.mixedSpeech
             state.pendingRepliesToSpeak = saved.pendingReplies
             state.stoppedReplies = saved.stoppedReplies
             state.settledRunIDs.formUnion(saved.turns.compactMap(\.runId))
-            if !saved.draft.isEmpty {
+            if !saved.draft.isEmpty, draftStore == nil {
                 state.draft = saved.draft
                 state.draftRequestID = saved.draftRequestID
                 state.draft.preserveProvisionalOnDisconnect()
@@ -1479,7 +1533,7 @@ public actor VoiceSessionEngine {
                 state.lastBotSentence = sentence
                 restoredAny = true
             }
-            if let pending = saved.pendingDispatch {
+            if draftStore == nil, let pending = saved.pendingDispatch {
                 state.pendingDispatch = PendingDispatch(
                     commandId: pending.commandId,
                     messageId: pending.messageId,
@@ -1507,8 +1561,13 @@ public actor VoiceSessionEngine {
     }
 
     public func updateBots(_ newBots: [BotProfile]) async {
-        if let active = activeBotProfile(),
-           !newBots.contains(where: { $0.id == active.id && $0.threadId == active.threadId }) {
+        func retained(_ old: BotProfile) -> Bool {
+            newBots.contains {
+                $0.id == old.id && $0.threadId == old.threadId && $0.environmentId == old.environmentId &&
+                    $0.routeId == old.routeId
+            }
+        }
+        if let active = activeBotProfile(), !retained(active) {
             await stopSession(preserveDraft: true)
         }
         let previousById = Dictionary(uniqueKeysWithValues: bots.map { ($0.id, $0) })
@@ -1517,19 +1576,20 @@ public actor VoiceSessionEngine {
         let removedThreadIds = previousThreadIds.subtracting(newThreadIds)
 
         self.bots = newBots
-        for bot in newBots {
-            if let previous = previousById[bot.id], previous.threadId != bot.threadId {
-                // Never carry a draft, pending dispatch, or history across a threadId change.
-                botStates[bot.id] = PerBotState()
-                if bot.id == activeBotId { refreshHistory() }
-                subscribedThreads.remove(previous.threadId)
-            } else if botStates[bot.id] == nil {
-                botStates[bot.id] = PerBotState()
-            }
+        for old in previousById.values where !retained(old) {
+            voiceTasks.removeValue(forKey: old.id)?.cancel()
+            voiceWake.removeValue(forKey: old.id)?.cancel()
+            botStates.removeValue(forKey: old.id)
+            savedDrafts[old.id] = nil
+            savedRequestIDs[old.id] = nil
+            subscribedThreads.remove(old.threadId)
         }
-        let newIds = Set(newBots.map(\.id))
-        for removedId in Array(botStates.keys) where !newIds.contains(removedId) {
-            botStates.removeValue(forKey: removedId)
+        for bot in newBots where botStates[bot.id] == nil {
+            let state = Self.loadState(bot, from: draftStore)
+            savedDrafts[bot.id] = state?.draft.fullText
+            savedRequestIDs[bot.id] = state?.draftRequestID
+            botStates[bot.id] = state ?? PerBotState()
+            if bot.id == activeBotId { refreshHistory() }
         }
         for oldThreadId in removedThreadIds {
             subscribedThreads.remove(oldThreadId)
@@ -1553,6 +1613,7 @@ public actor VoiceSessionEngine {
         }
         publishState()
 
+        resumeVoiceOutbox()
         resumePhotos()
         for oldThreadId in removedThreadIds.sorted() {
             try? await transport.unsubscribeThread(threadId: oldThreadId)
@@ -1572,6 +1633,7 @@ public actor VoiceSessionEngine {
         refreshHistory()
         let stream = await transport.makeEventStream()
         guard hasStartedT3Observer else { return }
+        resumeVoiceOutbox()
         resumePhotos()
         t3EventTask = Task { [weak self] in
             for await event in stream {
@@ -1590,6 +1652,7 @@ public actor VoiceSessionEngine {
     /// Stops any active voice session and clears ALL per-server state (subscriptions, drafts,
     /// turns, queued replies, active runs, and pending dispatches) before switching to a newly paired T3 server.
     public func resetForNewPairing() async {
+        stopVoiceOutbox()
         stopPhotos()
         cancelHistory()
         await stopSession(preserveDraft: false)
@@ -1605,6 +1668,7 @@ public actor VoiceSessionEngine {
 
     /// Tears down all active timers, audio capture/playback, Scribe, reconnects, and transport observation.
     public func shutdown() async {
+        stopVoiceOutbox()
         stopPhotos()
         cancelHistory()
         hasStartedT3Observer = false
@@ -1687,7 +1751,10 @@ public actor VoiceSessionEngine {
         guard foreground != active else { return }
         foreground = active
         VoiceDiagnostics.record("foreground", active ? "on" : "off")
-        if active { resumePhotos(reconnected: true) }
+        if active {
+            resumePhotos(reconnected: true)
+            resumeVoiceOutbox(reconnected: true)
+        }
         if active || !needsQuestionStream { refreshHistory() }
         if active { publishState() }
         guard let bot = activeBotProfile() else { return }
@@ -1985,6 +2052,7 @@ public actor VoiceSessionEngine {
             return
         }
 
+        finishInterruptedSend()
         if isPlayMode || micOffReplay {
             let keepPlaying = isPlayMode
             sessionGeneration &+= 1
@@ -2114,7 +2182,7 @@ public actor VoiceSessionEngine {
         state.pendingRepliesToSpeak.removeAll()
         state.stoppedReplies.removeAll()
         let known = playable.compactMap(\.canonicalMessageId)
-        state.replayedHistoryIDs.formUnion(state.bufferedIDs.intersection(known))
+        state.spokenHistoryIDs.formUnion(state.bufferedIDs.intersection(known))
         state.handledIDs.formUnion(known)
         state.bufferedIDs.subtract(known)
         state.replayCursorID = turnId
@@ -2161,7 +2229,7 @@ public actor VoiceSessionEngine {
         guard let bot = activeBotProfile(), bot.id == botID, var state = botStates[botID] else { return }
         state.pendingRepliesToSpeak.removeAll()
         state.stoppedReplies.removeAll()
-        state.replayedHistoryIDs.formUnion(state.bufferedIDs)
+        state.spokenHistoryIDs.formUnion(state.bufferedIDs)
         state.handledIDs.formUnion(state.bufferedIDs)
         state.bufferedIDs.removeAll()
         state.replayCursorID = nil
@@ -2197,6 +2265,7 @@ public actor VoiceSessionEngine {
     /// Stops all active audio and returns to `.idle`, deactivating the audio session.
     public func stopSession(preserveDraft: Bool = true, signalStop: Bool = false) async {
         VoiceDiagnostics.record("stopSession", activeBotId ?? "")
+        if preserveDraft { finishInterruptedSend() } else { finalizingVoice = nil }
         // Park before sessionGeneration invalidates the live queue. A reply
         // already audible has been consumed, but preparation is still unheard.
         if preserveDraft, let id = activeBotId, var state = botStates[id] {
@@ -2512,6 +2581,7 @@ public actor VoiceSessionEngine {
     /// reopen the mic, send a draft, or auto-play TTS until the user explicitly resumes.
     public func handleAudioRouteDisconnected() async {
         VoiceDiagnostics.record("handleAudioRouteDisconnected")
+        finishInterruptedSend()
         // A route failure can occur between accepting an update and scheduling
         // its first PCM buffer. Only explicit resume in this same chat may play it.
         let waiting = pendingUpdates.filter { $0.queueKind == .acceptedUpdate }
@@ -3487,6 +3557,7 @@ public actor VoiceSessionEngine {
     }
 
     private func pauseKeepingDraft(for bot: BotProfile, idleCutoff: Bool = false) async {
+        finishInterruptedSend()
         let expectedSessionGen = sessionGeneration
         speechEpoch &+= 1
         clearAfterBargeIn()
@@ -3903,8 +3974,9 @@ public actor VoiceSessionEngine {
     private var photoTask: Task<Void, Never>?
     private var photoWake: Task<Void, Never>?
     private var photoAuthPaused = false
-    private var photoPathMonitor: NWPathMonitor?
-    private var photoPathGeneration = 0
+    private var deliveryPathMonitor: NWPathMonitor?
+    private var deliveryPathGeneration = 0
+    private var pathWasDown = false
     private var photoRevision = 0
     private var photoEdits = Set<String>()
     private var reviewedPhotos = Set<String>()
@@ -3973,33 +4045,36 @@ public actor VoiceSessionEngine {
 
     // An offline phone can stay that way for hours. Wait for a path event
     // instead of consuming the retry budget while the network is down.
-    private func watchPhotoConnection() {
-        guard photoPathMonitor == nil else { return }
+    private func watchDeliveryConnection() {
+        guard deliveryPathMonitor == nil else { return }
         let monitor = NWPathMonitor()
-        photoPathMonitor = monitor
-        let generation = photoPathGeneration
+        deliveryPathMonitor = monitor
+        let generation = deliveryPathGeneration
         monitor.pathUpdateHandler = { [weak self] path in
-            guard path.status == .satisfied else { return }
-            Task { await self?.photoConnectionAvailable(generation: generation) }
+            Task { await self?.connectionChanged(generation: generation, available: path.status == .satisfied) }
         }
-        monitor.start(queue: DispatchQueue(label: "mobile.photo.connection"))
+        monitor.start(queue: DispatchQueue(label: "mobile.delivery.connection"))
     }
 
-    private func photoConnectionAvailable(generation: Int) {
-        guard generation == photoPathGeneration else { return }
-        stopPhotoConnectionWatch()
+    private func connectionChanged(generation: Int, available: Bool) {
+        guard generation == deliveryPathGeneration else { return }
+        guard available else { pathWasDown = true; return }
+        let recovered = pathWasDown
+        stopDeliveryConnectionWatch()
+        if recovered { resumeVoiceOutbox(reconnected: true) }
         // Keep the jitter delay if a path exists but this server isn't reachable.
         resumePhotos()
     }
 
-    private func stopPhotoConnectionWatch() {
-        photoPathGeneration &+= 1
-        photoPathMonitor?.cancel()
-        photoPathMonitor = nil
+    private func stopDeliveryConnectionWatch() {
+        pathWasDown = false
+        deliveryPathGeneration &+= 1
+        deliveryPathMonitor?.cancel()
+        deliveryPathMonitor = nil
     }
 
     private func stopPhotos() {
-        stopPhotoConnectionWatch()
+        stopDeliveryConnectionWatch()
         photoTask?.cancel()
         photoTask = nil
         photoWake?.cancel()
@@ -4009,7 +4084,7 @@ public actor VoiceSessionEngine {
     public func resumePhotos(reconnected: Bool = false) {
         guard hasStartedT3Observer, photoScope != nil else { return }
         if reconnected {
-            stopPhotoConnectionWatch()
+            stopDeliveryConnectionWatch()
             photoBackoff.removeAll()
         }
         photoRevision += 1
@@ -4049,7 +4124,7 @@ public actor VoiceSessionEngine {
                         await reportPhotoError("A saved photo needs review before sending.")
                     } else if photoAuthPaused {
                         continue
-                    } else if photoPathMonitor != nil {
+                    } else if deliveryPathMonitor != nil {
                         waitingForPath = true
                         continue
                     } else if let deadline = [photoBackoff[id], item.retryAfter].compactMap({ $0 }).max(), deadline > clock.now {
@@ -4076,7 +4151,10 @@ public actor VoiceSessionEngine {
                     break
                 }
                 if changed { continue }
-                if !waitingForPath, photoPathMonitor != nil { stopPhotoConnectionWatch() }
+                if !waitingForPath, deliveryPathMonitor != nil,
+                   !botStates.values.contains(where: { $0.outbox.contains { $0.failure == nil } }) {
+                    stopDeliveryConnectionWatch()
+                }
                 if let wake {
                     let delay = wake.timeIntervalSince(clock.now)
                     photoWake = Task { [weak self, clock] in
@@ -4106,8 +4184,7 @@ public actor VoiceSessionEngine {
             if var current = botStates[bot.id], current.sendingPhoto == id {
                 current.reconcileAcceptedUserMessage(id, botId: bot.id, at: clock.now, queue: &pendingUpdates)
                 if let canonical = receipt.userMessageId { current.attachReceipt(canonical, to: id) }
-                let run = receipt.runId ?? id
-                if !current.settledUserMessageIds.contains(id), !current.settledRunIDs.contains(run),
+                if let run = receipt.runId, !current.settledUserMessageIds.contains(id), !current.settledRunIDs.contains(run),
                    current.existingRun(runId: run, userMessageId: id) == nil {
                     current.upsertRun(.working(runId: run, userMessageId: id, startedAt: item.createdAt))
                 }
@@ -4127,7 +4204,7 @@ public actor VoiceSessionEngine {
     }
 
     private func handlePhotoFailure(_ error: Error, item: PhotoOutbox.Item) async throws {
-        let http = error as? PhotoHTTPFailure
+        let http = error as? MessageHTTPFailure
         let code = (error as? URLError)?.code
         if http?.status == 401 || http?.status == 403 || code == .userAuthenticationRequired {
             photoAuthPaused = true
@@ -4142,14 +4219,268 @@ public actor VoiceSessionEngine {
         let id = item.messageID
         let attempt = photoAttempts[id, default: 0]
         if let deadline = http?.retryAfter { try await photoOutbox.setRetryAfter(deadline, for: item) }
-        if transient, attempt < 5 {
-            if code == .notConnectedToInternet { watchPhotoConnection() }
+        if transient, attempt < (http?.rejected == true ? 2 : 5) {
+            if code == .notConnectedToInternet { watchDeliveryConnection() }
             photoAttempts[id] = attempt + 1
             photoBackoff[id] = clock.now.addingTimeInterval(pow(2, Double(attempt)) * Double.random(in: 1...1.5))
         } else {
             try await photoOutbox.setFailed(true, for: item)
             await reportPhotoError("A photo couldn’t be delivered. Check its chat to retry or discard it.")
         }
+    }
+
+    // A send belongs to the destination, independently of the microphone session.
+    // One outstanding request per chat preserves order across ambiguous failures.
+    private var voiceTasks: [String: Task<Void, Never>] = [:]
+    private var voiceWake: [String: Task<Void, Never>] = [:]
+    private var voiceAttempts: [String: Int] = [:]
+    private var voiceAuthPaused = false
+    private var voiceCueSessions: [String: UInt64] = [:]
+
+    private func voiceCue(_ sound: AudioEarcon, bot: BotProfile, generation: UInt64?, mute: Bool = false) {
+        guard let generation else { return }
+        Task { [weak self] in
+            await self?.playVoiceCue(sound, bot: bot, generation: generation, mute: mute)
+        }
+    }
+
+    private func playVoiceCue(_ sound: AudioEarcon, bot: BotProfile, generation: UInt64, mute: Bool) async {
+        guard sessionGeneration == generation, activeBotId == bot.id, !audioSuspendedByDisconnect,
+              !isPausedPhase, activeScribe != nil || (isPlayMode && foreground) else { return }
+        await audioCues.playEarcon(sound)
+        if mute, sessionGeneration == generation, isPlayMode, foreground { await audioCues.playEarcon(.micOff) }
+    }
+
+
+    public func retryVoiceMessage(id: String) {
+        guard let bot = activeBotProfile(), let draftStore, !voiceAuthPaused,
+              var state = botStates[bot.id], let index = state.outbox.firstIndex(where: { $0.messageId == id }),
+              state.outbox[index].failure != nil, state.outbox[index].retryable == true,
+              state.outbox[index].routeId == bot.routeId, !state.outbox[index].routeId.isEmpty else { return }
+        state.outbox[index].failure = nil
+        state.outbox[index].retryable = nil
+        state.outbox[index].rejectionCount = nil
+        do {
+            try draftStore.saveOutbox(state.outbox, for: bot)
+            state.outboxDirty = false
+            botStates[bot.id] = state
+            voiceWake.removeValue(forKey: bot.id)?.cancel()
+            resumeVoiceOutbox()
+        } catch {
+            activeError = "Couldn’t save the retry. Try again."
+        }
+        publishState()
+    }
+
+    private var finalizingVoice: (bot: BotProfile, messageID: String)?
+
+    // Stop, pause and chat changes fence off the recognizer immediately. Freeze
+    // the last available words before tearing it down, even inside final commit.
+    private func finishInterruptedSend() {
+        guard let intent = finalizingVoice, let draftStore else { return }
+        finalizingVoice = nil
+        guard let state = botStates[intent.bot.id], !state.draft.isEmpty else { return }
+        let text = state.draft.fullText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        let pending = reserveVoice(state, draftText: text, messageId: intent.messageID)
+        enqueueVoice(pending, for: intent.bot, store: draftStore, interrupted: true)
+    }
+
+    private func enqueueVoice(_ pending: PendingDispatch, for bot: BotProfile, store: VoiceDraftStore,
+                              interrupted: Bool = false) {
+        guard var state = botStates[bot.id] else { return }
+        let generation = interrupted ? nil : sessionGeneration
+        guard let route = bot.routeId, !route.isEmpty, transport is any RoutedVoiceTransport else {
+            voiceCue(.error, bot: bot, generation: generation)
+            activeError = "Can’t verify this chat. Refresh the bot list before sending."
+            publishState()
+            return
+        }
+        let item = VoiceOutboxItem(commandId: pending.commandId, messageId: pending.messageId,
+                                   text: pending.text, wrappedText: pending.wrappedText,
+                                   routeId: route, createdAt: clock.now)
+        state.outbox.append(item)
+        do {
+            guard savedDrafts[bot.id] != nil else { throw CocoaError(.fileReadUnknown) }
+            try store.saveOutbox(state.outbox, for: bot, clearingDraft: true)
+        } catch {
+            voiceCue(.error, bot: bot, generation: generation)
+            activeError = "Couldn’t save the message. Keep the app open and try sending again."
+            publishState()
+            return
+        }
+        savedDrafts[bot.id] = ""
+        savedRequestIDs[bot.id] = nil
+        state.outboxDirty = false
+        state.draft.clear()
+        state.draftRequestID = nil
+        state.unheard = nil
+        state.mixedSpeech = false
+        state.caption.reset()
+        botStates[bot.id] = state
+        if !interrupted {
+            linkRequest = (item.messageId, sessionGeneration)
+            voiceCueSessions[item.messageId] = generation
+            voiceCue(.sent, bot: bot, generation: generation, mute: isPlayMode)
+        }
+        replyPlayedAt[bot.id] = nil
+        activeError = nil
+        if !interrupted {
+            statusBanner = isPlayMode ? "Mic off." : nil
+            phase = isPlayMode ? .idle : .listening(hasDraft: false)
+            if !isPlayMode { scheduleIdleCutoff(for: bot) }
+        }
+        voiceWake.removeValue(forKey: bot.id)?.cancel()
+        VoiceDiagnostics.record("send", "\(bot.id) \(item.messageId) \(item.text)")
+        publishState()
+        resumeVoiceOutbox()
+    }
+
+    private func stopVoiceOutbox() {
+        for task in voiceTasks.values { task.cancel() }
+        for task in voiceWake.values { task.cancel() }
+        voiceTasks.removeAll()
+        voiceWake.removeAll()
+    }
+
+    private func resumeVoiceOutbox(reconnected: Bool = false) {
+        guard hasStartedT3Observer, let sender = transport as? any RoutedVoiceTransport else { return }
+        for bot in bots {
+            if reconnected { voiceWake.removeValue(forKey: bot.id)?.cancel() }
+            guard voiceTasks[bot.id] == nil, voiceWake[bot.id] == nil,
+                  let item = botStates[bot.id]?.outbox.first(where: { $0.failure == nil }) else { continue }
+            if let deadline = item.retryAfter, deadline > clock.now {
+                wakeVoice(bot, at: deadline)
+                continue
+            }
+            guard !voiceAuthPaused, !pathWasDown else { continue }
+            voiceTasks[bot.id] = Task { [weak self] in
+                await self?.sendVoice(item, for: bot, via: sender)
+            }
+        }
+    }
+
+    private func wakeVoice(_ bot: BotProfile, at deadline: Date) {
+        voiceWake[bot.id] = Task { [weak self, clock] in
+            do { try await clock.sleep(for: max(0, deadline.timeIntervalSince(clock.now))) } catch { return }
+            await self?.retryVoice(bot)
+        }
+    }
+
+    private func retryVoice(_ bot: BotProfile) {
+        guard !Task.isCancelled else { return }
+        voiceWake[bot.id] = nil
+        resumeVoiceOutbox()
+    }
+
+    private func sendVoice(_ item: VoiceOutboxItem, for bot: BotProfile, via sender: any RoutedVoiceTransport) async {
+        let id = item.messageId
+        defer {
+            if !Task.isCancelled {
+                voiceTasks[bot.id] = nil
+                if botStates[bot.id]?.sendingVoiceID == id { botStates[bot.id]?.sendingVoiceID = nil }
+                if slowWaitRunKey == id, botStates[bot.id]?.primaryActiveRun?.userMessageId != id {
+                    cancelSlowWaitTimer()
+                }
+                if botStates[bot.id]?.outbox.contains(where: { $0.messageId == id && $0.failure == nil }) != true {
+                    voiceAttempts[id] = nil
+                    voiceCueSessions[id] = nil
+                }
+                publishState()
+                releaseBufferedHistory(for: bot)
+                resumeVoiceOutbox()
+            }
+        }
+        guard !Task.isCancelled, let index = botStates[bot.id]?.outbox.firstIndex(of: item) else { return }
+        guard !item.routeId.isEmpty, bots.contains(where: { $0.id == bot.id && $0.routeId == item.routeId }) else {
+            voiceCue(.error, bot: bot, generation: voiceCueSessions[id])
+            botStates[bot.id]?.outbox[index].failure = "The chat destination changed."
+            botStates[bot.id]?.outboxDirty = true
+            return
+        }
+        botStates[bot.id]?.sendingVoiceID = id
+        if voiceCueSessions[id] == sessionGeneration, activeBotId == bot.id, !followUpStarted,
+           botStates[bot.id]?.draft.isEmpty == true, activeScribe != nil || isPlayMode {
+            startSlowWaitCues(for: bot, runKey: id)
+        }
+        botStates[bot.id]?.phoneMessages.insert(id)
+        publishState()
+        do {
+            let result = try await sender.dispatchVoice(item, threadId: bot.threadId)
+            guard !Task.isCancelled, var state = botStates[bot.id],
+                  state.outbox.contains(item) || state.acceptedUserMessageIds.contains(id) else { return }
+            state.reconcileAcceptedUserMessage(id, botId: bot.id, at: item.createdAt,
+                                               supersedesRuns: result.runId != nil, queue: &pendingUpdates)
+            if let canonical = result.userMessageId { state.attachReceipt(canonical, to: id) }
+            if let run = result.runId, !state.settledUserMessageIds.contains(id), !state.settledRunIDs.contains(run),
+               state.existingRun(runId: run, userMessageId: id) == nil {
+                state.upsertRun(.working(runId: run, userMessageId: id, startedAt: clock.now))
+            }
+            botStates[bot.id] = state
+            if voiceCueSessions[id] == sessionGeneration, activeBotId == bot.id,
+               activeScribe != nil || (isPlayMode && foreground),
+               !audioSuspendedByDisconnect, !isPausedPhase, !isCurrentlySpeaking, !followUpStarted,
+               state.draft.isEmpty, !state.isCommittingOrDispatching, let run = state.primaryActiveRun {
+                restorePhaseForActiveRun(run, bot: bot)
+            }
+        } catch {
+            guard !Task.isCancelled, let index = botStates[bot.id]?.outbox.firstIndex(of: item) else { return }
+            let http = error as? MessageHTTPFailure
+            VoiceDiagnostics.record("dispatch.error", "\(id) \(http?.status ?? (error as NSError).code)")
+            let attempt = voiceAttempts[id, default: 0] + 1
+            voiceAttempts[id] = attempt
+            let rejected = http?.rejected == true ? min(3, (item.rejectionCount ?? 0) + 1) : 0
+            if item.retryAfter != http?.retryAfter || rejected != (item.rejectionCount ?? 0) {
+                botStates[bot.id]?.outbox[index].retryAfter = http?.retryAfter
+                botStates[bot.id]?.outbox[index].rejectionCount = rejected
+                botStates[bot.id]?.outboxDirty = true
+            }
+            if attempt == 1 || rejected >= 3 || http?.transient == false {
+                voiceCue(.error, bot: bot, generation: voiceCueSessions[id])
+            }
+            if http?.status == 401 || http?.status == 403 || (error as? URLError)?.code == .userAuthenticationRequired {
+                voiceAuthPaused = true
+                activeError = "Reconnect your account to send saved messages."
+                return
+            }
+            if rejected >= 3 {
+                botStates[bot.id]?.outbox[index].failure = "Check the chat before sending a new copy."
+                botStates[bot.id]?.outbox[index].retryable = true
+                botStates[bot.id]?.outboxDirty = true
+                return
+            }
+            if let http, !http.transient {
+                botStates[bot.id]?.outbox[index].failure = http.status == 409
+                    ? "The destination or message changed." : "Server rejected the message (HTTP \(http.status))."
+                botStates[bot.id]?.outboxDirty = true
+                return
+            }
+            if (error as? URLError)?.code == .notConnectedToInternet { watchDeliveryConnection() }
+            let delay = min(60, pow(2.0, Double(min(attempt, 6))))
+            wakeVoice(bot, at: max(clock.now.addingTimeInterval(delay), http?.retryAfter ?? .distantPast))
+        }
+    }
+
+    private func reserveVoice(_ currentState: PerBotState, draftText: String, messageId: String) -> PendingDispatch {
+        var context: [String] = []
+        if let note = currentState.unheard {
+            context.append(note)
+        } else if currentState.isBusy || !currentState.pendingRepliesToSpeak.isEmpty {
+            context.append("The user has not heard the previous answer.")
+        }
+        if currentState.mixedSpeech {
+            context.append("The transcript may include speaker echo. Ignore echoed fragments of your previous answer.")
+        }
+        let prefix = context.isEmpty ? "" : "<voice_context>\(context.joined(separator: " "))</voice_context>\n"
+        return PendingDispatch(
+            commandId: "cmd-\(UUID().uuidString.lowercased())",
+            messageId: messageId,
+            text: draftText,
+            wrappedText: VoicePromptBuilder.wrapUserMessage(prefix + draftText),
+            expectedRevision: currentState.draft.revision,
+            committedSegmentCount: currentState.draft.committedSegments.count,
+            inFlight: true
+        )
     }
 
     private func dispatchActiveDraft(enterPlay: Bool = false, alreadyCommitted: Bool = false) async {
@@ -4167,7 +4498,7 @@ public actor VoiceSessionEngine {
         let messageId = retry?.messageId ?? "msg-\(UUID().uuidString.lowercased())"
         botStates[bot.id]?.dispatchingMessageID = messageId
         startSlowWaitCues(for: bot, runKey: messageId)
-        if retry == nil {
+        if retry == nil, draftStore == nil || answerID != nil {
             // Audio playback must never delay the capture handoff or dispatch.
             Task { [audioCues] in
                 await audioCues.playEarcon(.sent)
@@ -4207,6 +4538,7 @@ public actor VoiceSessionEngine {
         cancelPreparation()
         clearAfterBargeIn()
         cancelPauseEvaluationTimer()
+        if draftStore != nil, answerID == nil { finalizingVoice = (bot, messageId) }
         if alreadyCommitted {
             isPlayMode = true
             if activeScribe != nil { await stopListeningPipeline(preserveProvisional: false) }
@@ -4216,6 +4548,10 @@ public actor VoiceSessionEngine {
             VoiceDiagnostics.record("send.finalize", "\(bot.id) \(finalizationStart.duration(to: .now))")
         }
 
+        if draftStore != nil, answerID == nil {
+            guard finalizingVoice?.messageID == messageId else { return }
+            finalizingVoice = nil
+        }
         guard sessionGeneration == dispatchSessionGeneration,
               !audioSuspendedByDisconnect,
               !isPausedPhase,
@@ -4252,25 +4588,11 @@ public actor VoiceSessionEngine {
             existing.inFlight = true
             reservation = existing
         } else {
-            var context: [String] = []
-            if let note = currentState.unheard {
-                context.append(note)
-            } else if currentState.isBusy || !currentState.pendingRepliesToSpeak.isEmpty {
-                context.append("The user has not heard the previous answer.")
-            }
-            if currentState.mixedSpeech {
-                context.append("The transcript may include speaker echo. Ignore echoed fragments of your previous answer.")
-            }
-            let prefix = context.isEmpty ? "" : "<voice_context>\(context.joined(separator: " "))</voice_context>\n"
-            reservation = PendingDispatch(
-                commandId: "cmd-\(UUID().uuidString.lowercased())",
-                messageId: messageId,
-                text: draftText,
-                wrappedText: VoicePromptBuilder.wrapUserMessage(prefix + draftText),
-                expectedRevision: currentState.draft.revision,
-                committedSegmentCount: currentState.draft.committedSegments.count,
-                inFlight: true
-            )
+            reservation = reserveVoice(currentState, draftText: draftText, messageId: messageId)
+        }
+        if let draftStore {
+            enqueueVoice(reservation, for: bot, store: draftStore)
+            return
         }
         linkRequest = (reservation.messageId, sessionGeneration)
         reservationMessageId = reservation.messageId
@@ -4644,8 +4966,8 @@ public actor VoiceSessionEngine {
                 state.settledUserMessageIds.insert(userMessageId)
             }
             if existing == nil { state.turns.append(turn) }
-            // History may have been replayed before the owned run finished.
-            let alreadyPlayed = messageId.flatMap { state.replayedHistoryIDs.remove($0) } != nil
+            // Live history or Replay may have spoken the final during a lost-ACK retry.
+            let alreadyPlayed = messageId.flatMap { state.spokenHistoryIDs.remove($0) } != nil
             if let messageId {
                 state.terminalIDs[runId] = messageId
                 state.handledIDs.insert(messageId)
@@ -4799,6 +5121,7 @@ public actor VoiceSessionEngine {
 
         case .reconnected:
             resumePhotos(reconnected: true)
+            resumeVoiceOutbox(reconnected: true)
             // If our own bounded reconnect loop is actively awaiting thread synchronization,
             // keep its single retry budget alive until synchronization actually succeeds!
             if t3ReconnectTask != nil {
@@ -4825,6 +5148,7 @@ public actor VoiceSessionEngine {
             }
 
         case .authExpired:
+            voiceAuthPaused = true
             photoAuthPaused = true
             cancelT3ReconnectTask()
             cancelSlowWaitTimer()
@@ -5498,6 +5822,8 @@ public actor VoiceSessionEngine {
             if runKey == historyWaitKey {
                 if let state = botStates[botId], shouldTickForHistory(state) { return true }
             } else if case .working = phase { return true }
+            if !followUpStarted, botStates[botId]?.sendingVoiceID == runKey,
+               phase.isListeningLike || isPlayMode { return true }
             if phase.isListeningLike, !followUpStarted, botStates[botId]?.dispatchingMessageID == runKey { return true }
         }
         cancelSlowWaitTimer()

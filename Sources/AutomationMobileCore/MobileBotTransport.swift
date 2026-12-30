@@ -1,11 +1,16 @@
 import Foundation
 import ImageIO
 
-struct PhotoHTTPFailure: Error {
+struct MessageHTTPFailure: Error {
     let status: Int
     let retryAfter: Date?
 
-    init(_ response: HTTPURLResponse, now: Date = Date()) {
+    let rejected: Bool
+    var transient: Bool { status == 408 || status == 429 || (500...599).contains(status) }
+
+    init(_ response: HTTPURLResponse, data: Data = Data(), now: Date = Date()) {
+        let body = try? JSONDecoder().decode([String: [String: String]].self, from: data)
+        rejected = response.statusCode == 503 && body?["error"]?["code"] == "dispatch_rejected"
         status = response.statusCode
         let value = response.value(forHTTPHeaderField: "Retry-After") ?? ""
         if let seconds = UInt32(value) {
@@ -106,7 +111,11 @@ struct BotHistorySnapshot: Sendable {
 }
 
 /// The voice engine calls its local routing key threadId. Only bot IDs cross the wire.
-public actor MobileBotTransport: T3VoiceTransport, BotLiveHistorySource, PhotoMessageTransport {
+protocol RoutedVoiceTransport: Sendable {
+    func dispatchVoice(_ item: VoiceOutboxItem, threadId: String) async throws -> T3DispatchResult
+}
+
+public actor MobileBotTransport: T3VoiceTransport, RoutedVoiceTransport, BotLiveHistorySource, PhotoMessageTransport {
     private struct Message: Encodable {
         let commandId, messageId, text: String
         let imageJPEGBase64: String?
@@ -230,9 +239,19 @@ public actor MobileBotTransport: T3VoiceTransport, BotLiveHistorySource, PhotoMe
     public func waitUntilSynchronized(threadId: String) {}
 
     public func dispatchUserMessage(threadId: String, text: String, commandId: String, messageId: String) async throws -> T3DispatchResult {
+        try await sendText(threadId, text, commandId, messageId, routeID: nil)
+    }
+
+    func dispatchVoice(_ item: VoiceOutboxItem, threadId: String) async throws -> T3DispatchResult {
+        guard !item.routeId.isEmpty else { throw URLError(.badURL) }
+        return try await sendText(threadId, item.wrappedText, item.commandId, item.messageId, routeID: item.routeId)
+    }
+
+    private func sendText(_ threadId: String, _ text: String, _ commandId: String, _ messageId: String,
+                          routeID: String?) async throws -> T3DispatchResult {
         var post = try messageRequest(threadId)
         post.networkServiceType = .responsiveData
-        post.httpBody = try Self.body(text, commandId, messageId)
+        post.httpBody = try Self.body(text, commandId, messageId, routeID: routeID)
         let epoch = generation
         let start = ContinuousClock.now
         let (data, response) = try await session.data(for: post)
@@ -258,7 +277,6 @@ public actor MobileBotTransport: T3VoiceTransport, BotLiveHistorySource, PhotoMe
         let start = ContinuousClock.now
         let (data, response) = try await photoSession.data(for: post, delegate: delegate)
         guard epoch == generation else { throw CancellationError() }
-        if let http = response as? HTTPURLResponse, http.statusCode != 200 { throw PhotoHTTPFailure(http) }
         return try accept(data, response, threadId, commandId, messageId, start)
     }
 
@@ -277,6 +295,7 @@ public actor MobileBotTransport: T3VoiceTransport, BotLiveHistorySource, PhotoMe
     private func messageRequest(_ threadId: String) throws -> URLRequest {
         var post = try request("v1", "mobile", "bots", threadId, "messages")
         post.httpMethod = "POST"
+        post.setValue("1", forHTTPHeaderField: "X-Mobile-Accepted-Receipt")
         post.setValue("application/json", forHTTPHeaderField: "Content-Type")
         return post
     }
@@ -292,6 +311,19 @@ public actor MobileBotTransport: T3VoiceTransport, BotLiveHistorySource, PhotoMe
     private func accept(_ data: Data, _ response: URLResponse, _ threadId: String, _ commandId: String,
                         _ messageId: String, _ start: ContinuousClock.Instant) throws -> T3DispatchResult {
         let epoch = generation
+        if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+            if http.statusCode == 202 {
+                struct Accepted: Decodable { let accepted: Bool; let userMessageId: String }
+                let receipt = try JSONDecoder().decode(Accepted.self, from: data)
+                guard receipt.accepted, !receipt.userMessageId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                else { throw URLError(.cannotParseResponse) }
+                VoiceDiagnostics.record("accepted", "\(messageId) HTTP 202 \(start.duration(to: .now))")
+                return T3DispatchResult(commandId: commandId, messageId: messageId, sequence: 0,
+                                        userMessageId: receipt.userMessageId)
+            }
+            if http.statusCode == 401 { try validate(response) }
+            throw MessageHTTPFailure(http, data: data)
+        }
         try validate(response)
         let receipt = try JSONDecoder().decode(Receipt.self, from: data)
         guard !receipt.runId.isEmpty else { throw URLError(.cannotParseResponse) }

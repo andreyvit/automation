@@ -54,12 +54,14 @@ Current mic order is USB, wired headset, phone, then wireless. Output order is w
 | Microphone off | A descending pair confirms mute by ear, distinct from Ready. Andrey via Mobile, 26 Dec 2026 at 13:58 · Build 24. |
 | Send | Dispatch started. Start the next thought now. Only the Sent indicator confirms acceptance. |
 | Soft tick | Still waiting. First at five seconds, then every five seconds, even on a slow connection. |
-| Error | Sending failed. Keep the draft available. |
+| Error | Saving or sending failed. The words stay in the draft or the [delivery queue](turn-taking.md#tt2). |
 | Reply waiting | A reply arrived during genuine dictation. Replay is available. |
 | Other chat | A distinct, pleasant, subtle sound for an unseen answer after sending in this session. Ignore untouched chats and old history. |
 | Before speech | Play once before each spoken message, even when several play back to back. |
 | Stop progress and stopped | Distinguish the gesture in progress from a completed stop. The old timed hold is gone. |
 | Device change | A short, distinctive mic-like sound during a session only. Try the previous output first. It may already be gone. |
+
+**Build 34 in source · 31 Dec 2026, pending phone release.** For voice messages, play Send after the phone saves the submission. Give one error cue if saving fails, the first delivery attempt fails or retries stop. Keep retries silent after Stop. See [TT2](turn-taking.md#tt2) for the incident and recovery choices.
 
 **USB mic warning · Mobile §4776, 25 Dec 2026, 15:52. Updated by Andrey at 17:25. Implemented, pending device verification.** While listening, play the device change sound once if the active USB mic disconnects and the same output remains available. Keep private output private.
 
