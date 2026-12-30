@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -74,9 +75,26 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request) {
 		RouteID                    routePin    `json:"routeId"`
 		Image                      messageJPEG `json:"imageJPEGBase64"`
 	}
+	// A photo upload can outlast the listener deadlines. Leave time to
+	// report a read timeout, then budget separately for the 20s dispatch.
+	ctl := http.NewResponseController(w)
+	readBy := time.Now().Add(time.Minute)
+	_ = ctl.SetReadDeadline(readBy)
+	_ = ctl.SetWriteDeadline(readBy.Add(5 * time.Second))
 	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxMessageBody))
 	d.DisallowUnknownFields()
-	if d.Decode(&input) != nil || d.Decode(new(any)) != io.EOF || strings.TrimSpace(input.CommandID) == "" || len(input.CommandID) > 256 || strings.TrimSpace(input.MessageID) == "" || len(input.MessageID) > 256 || strings.TrimSpace(input.Text) == "" || len(utf16.Encode([]rune(input.Text))) > 120000 {
+	decodeErr := d.Decode(&input)
+	var trailingErr error
+	if decodeErr == nil {
+		trailingErr = d.Decode(new(any))
+	}
+	_ = ctl.SetWriteDeadline(time.Now().Add(30 * time.Second))
+	var transport net.Error
+	if (errors.As(decodeErr, &transport) || errors.As(trailingErr, &transport)) && transport.Timeout() {
+		fail(w, 408, "request_timeout")
+		return
+	}
+	if decodeErr != nil || trailingErr != io.EOF || strings.TrimSpace(input.CommandID) == "" || len(input.CommandID) > 256 || strings.TrimSpace(input.MessageID) == "" || len(input.MessageID) > 256 || strings.TrimSpace(input.Text) == "" || len(utf16.Encode([]rune(input.Text))) > 120000 {
 		fail(w, 422, "invalid_request")
 		return
 	}
@@ -121,15 +139,30 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, "storage_error")
 		return
 	}
+	userID := bridge.HistoryID(thread, bridge.CommandKey("mobile:"+key))
 	if rec.Run == "" {
 		body, _ := bridge.VerbatimVoiceBody(input.Text)
 		a.record(rec, key, "submit", body)
-		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		// Once reserved, a phone disconnect must not cancel dispatch or
+		// prevent saving the result for a same-ID retry.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 20*time.Second)
 		defer cancel()
 		run, err := a.client.Submit(ctx, bridge.Message{Steer: true, ID: "mobile:" + key, Thread: thread, Text: input.Text, Photos: input.Image.photos()})
 		if err != nil || run == "" {
-			a.record(rec, key, "dispatch_unavailable", "")
-			fail(w, 503, "dispatch_unavailable")
+			code := "dispatch_unavailable"
+			if r.Header.Get("X-Mobile-Accepted-Receipt") == "1" {
+				if errors.Is(err, bridge.ErrAcceptedWithoutRun) {
+					// Leave the reservation open for same-ID run recovery.
+					a.record(rec, key, "accepted_without_run", "")
+					reply(w, 202, map[string]any{"accepted": true, "userMessageId": userID})
+					return
+				}
+				if errors.Is(err, bridge.ErrDispatchRejected) {
+					code = "dispatch_rejected"
+				}
+			}
+			a.record(rec, key, code, "")
+			fail(w, 503, code)
 			return
 		}
 		rec.Run = run
@@ -154,7 +187,6 @@ func (a *API) submit(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	userID := bridge.HistoryID(thread, bridge.CommandKey("mobile:"+key))
 	if rec.FollowID != "" {
 		key = rec.FollowID
 	}

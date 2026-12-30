@@ -3,6 +3,7 @@ package t3
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -132,14 +133,20 @@ func (c *Client) Submit(ctx context.Context, msg bridge.Message) (string, error)
 	}
 	err = ws.call(ctx, "orchestration.dispatchCommand", command, &receipt)
 	if err != nil {
+		if msg.Steer && errors.Is(err, ErrRejected) {
+			return "", fmt.Errorf("%w: %w", bridge.ErrDispatchRejected, err)
+		}
 		return "", err
 	}
-	if receipt.Sequence == nil || *receipt.Sequence < 0 {
+	if receipt.Sequence == nil || *receipt.Sequence < 0 || (msg.Steer && *receipt.Sequence == 0) {
 		return "", ErrProtocol
 	}
 	id, err := lookup()
 	if err == nil && id == "" {
-		return "", fmt.Errorf("%w: accepted message has no run", ErrProtocol)
+		err = fmt.Errorf("%w: accepted message has no run", ErrProtocol)
+	}
+	if msg.Steer && err != nil {
+		return "", fmt.Errorf("%w: %w", bridge.ErrAcceptedWithoutRun, err)
 	}
 	return id, err
 }

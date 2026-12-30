@@ -4,8 +4,16 @@ package bridge
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"strings"
+)
+
+// Steer submissions distinguish the dispatch RPC from the subsequent run
+// lookup. Both markers wrap the original error at the call site.
+var (
+	ErrAcceptedWithoutRun = errors.New("dispatch accepted without a known run")
+	ErrDispatchRejected   = errors.New("dispatch rejected")
 )
 
 // CommandKey is also the ID of the user message T3 stores.

@@ -53,7 +53,7 @@ All `4xx` / `5xx` responses return JSON:
 |---|---|---|
 | `200 OK` / `201 Created` | Request succeeded; MUST include typed JSON ACK body. | Validate JSON body; mark succeeded. |
 | `204 No Content` | Request succeeded with empty body. | Mark succeeded only when body is empty. |
-| `202 Accepted` | Alert accepted for APNs dispatch (see §4). | Inspect per-device APNs result. |
+| `202 Accepted` | Alert accepted for APNs dispatch (see §4), or mobile message accepted without a known run. | Inspect per-device APNs result for alerts. For messages see the opt-in receipt below. |
 | `401 Unauthorized` | Missing, invalid, or expired Bearer token. | Permanent auth error: surface in Settings; stop hot-retrying until token is updated. |
 | `403 Forbidden` | Valid Bearer token that lacks the required scope (`mobile:device` vs `mobile:alerts`). | Permanent config error: surface in Settings; do not retry. |
 | `409 Conflict` | Monotonic write rejected (stale `exportedAt`, `dayComplete: true → false` downgrade, or empty/partial drop). MUST include server state metadata (`currentExportedAt`, `currentDayComplete` on Health routes). | Validate JSON body; reconcile local state from server's `currentExportedAt` / `currentDayComplete` (never blindly mark rejected local state as accepted). |
@@ -501,6 +501,16 @@ Automation Server maps each bot ID to a T3 thread. The phone needs only the enro
 
 - `POST /v1/mobile/bots/{botID}/messages` accepts JSON `{commandId,messageId,text}` with optional `imageJPEGBase64` and `routeId`. Reuse both IDs (1–256 bytes), the exact text and identical image bytes on ambiguous failure. HTTP 200 returns `{userMessageId,runId,queued}`. The opaque run ID belongs to this installation and bot. A follow-up steers active work. For a shared run ID, keep one stream and associate its answer with the latest accepted message.
 - `GET /v1/mobile/bots/{botID}/runs/{runId}` streams newline-delimited JSON objects with `type` and `text`. Ignore empty progress heartbeats. A terminal `completed` carries the full reply and `failed` carries the reason. On interrupted streams reopen the same GET. The server replays finished answers.
+
+### Build 34 acceptance receipt (text and photos)
+
+A message body has 60 seconds to arrive. Retry **408** `request_timeout` with the same frozen request. Complete invalid or oversized payloads still return 422.
+
+After authentication, full validation and durable reservation, the server can finish dispatch and save the run even if the phone disconnects. Dispatch has its own 20-second deadline. Stop ends playback and listening. Discarding a photo stops future retries. Neither revokes a submitted message.
+
+Send `X-Mobile-Accepted-Receipt: 1` on the message POST. A known run still returns 200. Only a successful T3 `message.dispatch` with a positive integer sequence followed by a failed or empty run lookup returns **202** `{"accepted":true,"userMessageId":"…"}`. This includes a steer that has aged out of the projection. The ID is identical to the 200 history ID. Mark the message accepted. There is no run to stream yet. Replaying the same frozen request can recover a 200 when the run becomes visible.
+
+With this header, **503** `dispatch_rejected` means the dispatch RPC explicitly returned a rejection. Other dispatch failures, including an upload failure, lost response or invalid sequence, remain **503** `dispatch_unavailable`. Without opt-in all these cases and missing runs retain **503** `dispatch_unavailable`. Never infer acceptance from a 503.
 
 ### Pin a delayed send to the confirmed destination
 
