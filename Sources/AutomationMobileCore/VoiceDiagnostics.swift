@@ -65,23 +65,17 @@ public final class VoiceDiagnostics: @unchecked Sendable {
         timer?.schedule(wallDeadline: .now() + max(0.1, delay))
     }
 
-    static func scrub(_ text: String) -> String {
-        // Never retain even a short or truncated encoded image.
-        if text.range(of: #"(?i)jpegBase64|data:image/|/9j/|iVBORw0KGgo"#, options: .regularExpression) != nil {
-            return "[redacted]"
-        }
-        return text.replacingOccurrences(of: #"(?i)(?:\b(?:authorization|bearer|password|passwd|[\w-]*(?:token|secret|api[_ -]?key)|elevenLabsKey|jevKey|otp|pin|пароль|токен)\b["' :=]+[\s\S]*|(?:https?|automationmobile)://\S+|\b(?:sk-|ghp_|eyJ)[\w.\-]+|\b(?!(?:msg|cmd)-[0-9a-f-]{36}\b)[a-z0-9+/=_-]{40,})"#,
-                                  with: "[redacted]", options: .regularExpression)
-    }
-
     func append(_ event: String, _ detail: String, at date: Date) {
         queue.async { [self] in
             var stmt: OpaquePointer?
             defer { sqlite3_finalize(stmt) }
             guard sqlite3_prepare_v2(db, "INSERT INTO events VALUES(?,?,?,?)", -1, &stmt, nil) == SQLITE_OK else { return }
             sqlite3_bind_double(stmt, 1, date.timeIntervalSince1970)
-            for (i, value) in [session, Self.scrub(event), Self.scrub(detail)].enumerated() {
-                sqlite3_bind_text(stmt, Int32(i+2), value, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            // An explicit UTF-8 byte count preserves embedded NULs in the original text.
+            let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+            for (i, value) in [session, event, detail].enumerated() {
+                guard sqlite3_bind_text64(stmt, Int32(i + 2), value, UInt64(value.utf8.count),
+                                          transient, UInt8(SQLITE_UTF8)) == SQLITE_OK else { return }
             }
             if sqlite3_step(stmt) == SQLITE_DONE { purge(date) }
         }

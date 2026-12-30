@@ -130,7 +130,9 @@ The phone keeps the last 64 timing events locally to distinguish missed wakeups 
 
 ## PHN-8 · Diagnose voice failures privately
 
-**Relayed request · Mobile §2421, 2440, 2505–23. Server §669–715, 1160–73.** Keep a rolling 72 hours on phone and server, including across restarts. Correlate timestamped partial, corrected and rejected speech, replies, playback and interruption positions, controls, delays and errors. Keep photo contents and secrets out. Spoken secret detection is imperfect. Raw audio was not requested.
+**Original relayed request · Mobile §2421, 2440, 2505–23. Server §669–715, 1160–73.** Keep a rolling 72 hours on phone and server, including across restarts. Correlate timestamped partial, corrected and rejected speech, replies, playback and interruption positions, controls, delays and errors. Keep photo contents and secrets out. Spoken secret detection is imperfect. Raw audio was not requested.
+
+**Andrey via Chief · 31 Dec 2026 · Implemented, pending phone installation.** To investigate lost dictation, keep exactly the event names and details already passed to the phone’s private `VoiceDiagnostics` log. Filtering could erase an entire transcript. Preserve long text, line breaks and embedded NULs. These records can contain URLs and spoken secrets. Keep the same 72-hour expiry and backup exclusion. Collect no new events, recordings or attachments. Server filtering stays unchanged.
 
 A server completion alone cannot show whether the phone played anything. Compare the phone's playback record before attributing silence to the network, a muted mode or an interruption. Report timing and findings without exposing private conversations.
 
