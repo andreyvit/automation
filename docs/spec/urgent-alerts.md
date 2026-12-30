@@ -50,6 +50,8 @@ Show a small spinner in the chosen button without moving the labels. Send one de
 
 **29 Dec 2026, 15:46 · Build 31 release check.** After an in-place update on Andrey’s iPhone, `devicectl` confirmed Automation 0.1.0 (31) and launched the app. No live page was sent. The new response buttons and the card after alarm Stop still need a live check.
 
+**Andrey by voice · 30 Dec 2026 · Build 33.** Put **Not now** (declined) on the left and **I’m on it** (accepted) on the right. Keep the same order when the buttons stack. `devicectl` confirmed 0.1.0 (33) on Andrey’s iPhone 16 after the update. No live page was sent.
+
 A passive arrival, an obscured or queued card, recovery from a transient interruption and swiping away do not count. Opening the gentle alert must prevent escalation.
 
 **Implementation contract · Mobile §3763–89, 3822–34, 3851–83.** Stop locally first, even offline. Remember every stopped attempt across restarts. Silence its chime, cancel its pending or ringing alarm, and route promptly without waiting for the server. Retry acknowledgment in the background. When the phone cannot verify that an attempt is active, stay silent. Late retries cannot rearm it. The server may keep trying until it hears back.

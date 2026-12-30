@@ -105,8 +105,8 @@ struct UrgentAlertCard: View {
     }
 
     @ViewBuilder private var decisions: some View {
-        decisionButton(.accepted)
         decisionButton(.declined)
+        decisionButton(.accepted)
     }
 
     private func decisionButton(_ decision: PageDecision) -> some View {
