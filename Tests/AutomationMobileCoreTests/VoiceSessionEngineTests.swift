@@ -378,8 +378,18 @@ private actor FakeScribeSession: ScribeSessionProtocol {
         }
     }
 
+    private var suspendCommit = false
+    private var commitGate: CheckedContinuation<Void, Never>?
+    func holdCommit() { suspendCommit = true }
+    var commitHeld: Bool { commitGate != nil }
+    func releaseCommit() {
+        commitGate?.resume()
+        commitGate = nil
+    }
+
     func commit() async {
         commitCount += 1
+        if suspendCommit { await withCheckedContinuation { commitGate = $0 } }
         if emitCommitAutomatically, let text = autoEmitOnCommit {
             continuation.yield(.committed(text))
         }
@@ -1936,14 +1946,24 @@ final class VoiceSessionEngineTests: XCTestCase {
         await reopened.engine.shutdown()
     }
 
-    func testVoiceOutboxStopPauseDisconnectAndSwitchDuringFinalCommit() async throws {
-        for action in ["stop", "pause", "disconnect", "switch"] {
+    func testVoiceOutboxInterruptionsDuringFinalCommit() async throws {
+        for action in ["stop", "pause", "disconnect", "switch", "replay", "offline", "urgent", "discard"] {
             let store = voiceStore()
-            let h = await EngineHarness.make(draftStore: store)
+            let h = await EngineHarness.make(draftStore: store, historyCount: 1)
             await h.engine.tapOrb()
             await h.transport.failVoice(voiceHTTP(503, h.clock))
             let input = try XCTUnwrap(h.scribeFactory.latestSession)
             await input.setEmitCommitAutomatically(false)
+            if action == "offline" {
+                // Exhaust the reconnect budget just inside the final commit window.
+                await h.transport.setConnected(false)
+                await h.transport.setShouldFailReconnect(true)
+                await h.transport.emit(.disconnected(reason: "drop"))
+                for delay in [1.0, 2.0, 4.0] {
+                    await h.clock.waitUntil { h.clock.hasSleeper(dueIn: delay) }
+                    await h.clock.advance(by: delay == 4 ? 3.75 : delay)
+                }
+            }
             try await dictate("Final words", h)
             let send = Task { await h.engine.tapOrb() }
             await h.clock.waitUntil { await input.commitCount == 1 }
@@ -1951,12 +1971,59 @@ final class VoiceSessionEngineTests: XCTestCase {
             case "stop": await h.engine.stopSession()
             case "pause": await h.engine.longPressOrb()
             case "disconnect": await h.engine.handleAudioRouteDisconnected()
+            case "replay": await h.engine.replayTurn(id: "bot-chief-0")
+            case "urgent": await h.engine.startListeningForBot(id: EngineHarness.helperBot.id)
+            case "offline":
+                await h.clock.advance(by: 0.25)
+                await h.clock.waitUntil {
+                    if case .offline = await h.engine.currentState().phase { return true }
+                    return false
+                }
+            case "discard": await h.engine.stopSession(preserveDraft: false)
             default: await h.engine.selectBot(id: EngineHarness.helperBot.id)
             }
             await send.value
+            if action == "discard" {
+                let attempts = await h.transport.attemptedDispatches
+                XCTAssertTrue(attempts.isEmpty)
+                XCTAssertTrue(try store.loadOutbox(EngineHarness.chiefBot).isEmpty)
+                await h.engine.shutdown()
+                continue
+            }
             await h.clock.waitUntil { await h.transport.attemptedDispatches.count == 1 }
             XCTAssertEqual(try store.loadOutbox(EngineHarness.chiefBot).map(\.text), ["Final words"], action)
             XCTAssertEqual(try store.load(EngineHarness.chiefBot), "")
+            await h.engine.shutdown()
+        }
+    }
+
+    func testVoiceOutboxUrgentSwitchFreezesSendBeforeOtherChatCanDiscardOrSend() async throws {
+        let first = EngineHarness.chiefBot
+        let second = BotProfile(id: "second", name: "Second", threadId: "second", environmentId: first.environmentId,
+                                voiceId: first.voiceId, accentHex: first.accentHex, turnPolicy: .brisk, pinned: true, routeId: "B")
+        for discard in [true, false] {
+            let store = voiceStore()
+            let h = await EngineHarness.make(draftStore: store, profiles: [first, second])
+            await h.transport.failVoice(voiceHTTP(503, h.clock))
+            await h.engine.tapOrb()
+            let input = try XCTUnwrap(h.scribeFactory.latestSession)
+            await input.holdCommit()
+            try await dictate("First message", h)
+            let send = Task { await h.engine.tapOrb() }
+            await h.clock.waitUntil { await input.commitHeld }
+            let switched = await h.engine.startListeningForBot(id: second.id)
+            XCTAssertTrue(switched)
+            let queued = try store.loadOutbox(first)
+            XCTAssertEqual(queued.map(\.text), ["First message"])
+            try await dictate("Second message", h)
+            if discard { await h.engine.stopSession(preserveDraft: false) }
+            else { await h.engine.tapOrb() }
+            await input.releaseCommit()
+            await send.value
+            XCTAssertEqual(try store.loadOutbox(first), queued)
+            XCTAssertEqual(try store.loadOutbox(second).map(\.text), discard ? [] : ["Second message"])
+            let attempts = await h.transport.attemptedDispatches
+            XCTAssertEqual(attempts.filter { $0.threadId == first.threadId }.map(\.messageId), queued.map(\.messageId))
             await h.engine.shutdown()
         }
     }
@@ -2053,6 +2120,50 @@ final class VoiceSessionEngineTests: XCTestCase {
         await h.engine.shutdown()
     }
 
+    func testVoiceOutboxMissingRouteSendRecoversOnRefresh() async throws {
+        let bot = EngineHarness.chiefBot, store = voiceStore()
+        let missing = BotProfile(id: bot.id, name: bot.name, threadId: bot.threadId, environmentId: bot.environmentId,
+                                 voiceId: bot.voiceId, accentHex: bot.accentHex, turnPolicy: .brisk, pinned: true)
+        let h = await EngineHarness.make(draftStore: store, profiles: [missing])
+        await h.engine.tapOrb()
+        try await dictate("Keep every word", h)
+        await h.engine.tapOrb()
+        let blocked = await h.engine.currentState()
+        XCTAssertNotNil(blocked.activeError)
+        XCTAssertEqual(blocked.liveDraftText, "Keep every word")
+        await h.engine.updateBots([bot])
+        let refreshed = await h.engine.currentState()
+        XCTAssertEqual(refreshed.liveDraftText, "Keep every word")
+        XCTAssertTrue(refreshed.recoveryDrafts.isEmpty)
+        let attempts = await h.transport.attemptedDispatches
+        XCTAssertTrue(attempts.isEmpty)
+        await h.engine.shutdown()
+        let reopened = await EngineHarness.make(draftStore: store)
+        let state = await reopened.engine.currentState()
+        XCTAssertEqual(state.liveDraftText, "Keep every word")
+        XCTAssertFalse(state.isCapturing)
+        await reopened.engine.shutdown()
+    }
+
+    func testVoiceOutboxRecoveryKeepsIdenticalDraftsSeparateAndLocal() async throws {
+        let bot = EngineHarness.chiefBot, store = voiceStore()
+        let missing = BotProfile(id: bot.id, name: bot.name, threadId: bot.threadId, environmentId: bot.environmentId,
+                                 voiceId: bot.voiceId, accentHex: bot.accentHex, turnPolicy: .brisk, pinned: true)
+        for request in ["first", "second"] {
+            try store.save("Same words", for: missing, requestId: request)
+            _ = try store.loadSnapshot(bot)
+        }
+        let h = await EngineHarness.make(draftStore: store)
+        let state = await h.engine.currentState()
+        XCTAssertEqual(state.recoveryDrafts, ["Same words", "Same words"])
+        XCTAssertTrue(state.liveDraftText.isEmpty)
+        XCTAssertTrue(state.pendingVoiceIDs.isEmpty)
+        await h.engine.selectBot(id: EngineHarness.helperBot.id)
+        let other = await h.engine.currentState()
+        XCTAssertTrue(other.recoveryDrafts.isEmpty)
+        await h.engine.shutdown()
+    }
+
     func testVoiceOutboxRouteChangeParksDraftAcrossRefreshAndRebuild() async throws {
         let original = EngineHarness.chiefBot, store = voiceStore()
         let changed = BotProfile(id: original.id, name: original.name, threadId: original.threadId,
@@ -2065,6 +2176,7 @@ final class VoiceSessionEngineTests: XCTestCase {
         await h.engine.updateBots([changed])
         let blank = await h.engine.currentState()
         XCTAssertEqual(blank.liveDraftText, "")
+        XCTAssertEqual(blank.recoveryDrafts, ["Only for A"])
         XCTAssertFalse(blank.isCapturing)
         await h.engine.tapOrb()
         try await dictate("Only for B", h)
@@ -2076,6 +2188,7 @@ final class VoiceSessionEngineTests: XCTestCase {
         await rebuilt.engine.updateBots([original])
         let returned = await rebuilt.engine.currentState()
         XCTAssertEqual(returned.liveDraftText, "Only for A")
+        XCTAssertEqual(returned.recoveryDrafts, ["Only for B"])
         XCTAssertEqual(try store.load(changed), "Only for B")
         await rebuilt.engine.shutdown()
     }

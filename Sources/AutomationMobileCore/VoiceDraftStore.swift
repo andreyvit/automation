@@ -33,25 +33,52 @@ public struct VoiceDraftStore: Sendable {
             let requestId: String?
         }
         private(set) var parked: [String: Draft]?
+        private(set) var unassigned: [Draft]?
+        var hasRecovery: Bool { parked?.isEmpty == false || unassigned?.isEmpty == false }
+        var hadRoute: Bool?
 
-        // The queue spans routes so old sends stay recoverable. A draft and its
-        // question belong to one route. Reserve "" for a missing route, and nil
-        // for legacy snapshots whose destination has never been recorded.
-        mutating func select(_ route: String) throws {
-            if !text.isEmpty && draftRouteId == nil {
-                if !route.isEmpty { draftRouteId = route }
-                return
-            }
-            guard draftRouteId != route else { return }
-            if let previous = draftRouteId, !text.isEmpty {
+        var recoveryDrafts: [(routeID: String, text: String)] {
+            let previous = (parked ?? [:]).sorted { $0.key < $1.key }.map { ($0.key, $0.value.text) }
+            return previous + (unassigned ?? []).map { ("", $0.text) }
+        }
+
+        mutating func parkActive() throws {
+            let draft = Draft(text: text, requestId: requestId)
+            if let previous = draftRouteId, !previous.isEmpty {
                 guard parked?[previous] == nil else { throw CocoaError(.fileReadCorruptFile) }
                 if parked == nil { parked = [:] }
-                parked?[previous] = Draft(text: text, requestId: requestId)
+                parked?[previous] = draft
+            } else {
+                if unassigned == nil { unassigned = [] }
+                unassigned?.append(draft)
+            }
+            draftRouteId = nil
+        }
+
+        // Missing routing information never detaches a draft from its chat.
+        // Return true when ownership must persist the new selection, so that a
+        // later missing route cannot pick up the previous chat's draft.
+        @discardableResult
+        mutating func select(_ route: String) throws -> Bool {
+            guard !route.isEmpty else { return false }
+            guard draftRouteId != route else { return false }
+            guard !text.isEmpty || parked?[route] != nil else { return false }
+            if !text.isEmpty {
+                // Legacy drafts (nil) include answers already tied to a question.
+                // Newly unbound answers ("") must never follow a different question.
+                let legacy = draftRouteId == nil
+                if legacy || (draftRouteId == "" && requestId == nil),
+                   hadRoute != true, outbox.isEmpty, !hasRecovery {
+                    draftRouteId = route
+                    return true
+                }
+                try parkActive()
             }
             let draft = parked?.removeValue(forKey: route)
             text = draft?.text ?? ""
             requestId = draft?.requestId
             draftRouteId = draft == nil ? nil : route
+            return true
         }
     }
 
@@ -62,6 +89,7 @@ public struct VoiceDraftStore: Sendable {
     private final class Versions: @unchecked Sendable {
         // Access only under VoiceDraftStore.lock.
         var retired = Set<URL>()
+        var knownRoutes = Set<URL>()
         var seen: [URL: SHA256.Digest] = [:]
     }
     private let versions = Versions()
@@ -101,16 +129,17 @@ public struct VoiceDraftStore: Sendable {
             let target = try file(bot)
             var (snapshot, version) = try read(target)
             let route = bot.routeId ?? ""
-            let pinLegacy = !snapshot.text.isEmpty && snapshot.draftRouteId == nil && !route.isEmpty
-            try snapshot.select(route)
+            let changed = try snapshot.select(route)
             if takeOwnership {
                 guard !versions.retired.contains(target) else { throw Failure.staleSnapshot }
-                if pinLegacy {
+                if changed {
                     version = SHA256.hash(data: try write(snapshot, to: target))
                 }
                 if let previous = Self.writers.object(forKey: target as NSURL), previous !== versions {
+                    if previous.knownRoutes.contains(target) { versions.knownRoutes.insert(target) }
                     previous.retired.insert(target)
                 }
+                if !route.isEmpty { versions.knownRoutes.insert(target) }
                 Self.writers.setObject(versions, forKey: target as NSURL)
             }
             versions.seen[target] = version
@@ -129,9 +158,13 @@ public struct VoiceDraftStore: Sendable {
 
     func save(_ text: String, for bot: BotProfile, requestId: String? = nil) throws {
         try update(bot) { snapshot in
+            if bot.routeId?.isEmpty != false, !text.isEmpty, !snapshot.text.isEmpty,
+               requestId != snapshot.requestId {
+                try snapshot.parkActive()
+            }
             snapshot.text = text
             snapshot.requestId = text.isEmpty ? nil : requestId
-            snapshot.draftRouteId = text.isEmpty ? nil : (bot.routeId ?? "")
+            snapshot.draftRouteId = text.isEmpty ? nil : (snapshot.draftRouteId ?? bot.routeId ?? "")
         }
     }
 
@@ -169,6 +202,8 @@ public struct VoiceDraftStore: Sendable {
             var snapshot = current
             if let seen = versions.seen[target], seen != version { throw Failure.staleSnapshot }
             try snapshot.select(bot.routeId ?? "")
+            if bot.routeId?.isEmpty == false { versions.knownRoutes.insert(target) }
+            if versions.knownRoutes.contains(target) { snapshot.hadRoute = true }
             try change(&snapshot)
             let data = try write(snapshot, to: target)
             versions.seen[target] = SHA256.hash(data: data)
@@ -176,7 +211,7 @@ public struct VoiceDraftStore: Sendable {
     }
 
     private func write(_ snapshot: Snapshot, to target: URL) throws -> Data {
-        if snapshot.text.isEmpty && snapshot.outbox.isEmpty && snapshot.parked?.isEmpty != false {
+        if snapshot.text.isEmpty && snapshot.outbox.isEmpty && !snapshot.hasRecovery {
             do { try FileManager.default.removeItem(at: target) }
             catch CocoaError.fileNoSuchFile {}
             return Data()

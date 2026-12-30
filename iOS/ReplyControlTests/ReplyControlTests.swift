@@ -1,6 +1,29 @@
 import XCTest
 
 @MainActor final class ReplyControlTests: XCTestCase {
+    func testRecoveryCopiesDistinctDrafts() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--recovery"]
+        app.launch()
+        let first = app.buttons["Copy full draft 1 of 2"]
+        let second = app.buttons["Copy full draft 2 of 2"]
+        XCTAssertTrue(first.waitForExistence(timeout: 4))
+        XCTAssertTrue(app.staticTexts["Unsent draft from previous chat 2 of 2"].exists)
+        XCTAssertGreaterThanOrEqual(second.frame.height, 44)
+        XCTAssertLessThan(first.frame.maxY, second.frame.minY)
+        let result = app.staticTexts["result"]
+        second.tap()
+        XCTAssertEqual(result.label, "Full original")
+        app.buttons["Update second"].tap()
+        second.tap()
+        XCTAssertEqual(result.label, "Updated")
+        first.tap()
+        XCTAssertEqual(result.label, "Full original")
+        XCTAssertEqual(app.otherElements["Current draft"].value as? String, "Draft")
+        XCTAssertFalse(app.buttons["Retry"].exists)
+        XCTAssertFalse(app.buttons["Send"].exists)
+    }
+
     func testIndependentDeliveryAndCopy() {
         let app = XCUIApplication()
         app.launchArguments = ["--delivery"]

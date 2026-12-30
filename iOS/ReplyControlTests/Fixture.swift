@@ -7,6 +7,8 @@ import SwiftUI
                 HistoryFixture()
             } else if CommandLine.arguments.contains("--delivery") {
                 DeliveryFixture()
+            } else if CommandLine.arguments.contains("--recovery") {
+                RecoveryFixture()
             } else {
                 Chat()
             }
@@ -68,6 +70,26 @@ private struct DeliveryFixture: View {
             Button("Fail first") { failed = true }
             Button("Allow retry") { retryable = true }
             if copied { Text("Copied exact original") }
+        }
+        .frame(width: 224)
+        .preferredColorScheme(.dark)
+    }
+}
+
+private struct RecoveryFixture: View {
+    private let original = "First line.\nSecond line.\n*Hidden* ending.  "
+    @State private var updated = false
+    @State private var result = "Ready"
+
+    var body: some View {
+        VStack {
+            RecoveryDrafts(drafts: [original, updated ? "Changed" : original]) {
+                let copied = UIPasteboard.general.string
+                result = copied == original ? "Full original" : copied == "Changed" ? "Updated" : "Wrong"
+            }
+            DictationText(source: "Current draft", fontSize: 22, delivery: .draft)
+            Button("Update second") { updated = true }
+            Text(result).accessibilityIdentifier("result")
         }
         .frame(width: 224)
         .preferredColorScheme(.dark)

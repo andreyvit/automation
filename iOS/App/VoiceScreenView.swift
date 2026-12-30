@@ -75,6 +75,43 @@ private struct DictationRow: View {
     }
 }
 
+private struct RecoveryDrafts: View {
+    let drafts: [String]
+    let didCopy: () -> Void
+
+    var body: some View {
+        ForEach(Array(drafts.enumerated()), id: \.offset) { index, text in
+            let number = drafts.count > 1 ? " \(index + 1) of \(drafts.count)" : ""
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Unsent draft from previous chat\(number)")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.orange)
+                HStack(spacing: 12) {
+                    Text(verbatim: text)
+                        .font(.subheadline)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        UIPasteboard.general.string = text
+                        UIAccessibility.post(notification: .announcement, argument: "Copied")
+                        didCopy()
+                    } label: {
+                        Label("Copy", systemImage: "doc.on.doc")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .fixedSize()
+                    .accessibilityLabel("Copy full draft\(number)")
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+        }
+    }
+}
+
 private struct HistoryNotice: View {
     let state: VoiceHistoryState
     let isEmpty: Bool
@@ -1043,7 +1080,8 @@ struct VoiceScreenView: View {
             TranscriptScrollView(playback: transcriptPlayback, replayRequest: replayRequest) {
                 VStack(alignment: .leading, spacing: 18) {
                     HistoryNotice(state: voiceState.historyState,
-                                  isEmpty: transcript.isEmpty && voiceState.liveDraftPreview.isEmpty,
+                                  isEmpty: transcript.isEmpty && voiceState.liveDraftPreview.isEmpty
+                                      && voiceState.recoveryDrafts.isEmpty,
                                   retry: { appState.retryHistory() })
 
                     ForEach(transcript) { turn in
@@ -1069,6 +1107,7 @@ struct VoiceScreenView: View {
                         }
                     }
 
+                    RecoveryDrafts(drafts: voiceState.recoveryDrafts, didCopy: { copyConfirmation = UUID() })
 
                     if !voiceState.liveDraftPreview.isEmpty {
                         DictationText(source: voiceState.liveDraftPreview, fontSize: replyFontSize, delivery: .draft)

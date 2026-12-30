@@ -237,4 +237,87 @@ final class VoiceOutboxTests: XCTestCase {
         XCTAssertEqual(try store().loadDraft(a).requestId, "q")
         XCTAssertEqual(try store().load(a), "legacy")
     }
+
+    func testFirstKnownRouteAdoptsFreshDictationOnce() throws {
+        let missing = bot(route: nil), a = bot(route: "A"), b = bot(route: "B")
+        try store().save("fresh", for: missing)
+        let bound = try store().loadSnapshot(a)
+        XCTAssertEqual(bound.text, "fresh")
+        XCTAssertEqual(bound.draftRouteId, "A")
+        XCTAssertTrue(bound.recoveryDrafts.isEmpty)
+        let other = try store().loadSnapshot(b)
+        XCTAssertEqual(other.text, "")
+        XCTAssertEqual(other.recoveryDrafts.map(\.text), ["fresh"])
+        XCTAssertEqual(try store().load(a), "fresh")
+    }
+
+    func testPreviouslyKnownEmptyChatCannotRelabelLaterUnboundDraft() throws {
+        let original = store(), missing = store()
+        _ = try original.loadSnapshot(bot(route: "A"))
+        _ = try missing.loadSnapshot(bot(route: nil))
+        try missing.save("while disconnected", for: bot(route: nil))
+        let changed = try store().loadSnapshot(bot(route: "B"))
+        XCTAssertEqual(changed.text, "")
+        XCTAssertEqual(changed.recoveryDrafts.map(\.text), ["while disconnected"])
+    }
+
+    func testMissingRouteEditsStayWithOriginalChat() throws {
+        let missing = bot(route: nil), a = bot(route: "A"), b = bot(route: "B")
+        try store().save("start", for: a, requestId: "qA")
+        let offline = try store().loadSnapshot(missing)
+        XCTAssertEqual(offline.text, "start")
+        XCTAssertEqual(offline.draftRouteId, "A")
+        try store().save("edited", for: missing, requestId: "qA")
+        let returned = try store().loadSnapshot(a)
+        XCTAssertEqual(returned.text, "edited")
+        XCTAssertEqual(returned.requestId, "qA")
+        XCTAssertTrue(returned.recoveryDrafts.isEmpty)
+        try store().save("more edits", for: missing, requestId: "qA")
+        let changed = try store().loadSnapshot(b)
+        XCTAssertEqual(changed.text, "")
+        XCTAssertNil(changed.requestId)
+        XCTAssertEqual(changed.recoveryDrafts.map(\.routeID), ["A"])
+        XCTAssertEqual(changed.recoveryDrafts.map(\.text), ["more edits"])
+        XCTAssertEqual(try store().load(missing), "")
+        XCTAssertEqual(try store().load(a), "more edits")
+    }
+
+    func testDifferentQuestionDuringMissingRoutePreservesBothAnswers() throws {
+        let a = bot(route: "A")
+        try store().save("original", for: a, requestId: "qA")
+        try store().save("other", for: bot(route: nil), requestId: "unknown")
+        let returned = try store().loadSnapshot(a)
+        XCTAssertEqual(returned.text, "original")
+        XCTAssertEqual(returned.requestId, "qA")
+        XCTAssertEqual(returned.recoveryDrafts.map(\.text), ["other"])
+    }
+
+    func testNewUnboundAnswerNeverAdoptsKnownChat() throws {
+        try store().save("answer", for: bot(route: nil), requestId: "unknown")
+        let active = try store().loadSnapshot(bot())
+        XCTAssertEqual(active.text, "")
+        XCTAssertNil(active.requestId)
+        XCTAssertEqual(active.recoveryDrafts.map(\.text), ["answer"])
+        try store().save("current", for: bot(), requestId: "current question")
+        let restarted = try store().loadSnapshot(bot())
+        XCTAssertEqual(restarted.requestId, "current question")
+        XCTAssertEqual(restarted.recoveryDrafts.map(\.text), ["answer"])
+    }
+
+    func testRepeatedMissingRouteCollisionsSurviveRelaunchSeparately() throws {
+        let a = bot(route: "A"), b = bot(route: "B"), missing = bot(route: nil)
+        try store().save("original", for: a, requestId: "qA")
+        for words in ["first", "second"] {
+            XCTAssertEqual(try store().loadSnapshot(b).text, "")
+            try store().save(words, for: missing)
+            let active = try store().loadSnapshot(a)
+            XCTAssertEqual(active.text, "original")
+            XCTAssertEqual(active.requestId, "qA")
+        }
+        let restarted = try store().loadSnapshot(a)
+        XCTAssertEqual(restarted.recoveryDrafts.map(\.text), ["first", "second"])
+        XCTAssertEqual(restarted.recoveryDrafts.map(\.routeID), ["", ""])
+        try store().save("", for: a)
+        XCTAssertEqual(try store().loadSnapshot(b).recoveryDrafts.map(\.text), ["first", "second"])
+    }
 }

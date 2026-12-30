@@ -376,6 +376,7 @@ public struct VoiceUIState: Sendable, Equatable {
     public let pendingPhotoIDs: [String]
     public let photoProgress: [String: Double]
     public let uploadingPhoto: Bool
+    public let recoveryDrafts: [String]
     public let retryableVoiceIDs: Set<String>
     public let pendingVoiceIDs: Set<String>
     public let failedVoiceMessages: [String: String]
@@ -408,6 +409,7 @@ public struct VoiceUIState: Sendable, Equatable {
         phase: VoicePhase,
         orbLabel: String,
         currentSessionTurns: [VoiceTurn],
+        recoveryDrafts: [String] = [],
         retryableVoiceIDs: Set<String> = [],
         pendingVoiceIDs: Set<String> = [],
         failedVoiceMessages: [String: String] = [:],
@@ -455,6 +457,7 @@ public struct VoiceUIState: Sendable, Equatable {
         self.historyState = historyState
         self.question = question
         self.lastSpokenTurnID = lastSpokenTurnID
+        self.recoveryDrafts = recoveryDrafts
         self.retryableVoiceIDs = retryableVoiceIDs
         self.pendingVoiceIDs = pendingVoiceIDs
         self.failedVoiceMessages = failedVoiceMessages
@@ -600,6 +603,7 @@ public actor VoiceSessionEngine {
         var answeredRequestID: String?
         var draftRequestID: String?
         var undoRequestID: String?
+        var recoveryDrafts: [String] = []
         var outbox: [VoiceOutboxItem] = []
         var outboxDirty = false
         var sendingVoiceID: String?
@@ -1296,6 +1300,7 @@ public actor VoiceSessionEngine {
         guard let snapshot = try? store.loadSnapshot(bot),
               Set(snapshot.outbox.map(\.messageId)).count == snapshot.outbox.count,
               Set(snapshot.outbox.map(\.commandId)).count == snapshot.outbox.count else { return nil }
+        state.recoveryDrafts = snapshot.recoveryDrafts.map(\.text)
         state.outbox = snapshot.outbox
         state.draftRequestID = snapshot.requestId
         if !snapshot.text.isEmpty { state.draft.replace(with: snapshot.text) }
@@ -1349,6 +1354,7 @@ public actor VoiceSessionEngine {
             phase: phase,
             orbLabel: computeOrbLabel(for: phase, canUndo: canUndo),
             currentSessionTurns: activeBot.map { activeState.visibleTurns(botId: $0.id) } ?? [],
+            recoveryDrafts: activeState.recoveryDrafts,
             retryableVoiceIDs: Set(activeState.outbox.filter {
                 $0.failure != nil && $0.retryable == true && $0.routeId == activeBot?.routeId && !voiceAuthPaused
             }.map(\.messageId)),
@@ -2187,6 +2193,7 @@ public actor VoiceSessionEngine {
         state.bufferedIDs.subtract(known)
         state.replayCursorID = turnId
         botStates[bot.id] = state
+        finishInterruptedSend()
         speakingTask?.cancel()
         cancelGatekeeper()
         cancelPostSpeechTask()
@@ -3078,6 +3085,7 @@ public actor VoiceSessionEngine {
     }
 
     private func enterOffline(reason: OfflineReason, for bot: BotProfile, keepPendingDispatch: Bool) async {
+        finishInterruptedSend()
         let expected = sessionGeneration
         clearAfterBargeIn()
         cancelGatekeeper()
@@ -4510,7 +4518,9 @@ public actor VoiceSessionEngine {
         var acknowledgedRun = messageId
         var canonicalUser: String?
         defer {
-            botStates[bot.id]?.dispatchingMessageID = nil
+            if botStates[bot.id]?.dispatchingMessageID == messageId {
+                botStates[bot.id]?.dispatchingMessageID = nil
+            }
             updateQuestionTimer()
             if !dispatchAccepted, slowWaitRunKey == messageId { cancelSlowWaitTimer() }
             if !dispatchAccepted,
@@ -4548,17 +4558,18 @@ public actor VoiceSessionEngine {
             VoiceDiagnostics.record("send.finalize", "\(bot.id) \(finalizationStart.duration(to: .now))")
         }
 
-        if draftStore != nil, answerID == nil {
-            guard finalizingVoice?.messageID == messageId else { return }
-            finalizingVoice = nil
-        }
+        // A deliberate discard cancels the intent. Another interruption may
+        // already have queued it or started a different send while we waited.
+        let durable = draftStore != nil && answerID == nil
+        guard !durable || finalizingVoice?.messageID == messageId else { return }
         guard sessionGeneration == dispatchSessionGeneration,
-              !audioSuspendedByDisconnect,
-              !isPausedPhase,
-              activeBotId == bot.id,
-              phase.isSessionActive else {
+              !audioSuspendedByDisconnect, !isPausedPhase, !isOfflinePhase,
+              urgentAlertReturnTarget == nil, activeBotId == bot.id,
+              phase.isSessionActive, activeScribe != nil || isPlayMode else {
+            if durable { finishInterruptedSend() }
             return
         }
+        if durable { finalizingVoice = nil }
 
         if botStates[bot.id]?.pendingDispatch == nil {
             botStates[bot.id]?.draft.preserveProvisionalOnDisconnect()
@@ -6217,6 +6228,7 @@ public actor VoiceSessionEngine {
             return true
         }
 
+        finishInterruptedSend()
         sessionGeneration &+= 1
         let targetSessionGen = sessionGeneration
         speechEpoch &+= 1
@@ -6298,6 +6310,7 @@ public actor VoiceSessionEngine {
         urgentAlertReturnTarget = returnTarget
 
         if !isAutomatic {
+            finishInterruptedSend()
             cancelGatekeeper()
             cancelGraceTimer()
             cancelPatientHoldingTimer()
