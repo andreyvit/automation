@@ -25,7 +25,7 @@ For a disposable build use `SIGN_IDENTITY=- ./build.sh`.
 
 Allow Automation in System Settings → Privacy & Security → Accessibility.
 Click the menu bar bolt icon or reopen Automation from Applications to show or
-hide the window. Right-click the bolt for Clipboard History, Recordings and Quit.
+hide the window. Right-click the bolt for Clipboard History, Recordings, Keep Awake and Quit.
 The window's `⋯` button shows permissions and holds Open at Login and Quit.
 There is no Dock icon.
 

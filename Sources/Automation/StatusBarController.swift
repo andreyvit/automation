@@ -234,6 +234,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             menu.addItem(item("Clipboard History", #selector(openClipboard), hint: ("v", .control)))
             menu.addItem(item(MeetingMenuAction.openRecordings.title, #selector(openRecordings)))
             menu.addItem(.separator())
+            let keepAwake = item("Keep Awake", #selector(toggleKeepAwake))
+            keepAwake.state = setup.keepAwake ? .on : .off
+            menu.addItem(keepAwake)
             menu.addItem(item("Quit Automation", #selector(quit)))
             menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
         } else {
@@ -253,6 +256,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     @objc private func toggleBoard() { setup.toggleBoard() }
     @objc private func openClipboard() { setup.openClipboard() }
     @objc private func openRecordings() { setup.openRecordings() }
+    @objc private func toggleKeepAwake() { setup.onToggleKeepAwake(!setup.keepAwake) }
     @objc private func quit() { NSApp.terminate(nil) }
 
     // MARK: Meeting item

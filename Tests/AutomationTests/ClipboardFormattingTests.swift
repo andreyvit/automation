@@ -220,7 +220,7 @@ final class ClipboardFormattingTests: XCTestCase {
         XCTAssertEqual(AtlasPanelMode.clipboard.size(saved: NSSize(width: 2400, height: 1400), visible: screen),
                        NSSize(width: 920, height: 760))
         XCTAssertEqual(AtlasPanelMode.clipboard.size(saved: NSSize(width: 100, height: 100), visible: screen),
-                       NSSize(width: 520, height: 440))
+                       NSSize(width: 560, height: 440))
         XCTAssertEqual(AtlasPanelMode.workspace.size(saved: nil, visible: NSSize(width: 1000, height: 700)),
                        NSSize(width: 1000, height: 700))
     }

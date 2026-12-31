@@ -32,6 +32,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let setup = MainActor.assumeIsolated { Setup() }
     private lazy var meetings = MainActor.assumeIsolated { MeetingCoordinator(store: setup.meetings) }
     private var statusBar: StatusBarController?
+    @MainActor private lazy var keepAwake = KeepAwake()
+    private var keepAwakeError: String?
     private let keyboard = Keyboard()
     private let dictationKey = DictationKey()
     private let panels = Panels()
@@ -71,6 +73,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         keyboard.tapFailed = { [weak self] in self?.refresh() }
         MainActor.assumeIsolated {
             startClipboard()
+            setup.onToggleKeepAwake = { [weak self] enabled in
+                guard let self else { return }
+                updateKeepAwake(keepAwake.setEnabled(enabled))
+            }
+            updateKeepAwake(keepAwake.start())
             statusBar = StatusBarController(setup: setup, meetings: setup.meetings)
             meetings.start { [weak self] in MainActor.assumeIsolated { self?.setup.openRecordings() } }
             startMCPServer()
@@ -95,6 +102,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pedals.start()
         skills.start()
         log.notice("Started. Accessibility \(self.setup.trusted), keyboard \(self.setup.listening), voice shortcuts \(self.keyboard.voiceKeys.available)")
+    }
+
+    @MainActor private func updateKeepAwake(_ result: Result<Bool, KeepAwakeError>) {
+        switch result {
+        case .success(let enabled):
+            setup.keepAwake = enabled
+            if let keepAwakeError, setup.error == keepAwakeError { setup.error = nil }
+            keepAwakeError = nil
+        case .failure(let error):
+            setup.keepAwake = keepAwake.isEnabled
+            keepAwakeError = error.localizedDescription
+            setup.error = keepAwakeError
+        }
     }
 
     /// Clipboard history is optional: if its database cannot open, everything else still runs.
@@ -220,6 +240,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         MainActor.assumeIsolated {
+            keepAwake.stop()
             meetings.stop()
             clipboardMonitor?.stop()
             pasteStack?.dismiss()

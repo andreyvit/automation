@@ -22,6 +22,8 @@ final class Setup: ObservableObject {
     @Published var contactsAccess = CNContactStore.authorizationStatus(for: .contacts)
     @Published var mcpStatus = "Starting…"
     @Published var error: String?
+    @Published var keepAwake = false
+    var onToggleKeepAwake: @MainActor (Bool) -> Void = { _ in }
     @Published private(set) var boardVisible = false
     @Published var topic = AtlasTopic.controls {
         didSet { topicChanged(from: oldValue) }
@@ -462,7 +464,7 @@ enum AtlasPanelMode: Equatable {
 
     var defaultsKey: String { self == .clipboard ? "AtlasClipboardSize" : "AtlasWorkspaceSize" }
     var defaultSize: NSSize { self == .clipboard ? NSSize(width: 680, height: 640) : NSSize(width: 1140, height: 760) }
-    var minSize: NSSize { self == .clipboard ? NSSize(width: 520, height: 440) : NSSize(width: 870, height: 500) }
+    var minSize: NSSize { self == .clipboard ? NSSize(width: 560, height: 440) : NSSize(width: 870, height: 500) }
 
     /// The remembered size, kept between the minimum and the screen. Clipboard never opens near full screen.
     func size(saved: NSSize?, visible: NSSize) -> NSSize {
@@ -564,6 +566,7 @@ private struct AtlasBottomBar: View {
                 .foregroundStyle(Color(red: 1, green: 0.45, blue: 0.43))
                 .help(error + "\nClick to dismiss")
             }
+            keepAwakeToggle
             Text("⌃⌥⌘/")
                 .foregroundStyle(Atlas.secondary.opacity(0.7))
                 .help("Show or hide Automation from any app")
@@ -573,6 +576,33 @@ private struct AtlasBottomBar: View {
         .foregroundStyle(Atlas.secondary)
         .padding(.horizontal, 14)
         .frame(height: 32)
+    }
+
+    private var keepAwakeToggle: some View {
+        Button {
+            state.onToggleKeepAwake(!state.keepAwake)
+        } label: {
+            HStack(spacing: 6) {
+                Text("Keep Awake")
+                    .foregroundStyle(state.keepAwake ? Atlas.ink : Atlas.secondary)
+                Capsule()
+                    .fill(state.keepAwake ? Atlas.blue : Color(white: 0.42))
+                    .frame(width: 22, height: 13)
+                    .overlay(alignment: state.keepAwake ? .trailing : .leading) {
+                        Circle().fill(.white).frame(width: 10, height: 10).padding(1.5)
+                    }
+            }
+            .fixedSize()
+            .frame(height: 24)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .accessibilityRepresentation {
+            Toggle("Keep Awake", isOn: Binding(get: { state.keepAwake }, set: { state.onToggleKeepAwake($0) }))
+                .toggleStyle(.switch)
+        }
+        .help("Keeps the screen on so this Mac doesn't sleep or lock by itself. Works on battery too.")
     }
 }
 

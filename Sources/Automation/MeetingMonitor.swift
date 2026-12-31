@@ -1583,7 +1583,10 @@ final class MeetingMonitor {
         let status = IOPMCopyAssertionsByProcess(&unmanagedDict)
         guard status == kIOReturnSuccess, let raw = unmanagedDict else { return [] }
 
-        let cfDict = raw.takeRetainedValue()
+        return powerAssertions(from: raw.takeRetainedValue())
+    }
+
+    static func powerAssertions(from cfDict: CFDictionary) -> [PowerAssertionSignal] {
         let count = CFDictionaryGetCount(cfDict)
         guard count > 0 else { return [] }
 
