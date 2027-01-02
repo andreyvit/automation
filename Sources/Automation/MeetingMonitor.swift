@@ -216,7 +216,7 @@ struct MeetingSignalMatcher {
         ),
     ]
 
-    private static let browserProcessRules: [BrowserProcessRule] = [
+    fileprivate static let browserProcessRules: [BrowserProcessRule] = [
         BrowserProcessRule(appName: "Google Chrome", bundleIdentifier: "com.google.Chrome", processPrefixes: ["google chrome"]),
         BrowserProcessRule(appName: "Brave Browser", bundleIdentifier: "com.brave.Browser", processPrefixes: ["brave browser"]),
         BrowserProcessRule(appName: "Arc", bundleIdentifier: "company.thebrowser.Browser", processPrefixes: ["arc"]),
@@ -657,12 +657,6 @@ enum MeetingWindowTitlePicker {
         "downloads",
         "microsoft teams",
         "microsoft teams classic",
-        "chat | microsoft teams",
-        "activity | microsoft teams",
-        "calendar | microsoft teams",
-        "teams | microsoft teams",
-        "calls | microsoft teams",
-        "files | microsoft teams",
         "webex",
         "cisco webex",
         "cisco webex meetings",
@@ -700,86 +694,74 @@ enum MeetingWindowTitlePicker {
         "zoom share statusbar",
     ]
 
-    private static let meetingKeywords: [String] = [
-        "zoom meeting",
-        "zoom webinar",
-        "personal meeting room",
-        "google meet",
-        "meet - ",
-        "meet – ",
-        "meet.google.com",
-        "teams meeting",
-        "huddle",
-        "webinar",
-        "meeting",
-        "call with",
-        "in a call",
-        "on a call",
-        "whereby",
-        "jitsi",
-        "daily.co",
-        "riverside",
-        "gather",
-    ]
+    private static let teamsSuffix = " | Microsoft Teams"
+    private static let idleTeams = #"^(?:\(\d+\) )?(?:calls|chat|calendar|activity|teams|files)(?: \| .+)? \| microsoft teams$"#
+    private static let unrelatedPage = #" [-–—|] (?:gmail|google docs|github|google search)$"#
+    private static let provider = #"\b(?:google meet|meet\.google\.com|zoom meeting|zoom webinar|teams meeting)\b|^meet [-–—] |(?:^| [-–—|] )(?:whereby|jitsi(?: meet)?|daily(?:\.co)?|riverside(?:\.fm)?|gather(?:\.town)?|huddle)(?:$| [-–—|] |: )"#
+    private static let recordingSuffix = #" [-–—] (?:Camera and microphone recording|Camera recording|Microphone recording)$"#
+    private static let statusSuffix = #" [-–—] (?:High memory usage [-–—] \d+(?:[.,]\d+)? [A-Za-z]+|Memory Saver|Audio playing|Audio muted|Tab content shared|Desktop content shared|Video playing in picture-in-picture mode|Pinned|Split view|Split tab)$"#
+    // Group names can contain spaced dashes. Never strip through a provider separator.
+    private static let groupSuffix = #" [-–—] Part of group [^|]+$"#
 
-    private static let browserSuffixes: [String] = [
-        " - Google Chrome",
-        " – Google Chrome",
-        " — Google Chrome",
-        " - Brave",
-        " - Brave Browser",
-        " - Microsoft Edge",
-        " - Chromium",
-        " - Safari",
-    ]
-
-    static func pickTitle(from rawTitles: [String], appName: String, bundleIdentifier: String) -> String? {
-        let appLower = appName.lowercased()
-        let isBrowser = MeetingSignalMatcher.micRules.first(where: { $0.canonicalBundleIdentifier == bundleIdentifier })?.isBrowser ?? false
-
-        var scored: [(score: Int, index: Int, title: String)] = []
-        for (index, raw) in rawTitles.enumerated() {
-            let cleaned = normalizeTitle(raw, stripBrowserSuffix: isBrowser)
-            guard !cleaned.isEmpty else { continue }
-            let lower = cleaned.lowercased()
-            if isIdleTitle(lower, appLower: appLower) { continue }
-
-            let hasMeetingKeyword = meetingKeywords.contains { lower.contains($0) }
-            let score: Int
-            if hasMeetingKeyword {
-                score = 3
-            } else if !isBrowser {
-                score = 2
-            } else {
-                score = 1
-            }
-            scored.append((score, index, cleaned))
+    private static func browserSuffix(for appName: String) -> String {
+        let browser: String
+        switch appName {
+        case "Brave Browser", "Brave": browser = "Brave(?: Browser)?"
+        case "Microsoft Edge", "Edge": browser = "(?:Microsoft )?Edge"
+        default: browser = NSRegularExpression.escapedPattern(for: appName)
         }
-
-        return scored.sorted { lhs, rhs in
-            if lhs.score != rhs.score { return lhs.score > rhs.score }
-            return lhs.index < rhs.index
-        }.first?.title
+        // Match just the final app and optional profile, never another app inside a title.
+        return #" [-–—] \#(browser)(?: [-–—] (?:(?! [-–—] ).)+)?$"#
     }
 
-    private static func normalizeTitle(_ raw: String, stripBrowserSuffix: Bool) -> String {
-        var text = raw.replacingOccurrences(of: "\u{00A0}", with: " ")
-            .components(separatedBy: .whitespacesAndNewlines)
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
+    static func pickTitle(from rawTitles: [String], appName: String, bundleIdentifier: String) -> String? {
+        pick(from: rawTitles, appName: appName, bundleIdentifier: bundleIdentifier)?.title
+    }
 
-        if stripBrowserSuffix {
-            for suffix in browserSuffixes {
-                if text.count > suffix.count, text.hasSuffix(suffix) {
-                    let stripped = String(text.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !stripped.isEmpty {
-                        text = stripped
+    static func pick(from rawTitles: [String], appName: String, bundleIdentifier: String)
+        -> (title: String, evidence: WindowTitleEvidence)? {
+        let appLower = appName.lowercased()
+        let isBrowser = MeetingSignalMatcher.micRules.contains { $0.isBrowser && $0.matches(bundleIdentifier: bundleIdentifier) }
+            || MeetingSignalMatcher.browserProcessRules.contains { $0.bundleIdentifier == bundleIdentifier }
+            || bundleIdentifier.hasPrefix("browser.")
+        let browser = isBrowser ? browserSuffix(for: appName) : nil
+        var best: (title: String, evidence: WindowTitleEvidence)?
+        for raw in rawTitles {
+            var text = raw.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+            var recording = false
+            if let browser {
+                if let suffix = text.range(of: browser, options: .regularExpression) {
+                    text.removeSubrange(suffix)
+                }
+                while true {
+                    if let suffix = text.range(of: recordingSuffix, options: .regularExpression) {
+                        recording = true
+                        text.removeSubrange(suffix)
+                    } else if let suffix = text.range(of: statusSuffix, options: .regularExpression) {
+                        text.removeSubrange(suffix)
+                    } else if let suffix = text.range(of: groupSuffix, options: .regularExpression),
+                              text.range(of: unrelatedPage, options: [.regularExpression, .caseInsensitive]) == nil {
+                        text.removeSubrange(suffix)
+                    } else {
                         break
                     }
                 }
             }
+            let lower = text.lowercased()
+            guard !isIdleTitle(lower, appLower: appLower) else { continue }
+            if lower.hasSuffix(teamsSuffix.lowercased()) {
+                guard lower.range(of: idleTeams, options: .regularExpression) == nil else { continue }
+                text.removeLast(teamsSuffix.count)
+            } else if isBrowser && !recording {
+                guard lower.range(of: unrelatedPage, options: .regularExpression) == nil,
+                      lower.range(of: provider, options: .regularExpression) != nil else { continue }
+            }
+            guard !text.isEmpty else { continue }
+            let evidence: WindowTitleEvidence = WindowTitleEvidence.isGeneric(text) ? .generic
+                : recording ? .activeMediaRecordingBrowserTab : .callWindow
+            if evidence.rawValue > (best?.evidence.rawValue ?? -1) { best = (text, evidence) }
         }
-        return text
+        return best
     }
 
     private static func isIdleTitle(_ lower: String, appLower: String) -> Bool {
@@ -797,9 +779,9 @@ final class MeetingMonitor {
     private let queue = DispatchQueue(label: "com.andreyvit.Automation.MeetingMonitor", qos: .utility)
 
     private let callbackLock = NSLock()
-    private var _onChange: ((DetectedMeeting?) -> Void)?
+    private var _onChange: (@MainActor (DetectedMeeting?) -> Void)?
 
-    var onChange: ((DetectedMeeting?) -> Void)? {
+    var onChange: (@MainActor (DetectedMeeting?) -> Void)? {
         get {
             callbackLock.lock()
             defer { callbackLock.unlock() }
@@ -1026,11 +1008,13 @@ final class MeetingMonitor {
         // Read AX window title ONLY after a meeting is confirmed (never while idle or unconfirmed).
         if var confirmed = active {
             let titles = windowTitlesProvider(confirmed.pid)
-            confirmed.title = MeetingWindowTitlePicker.pickTitle(
+            let selection = MeetingWindowTitlePicker.pick(
                 from: titles,
                 appName: confirmed.appName,
                 bundleIdentifier: confirmed.bundleIdentifier
             )
+            confirmed.title = selection?.title
+            confirmed.titleEvidence = selection?.evidence
             active = confirmed
         }
 
@@ -1130,6 +1114,7 @@ final class MeetingMonitor {
                 && a.pid == b.pid
                 && a.signal == b.signal
                 && a.title == b.title
+                && a.titleEvidence == b.titleEvidence
         default:
             return false
         }

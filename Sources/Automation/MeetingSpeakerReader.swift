@@ -885,10 +885,6 @@ final class MeetingSpeakerReader {
             return ([], nil, nil)
         }
 
-        let bestTitle = targetWindows
-            .map(\.title)
-            .first(where: { !$0.lowercased().hasPrefix("participants") }) ?? targetWindows.first?.title
-
         var visited = 0
         var collectedNodes: [ZoomAXNode] = []
         var dumpLines: [String] = [
@@ -978,7 +974,9 @@ final class MeetingSpeakerReader {
             appendDump("\n# Stopped at time budget (\(effectiveBudget)s)")
         }
 
-        let extracted = ZoomNameFilter.extractFromNodes(collectedNodes, fallbackTitle: bestTitle)
+        // MeetingMonitor supplies the window title separately. Only a real room name
+        // should get the higher priority of the Zoom title callback.
+        let extracted = ZoomNameFilter.extractFromNodes(collectedNodes)
         let rawDump = dumpLines.joined(separator: "\n") + "\n"
         return (extracted.names, extracted.title, rawDump)
     }

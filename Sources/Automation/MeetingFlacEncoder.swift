@@ -132,9 +132,7 @@ enum MeetingFlacEncoder {
         var fallback: [(source: URL, destination: URL)] = []
         do {
             try fm.createDirectory(at: folder, withIntermediateDirectories: true)
-            var metadata = MeetingMetadata(id: manifest.id, startedAt: manifest.startedAt, trigger: manifest.trigger,
-                appName: manifest.appName, bundleIdentifier: manifest.bundleIdentifier,
-                meetingTitle: manifest.meetingTitle, speakers: manifest.speakers)
+            var metadata = manifest.initialMetadata
             if fm.fileExists(atPath: metadataURL.path) {
                 do {
                     metadata = try MeetingStorage.readJSON(MeetingMetadata.self, from: metadataURL)
@@ -145,6 +143,9 @@ enum MeetingFlacEncoder {
                 }
                 guard metadata.id == manifest.id else { throw MeetingAudioError("Recording folder already in use.") }
                 metadata.mergeSpeakers(manifest.speakers)
+                if let invitees = manifest.calendarInvitees {
+                    metadata.mergeCalendarInvitees(invitees)
+                }
                 metadata.appName = metadata.appName ?? manifest.appName
                 metadata.bundleIdentifier = metadata.bundleIdentifier ?? manifest.bundleIdentifier
                 metadata.meetingTitle = metadata.meetingTitle ?? manifest.meetingTitle

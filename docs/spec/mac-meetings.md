@@ -4,13 +4,17 @@
 
 **Three prompts have different consequences.** The calendar offer waits for you. A detected call can start recording automatically. A finish warning can stop recording automatically. The Mac captures **the microphone and all system audio**, including unrelated sounds.
 
+**Live on Acrux · 2 January 2027.** The next real call still needs to confirm the calendar title and invitees, the cleaned window title and the timing of **End recording?**. The Teams probe’s accessibility output in Chrome also needs a live call.
+
 ## MAC-16 · Join from the calendar
 
 **User · Mac §3272, 3304.** Check all calendars configured on the Mac, including Google. One minute before a Zoom, Google Meet or Teams call, offer Ignore and a split Join & Record button. Include unanswered and tentative invites because the user often attends without accepting.
 
-**Current · Mac §3303–3305.** Skip cancelled, declined and all-day entries. Recognize actual join links, including redirected links and custom Zoom domains. An agenda link alone is insufficient. Refresh on calendar, clock or wake changes and schedule the next offer. No repeating calendar scan.
+**User · Andrey, 2 January 2027.** Use the chosen invitation for the recording title and invitees. A second **Join & Record** should keep the same recording, use the new meaningful title and combine both guest lists.
 
-- **Join & Record** opens Zoom directly or Meet and Teams in Chrome. Start immediately with the event title. If already recording, keep that recording and update the title.
+**Current · Mac §3303–3305.** Skip cancelled, declined and all-day entries. Recognize actual join links, including redirected links and custom Zoom domains. An agenda link alone is insufficient. Refresh on calendar, clock or wake changes and schedule the next offer. Update an open invitation in place when guests respond. No repeating calendar scan.
+
+- **Join & Record** opens Zoom directly or Meet and Teams in Chrome. Start immediately. Keep the event details even if another join arrives while capture starts. Save the title and invitees with the recording and in the recovery file. Manual and detected starts alone never select a calendar event. See MAC-20 for title priority and guest filtering.
 - **Join without recording** in the dropdown opens the same destination and suppresses the detected-call offer during joining. Current protection covers an active call and a 90-second window. A late connection may still trigger detection. This action does not stop an existing recording.
 - **Ignore** dismisses this invitation. Otherwise it expires at event end. Neither case starts recording. Independently joining a call can still trigger detection.
 
@@ -33,7 +37,9 @@ The bolt remains available. A separate call indicator hides when idle. Orange me
 | Two continuous hours recording | Keep recording. Ask again in one hour |
 | A detected call ends | Keep recording. Wait for another call to start and end before raising this reason again |
 
-**Current · Mac §3022, 3097.** Give a detected end 15 seconds of grace. A new call dismisses an end-only prompt. The independent duration limit still applies. Use elapsed wall time through sleep. Stay quiet until the final minute, then beep every five seconds and every second for the last ten. For back-to-back calls the user can ignore the first end and keep one recording.
+**User · Andrey, 2 January 2027.** Show **End recording?** immediately when the detector reports the end of a call. Remove the 15-second wait so the user can finish before leaving.
+
+**Current · Mac §3022, 3097.** The end event opens the five-minute countdown immediately. If the call ends while capture starts, show the prompt as soon as capture is ready unless a call has resumed. A new call dismisses an end-only prompt. The independent duration limit still applies. Use elapsed wall time through sleep. Stay quiet until the final minute, then beep every five seconds and every second for the last ten. For back-to-back calls the user can ignore the first end and keep one recording.
 
 ## MAC-19 · Keep the audio recoverable
 
@@ -49,7 +55,15 @@ Stage locally, recover interrupted work on launch and verify lossless files befo
 
 **User · Voice §7, 377, 382–383 · Mac §3177–3240.** Capture real meeting titles and possible participants. People join late. Sample the first **20 minutes**, replacing ten, and restart on each detected end and new call even inside one recording. A combined list is sufficient for occasional samples. Timestamped membership was reconsidered and deferred.
 
-**Current · Mac §3221, 3238, 3260, 3303.** For Zoom, inspect meeting tiles about every 30 seconds. Keep chat, toolbar text, audio status suffixes and screen-sharing status out of names and titles. Prefer the room name over a generic window title. The list may be empty. A quick room switch without a detected end can be missed.
+**User · Andrey, 2 January 2027.** Keep calendar invitees separate from people observed on Zoom. Preserve a meaningful calendar title when the call appears later. Remove browser and recording indicators like those captured in the 31 December Teams title.
+
+**Current · Mac §3221, 3238, 3260, 3303.** For Zoom, inspect meeting tiles about every 30 seconds. Keep chat, toolbar text, audio status suffixes and screen-sharing status out of names and titles. The list may be empty. A quick room switch without a detected end can be missed.
+
+Recordings shows **Invited** separately and lets you search by name. Use email when the name is missing. Include eligible organizers missing from the attendee list. Skip the current user, declines, rooms, resources and entries without a name or email. Merge duplicates by email, falling back to name, ignoring case. Keep accepted, tentative, pending and unknown responses. Only observed Zoom participants appear in **Speakers** and the transcript’s `Participants:` header. Keep invitee names and addresses out of logs.
+
+A meaningful **Join & Record** title wins until another meaningful calendar choice replaces it. Blank, “Upcoming Meeting” and generic titles cannot lock the title. Next prefer a Zoom room name, a browser tab recording camera or microphone, a call window, then a generic title. Switching to a weaker tab keeps the stronger title. Other browser tabs need a call provider signature. Playing audio or mentioning “meeting” alone is insufficient. Remove the matching browser and profile, then trailing media, memory and tab status indicators. Reject idle pages such as “Calls | Microsoft Teams” before removing “ | Microsoft Teams” from a real title.
+
+The read-only [Teams probe](../../scripts/teams-ax-probe.swift) inspects the accessibility tree of a Teams window in Chrome or native Teams. It reports structure without page text, titles or URLs. It never switches tabs or enables web accessibility.
 
 **Open.** Mute state cannot establish who spoke. A trial to detect active speakers was prepared. No reliable link from a participant name to a numbered voice was demonstrated. Other clients may have detection without participant lists.
 
@@ -71,7 +85,7 @@ The current handoff opens a fresh dated meeting conversation in the personal wor
 
 The external ingest-meeting workflow should classify calls, skip junk and tests, copy the full transcript with supported speaker corrections and produce a short sibling summary. File by category and date. Update relevant long-term personal notes before daily or next-action notes. Exclude routine work details. Keep the filing result separate from recorder-owned status so neither overwrites the other.
 
-**Open.** A confirmed launch does not prove downstream filing, speaker attribution or summary quality. The first live calendar and unattended countdown outcomes need separate confirmation. The intended private diagnostics also need review. The current coordinator includes calendar titles in join and ignore logs.
+**Open.** A confirmed launch does not prove downstream filing, speaker attribution or summary quality. The first live calendar and unattended countdown outcomes need separate confirmation. The 2 January changes remove calendar titles from prompt and join logs. The intended private diagnostics also need review.
 
 Evidence includes CalendarMeetingMonitor, MeetingCoordinator, MeetingMonitor, MeetingCapture, MeetingSpeakerReader, MeetingPipeline, RecordingsView, T3MCPClient and the calendar, prompt and pipeline tests.
 

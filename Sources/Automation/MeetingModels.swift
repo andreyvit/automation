@@ -130,6 +130,17 @@ enum MeetingTrigger: String, Codable, Equatable, Sendable {
     case auto
 }
 
+enum WindowTitleEvidence: Int, Codable, Sendable {
+    case generic, callWindow, activeMediaRecordingBrowserTab
+
+    static func isGeneric(_ title: String) -> Bool {
+        ZoomNameFilter.isGenericMeetingTitle(title) || [
+            "upcoming meeting", "microsoft teams", "microsoft teams meeting", "teams meeting",
+            "google meet", "google meet meeting", "webex meeting", "untitled"
+        ].contains(title.lowercased())
+    }
+}
+
 struct DetectedMeeting: Codable, Equatable, Sendable {
     var appName: String
     var bundleIdentifier: String
@@ -137,8 +148,21 @@ struct DetectedMeeting: Codable, Equatable, Sendable {
     var signal: String
     var title: String?
     var detectedAt: Date
+    var titleEvidence: WindowTitleEvidence?
 
     var key: String { "\(bundleIdentifier):\(pid)" }
+}
+
+/// A calendar title can exist before the detector has a process or a window.
+struct RecordingMeetingInfo: Equatable, Sendable {
+    let detected: DetectedMeeting?
+    let title: String?
+
+    var displayMeeting: DetectedMeeting? {
+        guard var meeting = detected else { return nil }
+        meeting.title = title
+        return meeting
+    }
 }
 
 struct TrackCaptureInfo: Codable, Equatable, Sendable {
@@ -151,6 +175,51 @@ struct TrackCaptureInfo: Codable, Equatable, Sendable {
     var warning: String?
 }
 
+struct CalendarInvitee: Codable, Equatable, Sendable {
+    var name: String?
+    var email: String?
+    var status: String
+
+    init(name: String?, email: String?, status: String) {
+        let name = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let email = email?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.email = email == "" ? nil : email
+        self.name = name == "" || name?.lowercased() == email?.lowercased() ? nil : name
+        self.status = status
+    }
+
+    func matches(_ other: Self) -> Bool {
+        if let email, let otherEmail = other.email {
+            return email.caseInsensitiveCompare(otherEmail) == .orderedSame
+        }
+        guard let name, let otherName = other.name else { return false }
+        return name.caseInsensitiveCompare(otherName) == .orderedSame
+    }
+
+    static func merged(_ existing: [Self], _ incoming: [Self]) -> [Self] {
+        var result: [Self] = []
+        for person in existing + incoming where person.name != nil || person.email != nil {
+            guard let i = result.firstIndex(where: { $0.matches(person) }) else {
+                result.append(person)
+                continue
+            }
+            // A full identity can link two earlier rows (name only and email only).
+            // A name alone must never collapse people with different addresses.
+            if person.name != nil, person.email != nil,
+               let j = result.indices.dropFirst(i + 1).first(where: { result[$0].matches(person) }) {
+                let other = result.remove(at: j)
+                result[i].name = result[i].name ?? other.name
+                result[i].email = result[i].email ?? other.email
+                if other.status != "unknown" { result[i].status = other.status }
+            }
+            result[i].name = result[i].name ?? person.name
+            result[i].email = result[i].email ?? person.email
+            if person.status != "unknown" { result[i].status = person.status }
+        }
+        return result
+    }
+}
+
 struct MeetingMetadata: Codable, Equatable, Sendable {
     var id: String
     var startedAt: Date
@@ -161,6 +230,7 @@ struct MeetingMetadata: Codable, Equatable, Sendable {
     var bundleIdentifier: String?
     var meetingTitle: String?
     var speakers: [String]
+    var calendarInvitees: [CalendarInvitee]?
     /// Diagnostic only: audio files already include leading silence from recording start.
     var micDelaySeconds: Double?
     var micTrack: TrackCaptureInfo?
@@ -182,6 +252,7 @@ struct MeetingMetadata: Codable, Equatable, Sendable {
         bundleIdentifier: String? = nil,
         meetingTitle: String? = nil,
         speakers: [String] = [],
+        calendarInvitees: [CalendarInvitee]? = nil,
         micDelaySeconds: Double? = nil,
         micTrack: TrackCaptureInfo? = nil,
         remoteTrack: TrackCaptureInfo? = nil,
@@ -201,6 +272,7 @@ struct MeetingMetadata: Codable, Equatable, Sendable {
         self.bundleIdentifier = bundleIdentifier
         self.meetingTitle = meetingTitle
         self.speakers = speakers
+        self.calendarInvitees = calendarInvitees
         self.micDelaySeconds = micDelaySeconds
         self.micTrack = micTrack
         self.remoteTrack = remoteTrack
@@ -210,6 +282,10 @@ struct MeetingMetadata: Codable, Equatable, Sendable {
         self.t3LaunchedAt = t3LaunchedAt
         self.warnings = warnings
         self.lastError = lastError
+    }
+
+    mutating func mergeCalendarInvitees(_ incoming: [CalendarInvitee]) {
+        calendarInvitees = CalendarInvitee.merged(calendarInvitees ?? [], incoming)
     }
 
     mutating func mergeSpeakers(_ incoming: [String]) {
@@ -235,6 +311,13 @@ struct LiveRecordingManifest: Codable, Equatable, Sendable {
     var bundleIdentifier: String?
     var meetingTitle: String?
     var speakers: [String]
+    var calendarInvitees: [CalendarInvitee]?
+
+    var initialMetadata: MeetingMetadata {
+        MeetingMetadata(id: id, startedAt: startedAt, trigger: trigger, appName: appName,
+                        bundleIdentifier: bundleIdentifier, meetingTitle: meetingTitle,
+                        speakers: speakers, calendarInvitees: calendarInvitees)
+    }
 }
 
 struct MeetingIngestSidecar: Codable, Equatable, Sendable {
@@ -389,7 +472,7 @@ final class MeetingStore: ObservableObject {
     @Published var recordingStartedAt: Date?
     @Published var recordingId: String?
     @Published var recordingHealth: RecordingHealth = .idle
-    @Published var recordingMeeting: DetectedMeeting?
+    @Published var recordingMeeting: RecordingMeetingInfo?
     @Published var recordingSpeakers: [String] = []
     @Published var proposeStop = false
     @Published var activeProcessing: [MeetingProcessingProgress] = []
@@ -412,7 +495,7 @@ final class MeetingStore: ObservableObject {
             if proposeStop {
                 return .proposeStop(startedAt: startedAt, health: recordingHealth)
             }
-            return .recording(startedAt: startedAt, meeting: recordingMeeting ?? activeMeeting, health: recordingHealth)
+            return .recording(startedAt: startedAt, meeting: recordingMeeting?.displayMeeting ?? activeMeeting, health: recordingHealth)
         }
         if let meeting = activeMeeting, ignoredMeetingKey != meeting.key {
             return .meetingNotRecording(meeting)

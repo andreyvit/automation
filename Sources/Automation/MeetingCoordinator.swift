@@ -3,6 +3,67 @@ import Foundation
 import os
 import OSLog
 
+/// One title decision for the pending start, live UI and both files. Only Join & Record
+/// supplies calendar data. A calendar invitation alone is never a detected call.
+struct RecordingMeetingContext {
+    private var calendarTitle: String?
+    private var zoomRoom: String?
+    private var recordingTabTitle: String?
+    private var windowTitle: String?
+    private var genericTitle: String?
+    private var invitees: [CalendarInvitee]?
+    private var detectedMeeting: DetectedMeeting?
+
+    var meeting: RecordingMeetingInfo? {
+        guard detectedMeeting != nil || title != nil else { return nil }
+        return RecordingMeetingInfo(detected: detectedMeeting, title: title)
+    }
+
+    var title: String? { calendarTitle ?? zoomRoom ?? recordingTabTitle ?? windowTitle ?? genericTitle }
+
+    func apply(to metadata: inout MeetingMetadata) {
+        metadata.appName = detectedMeeting?.appName
+        metadata.bundleIdentifier = detectedMeeting?.bundleIdentifier
+        metadata.meetingTitle = title
+        metadata.calendarInvitees = invitees
+    }
+
+    func apply(to manifest: inout LiveRecordingManifest) {
+        manifest.appName = detectedMeeting?.appName
+        manifest.bundleIdentifier = detectedMeeting?.bundleIdentifier
+        manifest.meetingTitle = title
+        manifest.calendarInvitees = invitees
+    }
+
+    mutating func join(_ event: UpcomingCalendarMeeting) {
+        let candidate = event.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !WindowTitleEvidence.isGeneric(candidate) {
+            calendarTitle = candidate
+        } else if !candidate.isEmpty {
+            genericTitle = candidate
+        }
+        invitees = CalendarInvitee.merged(invitees ?? [], event.invitees)
+    }
+
+    mutating func detect(_ detected: DetectedMeeting) {
+        if let candidate = detected.title, !candidate.isEmpty {
+            if WindowTitleEvidence.isGeneric(candidate) {
+                genericTitle = candidate
+            } else if detected.titleEvidence == .activeMediaRecordingBrowserTab {
+                recordingTabTitle = candidate
+            } else {
+                windowTitle = candidate
+            }
+        }
+        detectedMeeting = detected
+    }
+
+    mutating func readZoomRoom(_ room: String) {
+        guard !WindowTitleEvidence.isGeneric(room) else { return }
+        zoomRoom = room
+    }
+}
+
 @MainActor
 final class MeetingCoordinator {
     let store: MeetingStore
@@ -19,7 +80,9 @@ final class MeetingCoordinator {
     private var activeLiveDir: URL?
     private var activeRecordingId: String?
     private var samplingKey: String?
+    private var recordingContext = RecordingMeetingContext()
     private var isStarting = false
+    private var meetingEndedDuringStart = false
     private var cancelPendingStart = false
     private var pendingTerminateSender: NSApplication?
     private let calendarPromptModel = CalendarMeetingPromptModel()
@@ -33,11 +96,9 @@ final class MeetingCoordinator {
     private let stopPromptModel = MeetingStopPromptModel()
     private var stopPromptPanel: MeetingStopPromptPanel?
     private let stopPromptSound = MeetingStopPromptSound()
-    private let meetingEndedGrace: TimeInterval
     private let now: () -> Date
     private let beepHandler: (() -> Void)?
     private let showPromptPanel: Bool
-    private var stopProposalTask: Task<Void, Never>?
     private var timeoutTask: Task<Void, Never>?
     private var countdownTask: Task<Void, Never>?
     private var openRecordingsHandler: () -> Void = {}
@@ -50,7 +111,6 @@ final class MeetingCoordinator {
         snoozeTimeout: TimeInterval = MeetingStopPromptStateMachine.defaultSnoozeTimeout,
         countdownSeconds: Int = MeetingStopPromptStateMachine.defaultCountdownSeconds,
         startCountdownSeconds: Int = MeetingStartPromptStateMachine.defaultCountdownSeconds,
-        meetingEndedGrace: TimeInterval = MeetingStopPromptStateMachine.defaultMeetingEndedGrace,
         now: @escaping () -> Date = Date.init,
         beep: (() -> Void)? = nil,
         showPromptPanel: Bool = true
@@ -65,7 +125,6 @@ final class MeetingCoordinator {
             snoozeTimeout: snoozeTimeout,
             countdownSeconds: countdownSeconds
         )
-        self.meetingEndedGrace = meetingEndedGrace
         self.now = now
         self.beepHandler = beep
         self.showPromptPanel = showPromptPanel
@@ -79,9 +138,7 @@ final class MeetingCoordinator {
         refreshT3Status()
 
         monitor.onChange = { [weak self] meeting in
-            Task { @MainActor [weak self] in
-                self?.handleMeetingChange(meeting)
-            }
+            self?.handleMeetingChange(meeting)
         }
         monitor.start()
 
@@ -108,6 +165,7 @@ final class MeetingCoordinator {
     }
 
     func stop() {
+        meetingEndedDuringStart = false
         dismissCalendarPrompt()
         cancelStartPrompt()
         cancelStopTimersAndPrompt()
@@ -138,8 +196,8 @@ final class MeetingCoordinator {
             recording = MeetingStatusSnapshot.RecordingInfo(
                 id: store.recordingId,
                 startedAt: store.recordingStartedAt,
-                appName: store.recordingMeeting?.appName,
-                bundleIdentifier: store.recordingMeeting?.bundleIdentifier,
+                appName: store.recordingMeeting?.detected?.appName,
+                bundleIdentifier: store.recordingMeeting?.detected?.bundleIdentifier,
                 title: store.recordingMeeting?.title
             )
         } else {
@@ -199,7 +257,7 @@ final class MeetingCoordinator {
 
     // MARK: - Meeting Detection & Stop Proposal
 
-    private func handleMeetingChange(_ meeting: DetectedMeeting?) {
+    func handleMeetingChange(_ meeting: DetectedMeeting?) {
         let previous = store.activeMeeting
         store.activeMeeting = meeting
 
@@ -209,25 +267,17 @@ final class MeetingCoordinator {
             }
             if store.isRecording {
                 cancelStartPrompt()
-                stopProposalTask?.cancel()
-                stopProposalTask = nil
                 applyStopPromptAction(stopPromptState.meetingDetected())
-                if store.recordingMeeting == nil || store.recordingMeeting?.bundleIdentifier == meeting.bundleIdentifier {
-                    var updated = meeting
-                    if let existingTitle = store.recordingMeeting?.title,
-                       !ZoomNameFilter.isGenericMeetingTitle(existingTitle),
-                       ZoomNameFilter.isGenericMeetingTitle(meeting.title) {
-                        updated.title = existingTitle
-                    }
-                    store.recordingMeeting = updated
-                    attachMeetingInfoToActiveRecording(updated)
-                }
+                attachMeetingInfoToActiveRecording(meeting)
                 if meeting.bundleIdentifier == "us.zoom.xos", let recId = activeRecordingId {
                     startZoomSpeakerSampling(recordingId: recId, pid: meeting.pid)
                 } else {
                     stopZoomSpeakerSampling()
                 }
-            } else if !isStarting {
+            } else if isStarting {
+                meetingEndedDuringStart = false
+                recordingContext.detect(meeting)
+            } else {
                 if let suppressUntil = suppressStartPromptUntil, now() < suppressUntil {
                     store.ignoredMeetingKey = meeting.key
                     suppressStartPromptUntil = nil
@@ -244,8 +294,10 @@ final class MeetingCoordinator {
             store.ignoredMeetingKey = nil
             stopZoomSpeakerSampling()
             applyStartPromptAction(startPromptState.meetingEnded(), trigger: .auto)
-            if store.isRecording && stopPromptState.recordingSawMeeting && previous != nil {
-                scheduleStopProposal()
+            if isStarting && !cancelPendingStart && previous != nil {
+                meetingEndedDuringStart = true
+            } else if store.isRecording && stopPromptState.recordingSawMeeting && previous != nil {
+                applyStopPromptAction(stopPromptState.meetingEnded(at: now()))
             }
         }
     }
@@ -300,8 +352,7 @@ final class MeetingCoordinator {
             dismissCalendarPrompt()
             return
         }
-        calendarPromptModel.meeting = upcoming
-        if showPromptPanel {
+        if calendarPromptModel.updateAndShouldShow(upcoming), showPromptPanel {
             let panel = calendarPromptPanel ?? CalendarMeetingPromptPanel(model: calendarPromptModel)
             calendarPromptPanel = panel
             panel.showCentered()
@@ -317,7 +368,7 @@ final class MeetingCoordinator {
         guard let meeting = calendarPromptModel.meeting else { return }
         dismissCalendarPrompt()
         calendarMonitor.dismiss(meetingID: meeting.id)
-        log.notice("Ignored upcoming calendar meeting: \(meeting.title, privacy: .public)")
+        log.notice("Ignored upcoming calendar meeting")
     }
 
     private func joinCalendarMeeting(record: Bool) {
@@ -326,11 +377,7 @@ final class MeetingCoordinator {
         calendarMonitor.dismiss(meetingID: meeting.id)
         CalendarMeetingURL.open(provider: meeting.provider, url: meeting.joinURL)
         if record {
-            if !store.isRecording && !isStarting {
-                startRecording(trigger: .manual, preferredTitle: meeting.title)
-            } else {
-                updateActiveRecordingTitle(meeting.title)
-            }
+            joinAndRecord(meeting)
         } else {
             suppressStartPromptUntil = now().addingTimeInterval(90)
             if let active = store.activeMeeting {
@@ -338,7 +385,7 @@ final class MeetingCoordinator {
             }
             cancelStartPrompt()
         }
-        log.notice("Joined calendar meeting \(meeting.title, privacy: .public) (provider=\(meeting.provider.displayName, privacy: .public), record=\(record))")
+        log.notice("Joined calendar meeting (provider=\(meeting.provider.displayName, privacy: .public), record=\(record))")
     }
 
     private func cancelStartPrompt() {
@@ -346,20 +393,6 @@ final class MeetingCoordinator {
         startCountdownTask = nil
         _ = startPromptState.recordingStarted()
         startPromptPanel?.orderOut(nil)
-    }
-
-    private func scheduleStopProposal() {
-        stopProposalTask?.cancel()
-        let grace = meetingEndedGrace
-        stopProposalTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(grace))
-            guard !Task.isCancelled, let self, self.store.isRecording, self.store.activeMeeting == nil else { return }
-            let action = self.stopPromptState.meetingEndedGraceElapsed(at: self.now())
-            if case .showPrompt = action {
-                self.log.notice("Proposing stop recording after \(Int(grace), privacy: .public)s meeting-ended grace period")
-            }
-            self.applyStopPromptAction(action)
-        }
     }
 
     private func scheduleContinuousTimeout() {
@@ -405,7 +438,7 @@ final class MeetingCoordinator {
             stopPromptModel.remainingSeconds = remainingSeconds
             stopPromptModel.totalSeconds = stopPromptState.countdownSeconds
             stopPromptModel.recordingStartedAt = store.recordingStartedAt ?? now()
-            stopPromptModel.meetingAppName = store.recordingMeeting?.appName
+            stopPromptModel.meetingAppName = store.recordingMeeting?.detected?.appName
             store.proposeStop = true
             if showPromptPanel {
                 let panel = stopPromptPanel ?? MeetingStopPromptPanel(model: stopPromptModel)
@@ -444,8 +477,6 @@ final class MeetingCoordinator {
     }
 
     private func cancelStopTimersAndPrompt() {
-        stopProposalTask?.cancel()
-        stopProposalTask = nil
         timeoutTask?.cancel()
         timeoutTask = nil
         countdownTask?.cancel()
@@ -458,8 +489,6 @@ final class MeetingCoordinator {
     }
 
     private func keepRecording() {
-        stopProposalTask?.cancel()
-        stopProposalTask = nil
         let action = stopPromptState.ignore(at: now(), hasActiveMeeting: store.activeMeeting != nil)
         applyStopPromptAction(action)
         scheduleContinuousTimeout()
@@ -474,44 +503,71 @@ final class MeetingCoordinator {
 
     // MARK: - Start / Stop Recording (Non-Toggle)
 
-    func startRecording(trigger: MeetingTrigger = .manual, preferredTitle: String? = nil) {
+    func joinAndRecord(_ event: UpcomingCalendarMeeting) {
+        if !store.isRecording && !isStarting {
+            startRecording(trigger: .manual, calendarMeeting: event)
+            return
+        }
+        recordingContext.join(event)
+        // During startup the recorder still owns the initial writes. Publish once it returns.
+        if store.isRecording { publishRecordingContext() }
+    }
+
+    func prepareRecording(trigger: MeetingTrigger, calendarMeeting: UpcomingCalendarMeeting?,
+                          startedAt: Date, destination: URL) -> LiveRecordingManifest {
+        isStarting = true
+        meetingEndedDuringStart = false
+        cancelPendingStart = false
+        recordingContext = RecordingMeetingContext()
+        if let meeting = store.activeMeeting { recordingContext.detect(meeting) }
+        if let calendarMeeting { recordingContext.join(calendarMeeting) }
+        var manifest = LiveRecordingManifest(id: UUID().uuidString, startedAt: startedAt,
+                                             destinationFolder: destination.path, sampleRate: 16_000,
+                                             trigger: trigger, speakers: [])
+        recordingContext.apply(to: &manifest)
+        return manifest
+    }
+
+    func recordingStarted(_ manifest: LiveRecordingManifest, liveRoot: URL = MeetingPaths.liveRoot) {
+        isStarting = false
+        activeRecordingId = manifest.id
+        activeDestination = URL(fileURLWithPath: manifest.destinationFolder, isDirectory: true)
+        activeLiveDir = liveRoot.appendingPathComponent(manifest.id, isDirectory: true)
+        cancelStopTimersAndPrompt()
+
+        if let meeting = store.activeMeeting { recordingContext.detect(meeting) }
+        store.isRecording = true
+        store.recordingId = manifest.id
+        store.recordingStartedAt = manifest.startedAt
+        store.recordingSpeakers = []
+        store.recordingHealth = .idle
+        // A second Join & Record or a detector callback may have arrived during startup.
+        var latest = manifest
+        recordingContext.apply(to: &latest)
+        publishRecordingContext(persist: latest != manifest)
+        let ended = meetingEndedDuringStart && store.activeMeeting == nil && !cancelPendingStart
+        meetingEndedDuringStart = false
+        stopPromptState.startRecording(at: manifest.startedAt, hasActiveMeeting: store.activeMeeting != nil || ended)
+        if ended { applyStopPromptAction(stopPromptState.meetingEnded(at: now())) }
+        scheduleContinuousTimeout()
+        monitor.setRecordingActive(true)
+    }
+
+    func startRecording(trigger: MeetingTrigger = .manual, calendarMeeting: UpcomingCalendarMeeting? = nil) {
         cancelStartPrompt()
         guard !store.isRecording, !isStarting else {
             log.notice("Start recording ignored: already recording or starting")
             return
         }
 
-        let id = UUID().uuidString
-        let startedAt = Date()
+        let startedAt = now()
         let destination = MeetingPaths.makeRecordingFolder(startedAt: startedAt)
-        let meeting = store.activeMeeting
-        let initialTitle = preferredTitle ?? meeting?.title
-
-        let manifest = LiveRecordingManifest(
-            id: id,
-            startedAt: startedAt,
-            destinationFolder: destination.path,
-            sampleRate: 16_000,
-            trigger: trigger,
-            appName: meeting?.appName,
-            bundleIdentifier: meeting?.bundleIdentifier,
-            meetingTitle: initialTitle,
-            speakers: []
-        )
-
-        isStarting = true
-        cancelPendingStart = false
+        let manifest = prepareRecording(trigger: trigger, calendarMeeting: calendarMeeting,
+                                        startedAt: startedAt, destination: destination)
+        let id = manifest.id
         let recorder = self.recorder
         Task.detached(priority: .userInitiated) { [weak self] in
-            let initialMetadata = MeetingMetadata(
-                id: id,
-                startedAt: startedAt,
-                trigger: trigger,
-                appName: meeting?.appName,
-                bundleIdentifier: meeting?.bundleIdentifier,
-                meetingTitle: initialTitle
-            )
-            try? MeetingStorage.writeAtomicJSON(initialMetadata, to: destination.appendingPathComponent("metadata.json"))
+            try? MeetingStorage.writeAtomicJSON(manifest.initialMetadata, to: destination.appendingPathComponent("metadata.json"))
             do {
                 try recorder.start(manifest: manifest) { [weak self] event in
                     Task { @MainActor [weak self] in
@@ -526,24 +582,7 @@ final class MeetingCoordinator {
                 }
                 await MainActor.run { [weak self] in
                     guard let self else { return }
-                    self.isStarting = false
-                    let currentActiveMeeting = self.store.activeMeeting
-                    let initialMeeting = currentActiveMeeting ?? meeting
-                    self.activeRecordingId = id
-                    self.activeDestination = destination
-                    self.activeLiveDir = MeetingPaths.liveRoot.appendingPathComponent(id, isDirectory: true)
-                    self.cancelStopTimersAndPrompt()
-
-                    self.store.isRecording = true
-                    self.store.recordingId = id
-                    self.store.recordingStartedAt = startedAt
-                    self.store.recordingMeeting = initialMeeting
-                    self.store.recordingSpeakers = []
-                    self.store.recordingHealth = .idle
-                    self.stopPromptState.startRecording(at: startedAt, hasActiveMeeting: initialMeeting != nil)
-                    self.scheduleContinuousTimeout()
-                    self.monitor.setRecordingActive(true)
-                    self.store.bumpRevision()
+                    self.recordingStarted(manifest)
 
                     if let sender = self.pendingTerminateSender {
                         self.pendingTerminateSender = nil
@@ -556,10 +595,7 @@ final class MeetingCoordinator {
                         self.stopRecording()
                         return
                     }
-                    if let currentActiveMeeting, currentActiveMeeting != meeting {
-                        self.attachMeetingInfoToActiveRecording(currentActiveMeeting)
-                    }
-                    if let zoomPID = self.currentZoomPID(preferred: currentActiveMeeting) {
+                    if let zoomPID = self.currentZoomPID(preferred: self.store.activeMeeting) {
                         self.startZoomSpeakerSampling(recordingId: id, pid: zoomPID)
                     }
                     self.log.notice("Started meeting recording \(id, privacy: .public) -> \(destination.lastPathComponent, privacy: .public)")
@@ -568,6 +604,8 @@ final class MeetingCoordinator {
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     self.isStarting = false
+                    self.meetingEndedDuringStart = false
+                    self.recordingContext = RecordingMeetingContext()
                     self.cancelPendingStart = false
                     if let sender = self.pendingTerminateSender {
                         self.pendingTerminateSender = nil
@@ -585,6 +623,7 @@ final class MeetingCoordinator {
     }
 
     func stopRecording() {
+        meetingEndedDuringStart = false
         if isStarting {
             cancelPendingStart = true
             return
@@ -602,7 +641,8 @@ final class MeetingCoordinator {
         }
 
         let finalSpeakers = store.recordingSpeakers
-        let finalMeeting = store.recordingMeeting
+        let finalContext = recordingContext
+        recordingContext = RecordingMeetingContext()
 
         activeRecordingId = nil
         activeDestination = nil
@@ -628,9 +668,7 @@ final class MeetingCoordinator {
                 meta.micDelaySeconds = result.micDelaySeconds
                 meta.micTrack = result.micTrack
                 meta.remoteTrack = result.remoteTrack
-                if let app = finalMeeting?.appName, meta.appName == nil { meta.appName = app }
-                if let bundle = finalMeeting?.bundleIdentifier, meta.bundleIdentifier == nil { meta.bundleIdentifier = bundle }
-                if let title = finalMeeting?.title, meta.meetingTitle == nil { meta.meetingTitle = title }
+                finalContext.apply(to: &meta)
                 meta.mergeSpeakers(finalSpeakers)
                 for w in result.warnings where !meta.warnings.contains(w) { meta.warnings.append(w) }
             }
@@ -660,7 +698,8 @@ final class MeetingCoordinator {
             onTitle: { [weak self] title in
                 Task { @MainActor [weak self] in
                     guard let self, self.activeRecordingId == recordingId else { return }
-                    self.updateActiveRecordingTitle(title)
+                    guard self.samplingKey == key else { return }
+                    self.updateZoomRoomTitle(title)
                 }
             },
             onSpeakers: { [weak self] names in
@@ -689,19 +728,10 @@ final class MeetingCoordinator {
         )
     }
 
-    private func updateActiveRecordingTitle(_ title: String) {
-        guard !ZoomNameFilter.isGenericMeetingTitle(title) else { return }
-        if var meeting = store.recordingMeeting, meeting.title != title {
-            meeting.title = title
-            store.recordingMeeting = meeting
-        }
-        if let dest = activeDestination {
-            _ = updateMetadata(in: dest) { $0.meetingTitle = title }
-        }
-        if let liveDir = activeLiveDir {
-            updateLiveManifest(in: liveDir) { $0.meetingTitle = title }
-        }
-        store.bumpRevision()
+    func updateZoomRoomTitle(_ title: String) {
+        let previous = recordingContext.title
+        recordingContext.readZoomRoom(title)
+        if previous != recordingContext.title { publishRecordingContext() }
     }
 
     private func stopZoomSpeakerSampling() {
@@ -711,25 +741,18 @@ final class MeetingCoordinator {
     }
 
     private func attachMeetingInfoToActiveRecording(_ meeting: DetectedMeeting) {
-        if let dest = activeDestination {
-            _ = updateMetadata(in: dest) { meta in
-                if meta.appName == nil { meta.appName = meeting.appName }
-                if meta.bundleIdentifier == nil { meta.bundleIdentifier = meeting.bundleIdentifier }
-                if let title = meeting.title, !title.isEmpty,
-                   ZoomNameFilter.isGenericMeetingTitle(meta.meetingTitle) || !ZoomNameFilter.isGenericMeetingTitle(title) {
-                    meta.meetingTitle = title
-                }
-            }
+        recordingContext.detect(meeting)
+        publishRecordingContext()
+    }
+
+    private func publishRecordingContext(persist: Bool = true) {
+        let context = recordingContext
+        store.recordingMeeting = context.meeting
+        if persist, let dest = activeDestination {
+            _ = updateMetadata(in: dest) { context.apply(to: &$0) }
         }
-        if let liveDir = activeLiveDir {
-            updateLiveManifest(in: liveDir) { manifest in
-                if manifest.appName == nil { manifest.appName = meeting.appName }
-                if manifest.bundleIdentifier == nil { manifest.bundleIdentifier = meeting.bundleIdentifier }
-                if let title = meeting.title, !title.isEmpty,
-                   ZoomNameFilter.isGenericMeetingTitle(manifest.meetingTitle) || !ZoomNameFilter.isGenericMeetingTitle(title) {
-                    manifest.meetingTitle = title
-                }
-            }
+        if persist, let liveDir = activeLiveDir {
+            updateLiveManifest(in: liveDir) { context.apply(to: &$0) }
         }
         store.bumpRevision()
     }
@@ -891,6 +914,7 @@ final class MeetingCoordinator {
         guard response == .alertSecondButtonReturn else { return .terminateCancel }
 
         if isStarting {
+            meetingEndedDuringStart = false
             cancelPendingStart = true
             pendingTerminateSender = sender
             return .terminateLater
@@ -905,10 +929,12 @@ final class MeetingCoordinator {
         stopZoomSpeakerSampling()
         monitor.setRecordingActive(false)
         let finalSpeakers = store.recordingSpeakers
-        let finalMeeting = store.recordingMeeting
+        let finalContext = recordingContext
+        recordingContext = RecordingMeetingContext()
         activeRecordingId = nil
         activeDestination = nil
         activeLiveDir = nil
+        store.recordingMeeting = nil
         store.isRecording = false
 
         Task { [weak self] in
@@ -923,9 +949,7 @@ final class MeetingCoordinator {
                 meta.micDelaySeconds = result.micDelaySeconds
                 meta.micTrack = result.micTrack
                 meta.remoteTrack = result.remoteTrack
-                if let app = finalMeeting?.appName, meta.appName == nil { meta.appName = app }
-                if let bundle = finalMeeting?.bundleIdentifier, meta.bundleIdentifier == nil { meta.bundleIdentifier = bundle }
-                if let title = finalMeeting?.title, meta.meetingTitle == nil { meta.meetingTitle = title }
+                finalContext.apply(to: &meta)
                 meta.mergeSpeakers(finalSpeakers)
                 for w in result.warnings where !meta.warnings.contains(w) { meta.warnings.append(w) }
             }

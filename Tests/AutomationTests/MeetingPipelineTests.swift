@@ -155,9 +155,13 @@ final class MeetingPipelineTests: XCTestCase {
         XCTAssertEqual(merged.map(\.start), [1, 1, 1.5, 2, 5, 6, 3661.2])
         XCTAssertEqual(merged.first?.text, "One two.")
         let metadata = MeetingMetadata(startedAt: Date(), durationSeconds: 3700, appName: "Zoom",
-                                       meetingTitle: "Check-in", speakers: ["Alice"], micDelaySeconds: 15)
+                                       meetingTitle: "Check-in", speakers: ["Alice"],
+                                       calendarInvitees: [CalendarInvitee(name: "Invited Only", email: "guest@example.org", status: "pending")],
+                                       micDelaySeconds: 15)
         let markdown = TranscriptMerger.markdown(folder: folder, metadata: metadata,
                                                 audioFiles: [folder.appendingPathComponent("mic.flac")], mic: mic, remote: remote)
+        XCTAssertFalse(markdown.contains("Invited Only"))
+        XCTAssertFalse(markdown.contains("guest@example.org"))
         for expected in ["Recording: \(folder.lastPathComponent)", "Duration: 01:01:40", "App: Zoom", "Title: Check-in",
                          "Participants: Alice", "mic.flac", metadataURL.path, "[00:01] **Andrey:** One two.",
                          "[00:01] **Remote 1:** Да.", "[01:01:01] **Andrey:** Later"] {

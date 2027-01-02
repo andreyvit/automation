@@ -10,6 +10,12 @@ final class CalendarMeetingPromptModel: ObservableObject {
     var onJoinAndRecord: () -> Void = {}
     var onJoinWithoutRecording: () -> Void = {}
 
+    func updateAndShouldShow(_ upcoming: UpcomingCalendarMeeting) -> Bool {
+        let isNewOffer = meeting?.id != upcoming.id
+        meeting = upcoming
+        return isNewOffer
+    }
+
     func timingLine(now: Date = Date()) -> String {
         guard let meeting else { return "" }
         let secondsUntil = Int(round(meeting.startDate.timeIntervalSince(now)))

@@ -32,6 +32,48 @@ struct UpcomingCalendarMeeting: Equatable, Sendable {
     let endDate: Date
     let provider: CalendarMeetingProvider
     let joinURL: URL
+    var invitees: [CalendarInvitee] = []
+}
+
+/// Snapshot EventKit on its owning queue. Only the filtered invitees leave that queue.
+struct CalendarParticipant {
+    var name: String?
+    var url: URL?
+    var isCurrentUser = false
+    var status: EKParticipantStatus = .unknown
+    var type: EKParticipantType = .person
+
+    static func snapshot(_ participant: EKParticipant) -> Self {
+        Self(name: participant.name, url: participant.url, isCurrentUser: participant.isCurrentUser,
+             status: participant.participantStatus, type: participant.participantType)
+    }
+
+    private var eligible: Bool {
+        !isCurrentUser && status != .declined && type != .room && type != .resource
+    }
+
+    private var identity: CalendarInvitee {
+        let response: String = switch status {
+        case .accepted: "accepted"
+        case .tentative: "tentative"
+        case .pending: "pending"
+        default: "unknown"
+        }
+        let email = url?.scheme?.lowercased() == "mailto" ? url?.path(percentEncoded: false) : nil
+        return CalendarInvitee(name: name, email: email, status: response)
+    }
+
+    static func invitees(attendees: [Self], organizer: Self?) -> [CalendarInvitee] {
+        var people = attendees.filter(\.eligible).map(\.identity)
+        // Outlook can omit the organizer. Never re-add an excluded attendee via this fallback.
+        if let organizer, organizer.eligible {
+            let host = organizer.identity
+            if !attendees.contains(where: { $0.identity.matches(host) }) {
+                people.append(host)
+            }
+        }
+        return CalendarInvitee.merged([], people)
+    }
 }
 
 enum CalendarMeetingURL {
@@ -386,7 +428,7 @@ final class CalendarMeetingMonitor {
 
     private func fetchUpcomingMeetingEvents(around now: Date) -> [UpcomingCalendarMeeting] {
         let status = EKEventStore.authorizationStatus(for: .event)
-        guard status == .fullAccess || status == .authorized else {
+        guard status == .fullAccess else {
             return []
         }
 
@@ -432,7 +474,11 @@ final class CalendarMeetingMonitor {
                 startDate: start,
                 endDate: end,
                 provider: extracted.provider,
-                joinURL: extracted.url
+                joinURL: extracted.url,
+                invitees: CalendarParticipant.invitees(
+                    attendees: (event.attendees ?? []).map(CalendarParticipant.snapshot),
+                    organizer: event.organizer.map(CalendarParticipant.snapshot)
+                )
             ))
         }
         return upcoming
@@ -454,7 +500,7 @@ final class CalendarMeetingMonitor {
         guard lastEmitted != next else { return }
         lastEmitted = next
         if let next {
-            log.notice("Upcoming calendar meeting due: \(next.title, privacy: .public) (\(next.provider.displayName, privacy: .public))")
+            log.notice("Upcoming calendar meeting due (\(next.provider.displayName, privacy: .public))")
         }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }

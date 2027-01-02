@@ -2,6 +2,77 @@ import XCTest
 @testable import Automation
 
 final class MeetingModelsTests: XCTestCase {
+    func testOldRecordingFilesDecodeWithoutInvitees() throws {
+        let metadata = #"{"id":"old","startedAt":"2026-12-31T09:00:00Z","trigger":"manual","speakers":["Seen"],"warnings":[]}"#
+        let live = #"{"id":"old","startedAt":"2026-12-31T09:00:00Z","trigger":"manual","speakers":[],"sampleRate":16000,"destinationFolder":"old"}"#
+        let decoder = MeetingStorage.decoder()
+        XCTAssertNil(try decoder.decode(MeetingMetadata.self, from: Data(metadata.utf8)).calendarInvitees)
+        XCTAssertNil(try decoder.decode(LiveRecordingManifest.self, from: Data(live.utf8)).calendarInvitees)
+    }
+
+    func testMergeCalendarInviteesEnrichesNamesAndKeepsDifferentAddresses() {
+        var metadata = MeetingMetadata(startedAt: Date(), speakers: ["Observed"])
+        metadata.mergeCalendarInvitees([
+            CalendarInvitee(name: "  Alex ", email: " ", status: "unknown"),
+            CalendarInvitee(name: nil, email: "one@example.org", status: "pending"),
+        ])
+        metadata.mergeCalendarInvitees([
+            CalendarInvitee(name: "ALEX", email: "alex@example.org", status: "accepted"),
+            CalendarInvitee(name: "Pat", email: " ONE@example.org ", status: "tentative"),
+            CalendarInvitee(name: "Pat", email: "two@example.org", status: "pending"),
+        ])
+        XCTAssertEqual(metadata.calendarInvitees, [
+            CalendarInvitee(name: "Alex", email: "alex@example.org", status: "accepted"),
+            CalendarInvitee(name: "Pat", email: "one@example.org", status: "tentative"),
+            CalendarInvitee(name: "Pat", email: "two@example.org", status: "pending"),
+        ])
+        XCTAssertEqual(metadata.speakers, ["Observed"])
+    }
+
+    func testFullInviteeReconcilesPartialRowsInEitherOrder() throws {
+        let name = CalendarInvitee(name: "Jane", email: nil, status: "unknown")
+        let email = CalendarInvitee(name: nil, email: "jane@example.org", status: "pending")
+        let full = CalendarInvitee(name: "JANE", email: "JANE@example.org", status: "accepted")
+        let other = CalendarInvitee(name: "Jane", email: "other@example.org", status: "tentative")
+        for partials in [[name, email], [email, name]] {
+            var metadata = MeetingMetadata(startedAt: Date())
+            metadata.mergeCalendarInvitees(partials)
+            metadata.mergeCalendarInvitees([full, other, full])
+            let people = try XCTUnwrap(metadata.calendarInvitees)
+            XCTAssertEqual(people, [CalendarInvitee(name: "Jane", email: "jane@example.org", status: "accepted"), other])
+            XCTAssertEqual(Set(people.compactMap { $0.email?.lowercased() }).count, people.count)
+            XCTAssertEqual(CalendarInvitee.merged([], partials + [full, other]), people)
+        }
+    }
+
+    func testOrphanRecoveryKeepsInviteesWithOrWithoutPriorMetadata() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let liveRoot = root.appendingPathComponent("Live")
+        let guest = CalendarInvitee(name: "Guest", email: "guest@example.org", status: "accepted")
+        let prior = CalendarInvitee(name: "Prior", email: nil, status: "tentative")
+        for existing in [false, true] {
+            let id = UUID().uuidString
+            let live = liveRoot.appendingPathComponent(id)
+            let folder = root.appendingPathComponent(id)
+            let metadataURL = folder.appendingPathComponent("metadata.json")
+            let manifest = LiveRecordingManifest(id: id, startedAt: Date(), destinationFolder: folder.path,
+                                                 sampleRate: 16000, trigger: .manual, meetingTitle: "Review",
+                                                 speakers: ["Observed"], calendarInvitees: [guest])
+            try MeetingStorage.writeAtomicJSON(manifest, to: live.appendingPathComponent("live.json"))
+            try Data(repeating: 1, count: 3200).write(to: live.appendingPathComponent("mic.pcm"))
+            if existing {
+                let metadata = MeetingMetadata(id: id, startedAt: manifest.startedAt, calendarInvitees: [prior])
+                try MeetingStorage.writeAtomicJSON(metadata, to: metadataURL)
+            }
+            XCTAssertEqual(MeetingRecorder.recoverOrphanedLiveSessions(liveRoot: liveRoot).map(\.id), [id])
+            let result = try MeetingStorage.readJSON(MeetingMetadata.self, from: metadataURL)
+            XCTAssertEqual(result.calendarInvitees, existing ? [prior, guest] : [guest])
+            XCTAssertEqual(result.meetingTitle, "Review")
+            XCTAssertEqual(result.speakers, ["Observed"])
+        }
+    }
+
     func testRecordingShortcutsAreNonToggleAndExactModifiers() {
         let chord: CGEventFlags = [.maskControl, .maskAlternate, .maskCommand]
         XCTAssertTrue(Keyboard.startsRecording(15, chord))

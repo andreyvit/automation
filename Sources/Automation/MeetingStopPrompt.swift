@@ -15,7 +15,7 @@ enum MeetingStopPromptAction: Equatable, Sendable {
     case finishRecording
 }
 
-/// Pure, deterministic state machine for the "Is the meeting finished?" auto-finish prompt.
+/// Pure, deterministic state machine for the "End recording?" auto-finish prompt.
 /// Tracks the 2-hour continuous timeout (+1h snooze on Ignore), event-based meeting-end
 /// re-arming (snoozes until another meeting starts and ends), 5-minute countdown, and
 /// last-minute beep schedule.
@@ -23,7 +23,6 @@ struct MeetingStopPromptStateMachine: Sendable {
     static let defaultInitialTimeout: TimeInterval = 2 * 3600
     static let defaultSnoozeTimeout: TimeInterval = 1 * 3600
     static let defaultCountdownSeconds: Int = 300
-    static let defaultMeetingEndedGrace: TimeInterval = 15
 
     let initialTimeout: TimeInterval
     let snoozeTimeout: TimeInterval
@@ -112,7 +111,7 @@ struct MeetingStopPromptStateMachine: Sendable {
         return .none
     }
 
-    mutating func meetingEndedGraceElapsed(at now: Date) -> MeetingStopPromptAction {
+    mutating func meetingEnded(at now: Date) -> MeetingStopPromptAction {
         guard isRecording, recordingSawMeeting else { return .none }
         return trigger(reason: .meetingEnded, at: now)
     }
@@ -189,6 +188,7 @@ final class MeetingStopPromptSound {
 
 @MainActor
 final class MeetingStopPromptModel: ObservableObject {
+    let headline = "End recording?"
     @Published var reasons: Set<MeetingStopPromptReason> = []
     @Published var remainingSeconds: Int = MeetingStopPromptStateMachine.defaultCountdownSeconds
     @Published var totalSeconds: Int = MeetingStopPromptStateMachine.defaultCountdownSeconds
@@ -209,11 +209,8 @@ final class MeetingStopPromptModel: ObservableObject {
 
     func subtitle(now: Date = Date()) -> String {
         let elapsed = MeetingStopPromptStateMachine.formatElapsed(now.timeIntervalSince(recordingStartedAt))
-        if reasons.contains(.meetingEnded) && reasons.contains(.continuousTimeout) {
-            return "Meeting appears to have ended · Recording \(elapsed)"
-        }
         if reasons.contains(.meetingEnded) {
-            let source = meetingAppName ?? "Meeting"
+            let source = meetingAppName.map { "The call in \($0)" } ?? "Meeting"
             return "\(source) appears to have ended · Recording \(elapsed)"
         }
         return "Recording continuously for \(elapsed)"
@@ -292,7 +289,7 @@ private struct MeetingStopPromptView: View {
                     .background(accent.opacity(0.15), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Is the meeting finished?")
+                    Text(model.headline)
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(Atlas.ink)
                     Text(verbatim: model.subtitle())

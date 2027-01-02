@@ -3,6 +3,22 @@ import XCTest
 @testable import Automation
 
 final class RecordingsUITests: XCTestCase {
+    func testInvitedRowAndSearchKeepGuestsSeparateFromSpeakers() throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        _ = try makeRecording(root: root, startedAt: Date(), files: []) { metadata in
+            metadata.calendarInvitees = [
+                CalendarInvitee(name: "Pat Guest", email: "pat@example.org", status: "tentative"),
+                CalendarInvitee(name: nil, email: "other@example.org", status: "pending"),
+            ]
+        }
+        let item = try XCTUnwrap(MeetingStorage.loadLatestRecordings(root: root).map(RecordingItem.init).first)
+        XCTAssertEqual(item.invited, ["Pat Guest", "other@example.org"])
+        XCTAssertTrue(item.matches("guest zoom"))
+        XCTAssertTrue(item.matches("OTHER@example.org"))
+        XCTAssertEqual(item.metadata.speakers, ["Alice"])
+    }
+
     private let start = Date(timeIntervalSince1970: 1_800_000_000)
     private let zoom = DetectedMeeting(appName: "Zoom", bundleIdentifier: "us.zoom.xos", pid: 42, signal: "audio",
                                        title: "Therapy", detectedAt: Date(timeIntervalSince1970: 1_800_000_000))

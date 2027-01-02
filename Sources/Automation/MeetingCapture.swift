@@ -400,11 +400,12 @@ private final class MeetingSession {
         defer { withExtendedLifetime(lock) {} }
         let delay = PCMTrackWriter.micDelaySeconds(mic: mic?.writer.firstFrameHostTime,
                                                   remote: remote?.writer.firstFrameHostTime)
-        // The coordinator may have learned more speakers while recording.
+        // Use the latest speakers and calendar details learned during capture.
         var final = manifest
         if let latest = try? MeetingStorage.readJSON(LiveRecordingManifest.self,
             from: liveDir.appendingPathComponent("live.json")), latest.id == manifest.id {
             final.speakers = latest.speakers
+            final.calendarInvitees = latest.calendarInvitees ?? manifest.calendarInvitees
             final.meetingTitle = latest.meetingTitle ?? manifest.meetingTitle
         }
         return MeetingFlacEncoder.finalizeLiveFolder(liveDir, manifest: final, stoppedAt: stoppedAt,

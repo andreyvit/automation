@@ -2,6 +2,93 @@ import XCTest
 @testable import Automation
 
 final class MeetingStopPromptTests: XCTestCase {
+    @MainActor
+    func testEndPromptAppearsInSameCallbackAndRearmsAfterIgnore() {
+        let store = MeetingStore()
+        let coordinator = MeetingCoordinator(store: store, showPromptPanel: false)
+        defer { coordinator.stop() }
+        let meeting = DetectedMeeting(appName: "Chrome", bundleIdentifier: "com.google.Chrome",
+                                      pid: 42, signal: "mic", title: "Review", detectedAt: Date())
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manifest = coordinator.prepareRecording(trigger: .manual, calendarMeeting: nil,
+                                                    startedAt: Date(), destination: root)
+        coordinator.recordingStarted(manifest, liveRoot: root)
+        XCTAssertEqual(MeetingStopPromptModel().headline, "End recording?")
+        coordinator.handleMeetingChange(meeting)
+        coordinator.handleMeetingChange(nil)
+        XCTAssertTrue(store.proposeStop)
+        coordinator.handleMeetingChange(meeting)
+        XCTAssertFalse(store.proposeStop)
+        coordinator.handleMeetingChange(nil)
+        XCTAssertTrue(store.proposeStop)
+        store.onKeepRecording()
+        coordinator.handleMeetingChange(nil)
+        XCTAssertFalse(store.proposeStop)
+        coordinator.handleMeetingChange(meeting)
+        coordinator.handleMeetingChange(nil)
+        XCTAssertTrue(store.proposeStop)
+    }
+
+    @MainActor
+    func testMeetingEndingDuringStartupPromptsSynchronouslyWhenReady() {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let meeting = DetectedMeeting(appName: "Google Chrome", bundleIdentifier: "com.google.Chrome",
+                                      pid: 42, signal: "mic", title: "Weekly", detectedAt: Date())
+        for alreadyDetected in [true, false] {
+            let coordinator = MeetingCoordinator(showPromptPanel: false)
+            defer { coordinator.stop() }
+            if alreadyDetected { coordinator.store.activeMeeting = meeting }
+            let manifest = coordinator.prepareRecording(trigger: .manual, calendarMeeting: nil,
+                                                        startedAt: Date(), destination: root)
+            if !alreadyDetected { coordinator.handleMeetingChange(meeting) }
+            coordinator.handleMeetingChange(nil)
+            coordinator.handleMeetingChange(nil)
+            XCTAssertFalse(coordinator.store.proposeStop)
+            coordinator.recordingStarted(manifest, liveRoot: root)
+            XCTAssertTrue(coordinator.store.proposeStop)
+            XCTAssertEqual(coordinator.store.recordingMeeting?.title, "Weekly")
+            coordinator.store.onKeepRecording()
+            XCTAssertFalse(coordinator.store.proposeStop)
+        }
+    }
+
+    @MainActor
+    func testStartupEndDoesNotPromptAfterReconnectOrCancelOrWithoutDetection() {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let meeting = DetectedMeeting(appName: "Google Chrome", bundleIdentifier: "com.google.Chrome",
+                                      pid: 42, signal: "mic", title: "Weekly", detectedAt: Date())
+        for action in ["reconnect", "cancel", "no call"] {
+            let coordinator = MeetingCoordinator(showPromptPanel: false)
+            defer { coordinator.stop() }
+            if action != "no call" { coordinator.store.activeMeeting = meeting }
+            let manifest = coordinator.prepareRecording(trigger: .manual, calendarMeeting: nil,
+                                                        startedAt: Date(), destination: root)
+            coordinator.handleMeetingChange(nil)
+            if action == "reconnect" { coordinator.handleMeetingChange(meeting) }
+            if action == "cancel" { coordinator.stopRecording() }
+            coordinator.recordingStarted(manifest, liveRoot: root)
+            XCTAssertFalse(coordinator.store.proposeStop, action)
+            if action == "reconnect" {
+                coordinator.handleMeetingChange(nil)
+                XCTAssertTrue(coordinator.store.proposeStop)
+            }
+        }
+    }
+
+    @MainActor
+    func testSubtitleNamesTheCallThatEnded() {
+        let model = MeetingStopPromptModel()
+        model.reasons = [.meetingEnded]
+        model.meetingAppName = "Google Chrome"
+        XCTAssertEqual(model.subtitle(now: model.recordingStartedAt + 60),
+                       "The call in Google Chrome appears to have ended · Recording 1m")
+        model.meetingAppName = nil
+        XCTAssertEqual(model.subtitle(now: model.recordingStartedAt + 60), "Meeting appears to have ended · Recording 1m")
+    }
+
     func testBeepScheduleMatchesLastMinuteCadence() {
         let beeps = (0...300).reversed().filter { MeetingStopPromptStateMachine.shouldBeep(remainingSeconds: $0) }
         XCTAssertEqual(beeps, [60, 55, 50, 45, 40, 35, 30, 25, 20, 15, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1])
@@ -70,7 +157,7 @@ final class MeetingStopPromptTests: XCTestCase {
 
         // Meeting actually ends 10 minutes after Ignore -> event-based detection still fires!
         let tEnd = tIgnore.addingTimeInterval(600)
-        XCTAssertEqual(sm.meetingEndedGraceElapsed(at: tEnd), .showPrompt(reasons: [.meetingEnded], remainingSeconds: 300))
+        XCTAssertEqual(sm.meetingEnded(at: tEnd), .showPrompt(reasons: [.meetingEnded], remainingSeconds: 300))
     }
 
     func testEventBasedIgnoreSnoozesUntilNextMeetingStartsAndEnds() {
@@ -80,7 +167,7 @@ final class MeetingStopPromptTests: XCTestCase {
 
         // Meeting 1 ends -> prompt opens with 300s countdown.
         let tEnd1 = t0.addingTimeInterval(1800)
-        XCTAssertEqual(sm.meetingEndedGraceElapsed(at: tEnd1), .showPrompt(reasons: [.meetingEnded], remainingSeconds: 300))
+        XCTAssertEqual(sm.meetingEnded(at: tEnd1), .showPrompt(reasons: [.meetingEnded], remainingSeconds: 300))
 
         // Press Ignore -> prompt dismisses, event detection disarms, 2h timeout stays untouched.
         let tIgnore = tEnd1.addingTimeInterval(20)
@@ -89,7 +176,7 @@ final class MeetingStopPromptTests: XCTestCase {
         XCTAssertEqual(sm.nextTimeoutAt, t0.addingTimeInterval(7200))
 
         // Spurious end event without a new meeting does not re-open prompt.
-        XCTAssertEqual(sm.meetingEndedGraceElapsed(at: tIgnore.addingTimeInterval(30)), .none)
+        XCTAssertEqual(sm.meetingEnded(at: tIgnore.addingTimeInterval(30)), .none)
 
         // Meeting 2 starts -> re-arms event detection.
         XCTAssertEqual(sm.meetingDetected(), .none)
@@ -97,7 +184,7 @@ final class MeetingStopPromptTests: XCTestCase {
 
         // Meeting 2 ends -> prompt opens again with a fresh 300s countdown.
         let tEnd2 = tIgnore.addingTimeInterval(1200)
-        XCTAssertEqual(sm.meetingEndedGraceElapsed(at: tEnd2), .showPrompt(reasons: [.meetingEnded], remainingSeconds: 300))
+        XCTAssertEqual(sm.meetingEnded(at: tEnd2), .showPrompt(reasons: [.meetingEnded], remainingSeconds: 300))
     }
 
     func testNewMeetingDismissesEventOnlyPromptButKeepsTimeoutPrompt() {
@@ -106,7 +193,7 @@ final class MeetingStopPromptTests: XCTestCase {
         sm.startRecording(at: t0, hasActiveMeeting: true)
 
         // Event-only prompt dismisses if a meeting starts again.
-        _ = sm.meetingEndedGraceElapsed(at: t0.addingTimeInterval(600))
+        _ = sm.meetingEnded(at: t0.addingTimeInterval(600))
         XCTAssertEqual(sm.meetingDetected(), .dismissPrompt)
         XCTAssertFalse(sm.isPromptOpen)
         XCTAssertTrue(sm.recordingSawMeeting)
@@ -123,7 +210,7 @@ final class MeetingStopPromptTests: XCTestCase {
         sm.startRecording(at: t0, hasActiveMeeting: true)
 
         let tEnd = t0.addingTimeInterval(7150)
-        XCTAssertEqual(sm.meetingEndedGraceElapsed(at: tEnd), .showPrompt(reasons: [.meetingEnded], remainingSeconds: 300))
+        XCTAssertEqual(sm.meetingEnded(at: tEnd), .showPrompt(reasons: [.meetingEnded], remainingSeconds: 300))
 
         // Advance 50s -> 250s left, then 2h timeout arrives while prompt is already open.
         let t2h = t0.addingTimeInterval(7200)
@@ -161,7 +248,7 @@ final class MeetingStopPromptTests: XCTestCase {
         let t0 = Date(timeIntervalSince1970: 1_700_000_000)
         var sm = MeetingStopPromptStateMachine()
         sm.startRecording(at: t0, hasActiveMeeting: true)
-        _ = sm.meetingEndedGraceElapsed(at: t0.addingTimeInterval(300))
+        _ = sm.meetingEnded(at: t0.addingTimeInterval(300))
 
         XCTAssertEqual(sm.stopRecording(), .dismissPrompt)
         XCTAssertFalse(sm.isRecording)

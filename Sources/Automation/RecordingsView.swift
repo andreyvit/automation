@@ -115,9 +115,13 @@ struct RecordingItem: Identifiable, Equatable, Sendable {
         return result.filter { !$0.isEmpty && seen.insert($0).inserted }
     }
 
+    var invited: [String] {
+        (metadata.calendarInvitees ?? []).compactMap { $0.name ?? $0.email }
+    }
+
     var searchText: String {
         [record.displayTitle, metadata.appName ?? "", metadata.meetingTitle ?? "",
-         metadata.speakers.joined(separator: " "), record.ingest?.category ?? "",
+         metadata.speakers.joined(separator: " "), invited.joined(separator: " "), record.ingest?.category ?? "",
          RecordingFormat.day(metadata.startedAt), record.folder.lastPathComponent].joined(separator: " ")
     }
 
@@ -604,6 +608,9 @@ private struct RecordingDetail: View {
             }
             if !meta.speakers.isEmpty {
                 fact("Speakers", meta.speakers.joined(separator: ", "))
+            }
+            if !item.invited.isEmpty {
+                fact("Invited", item.invited.joined(separator: ", "))
             }
             ForEach(item.warnings, id: \.self) { warning in
                 Label(warning, systemImage: "exclamationmark.triangle")

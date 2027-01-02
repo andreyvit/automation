@@ -229,8 +229,11 @@ Dictation keeps working while a meeting recording is active.
   `~/Transient/MeetingRecordings/YYYY/YYYY-MM-DD-HHmmss/` alongside `metadata.json`.
 - **Status icons:** The permanent menu bar icon toggles the main window on click.
   A second dynamic meeting status icon appears only when a meeting is detected
-  (`Not recording`), recording (`Nm` red dot), proposing stop 15 s after a
-  detected meeting ends (`Stop? Nm`, never auto-stopping), or processing.
+  (`Not recording`), recording (`Nm` red dot), proposing stop (`Stop? Nm`), or processing.
+- **End recording?** appears as soon as a detected call ends or after two hours
+  of continuous recording. Choose **Finish** or **Ignore**. With no action,
+  recording finishes after five minutes. Reconnecting dismisses a warning
+  caused only by the end of a call.
 - **Transcription & T3 MCP:** On stop, Automation runs parallel ElevenLabs
   Scribe v3 batch requests (`no_verbatim=true`; mic labeled `Andrey`, remote
   diarized as `Remote 1/2/…`) to produce `transcript.md`, then launches a new

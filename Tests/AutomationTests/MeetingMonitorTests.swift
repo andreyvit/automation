@@ -2,6 +2,153 @@ import XCTest
 @testable import Automation
 
 final class MeetingMonitorTests: XCTestCase {
+    func testChromeMediaEvidenceWinsBeforeCleaning() {
+        func pick(_ titles: [String]) -> String? {
+            MeetingWindowTitlePicker.pickTitle(from: titles, appName: "Google Chrome", bundleIdentifier: "com.google.Chrome")
+        }
+        let actual = "EPOSNOW and Bubblehouse | Microsoft Teams - Camera and microphone recording"
+        XCTAssertEqual(pick([actual]), "EPOSNOW and Bubblehouse")
+        XCTAssertEqual(pick(["Meet - abc", actual + " – Audio playing — Google Chrome - Personal"]), "EPOSNOW and Bubblehouse")
+        for indicator in ["Camera recording", "Microphone recording", "Camera and microphone recording"] {
+            XCTAssertEqual(pick(["Meet - abc", "Review — " + indicator + " - Google Chrome"]), "Review")
+        }
+        for indicator in ["Audio playing", "Audio muted", "Tab content shared", "Desktop content shared",
+                          "Video playing in picture-in-picture mode"] {
+            XCTAssertNil(pick(["Review – " + indicator]))
+            XCTAssertEqual(pick(["Review | Microsoft Teams – " + indicator]), "Review")
+        }
+        XCTAssertEqual(pick(["Review | Microsoft Teams"]), "Review")
+        XCTAssertEqual(pick(["Review - Camera recording notes | Microsoft Teams"]), "Review - Camera recording notes")
+        XCTAssertNil(pick(["Inbox - Gmail - Google Chrome", "GitHub - PR #42 - Google Chrome"]))
+        XCTAssertNil(pick(["Inbox - Gmail - Google Chrome - Zoom Meeting"]))
+        for idle in ["Calls", "Chat", "Calendar", "Activity", "Teams", "Files"] {
+            XCTAssertNil(pick([idle + " | Microsoft Teams"]))
+            XCTAssertNil(pick([idle + " | Microsoft Teams - Microphone recording - Google Chrome"]))
+        }
+        XCTAssertNil(pick(["Microsoft Teams"]))
+    }
+
+    func testChromeStackedStatusAndAppSuffixes() {
+        func pick(_ title: String) -> String? {
+            MeetingWindowTitlePicker.pickTitle(from: [title], appName: "Google Chrome", bundleIdentifier: "com.google.Chrome")
+        }
+        let teams = "Bubblehouse - Arc - Weekly | Microsoft Teams - Camera and microphone recording"
+        XCTAssertEqual(pick(teams), "Bubblehouse - Arc - Weekly")
+        XCTAssertEqual(pick(teams + " – High memory usage - 1.2 GB — Pinned - Part of group Work - Google Chrome - Andrey"),
+                       "Bubblehouse - Arc - Weekly")
+        for status in ["High memory usage - 850 MB", "Memory Saver", "Pinned", "Part of group My Project",
+                       "Split view", "Split tab"] {
+            XCTAssertEqual(pick("Weekly - \(status) – Microphone recording - Google Chrome"), "Weekly")
+            XCTAssertEqual(pick("Weekly — Camera recording - \(status) - Google Chrome"), "Weekly")
+            XCTAssertNil(pick("Meeting notes - Gmail - \(status)"))
+        }
+    }
+
+    func testChromeTeamsGroupNameWithSpacedDashes() {
+        func pick(_ title: String) -> String? {
+            MeetingWindowTitlePicker.pickTitle(from: [title], appName: "Google Chrome", bundleIdentifier: "com.google.Chrome")
+        }
+        XCTAssertNil(pick("Chat | Jane Doe | Microsoft Teams - Part of group Product - Growth - Camera recording - Google Chrome"))
+        XCTAssertEqual(pick("Weekly Sync | Microsoft Teams - Part of group Product - Growth - Camera recording - Google Chrome"),
+                       "Weekly Sync")
+        XCTAssertEqual(pick("Weekly Sync | Microsoft Teams – Part of group Product — Growth - Google Chrome"), "Weekly Sync")
+        XCTAssertEqual(pick("Review - Part of group People | Microsoft Teams - Google Chrome"), "Review - Part of group People")
+    }
+
+    func testChromeRequiresRecordingOrProviderAndRejectsIdleTeams() {
+        func pick(_ title: String) -> String? {
+            MeetingWindowTitlePicker.pickTitle(from: [title], appName: "Google Chrome", bundleIdentifier: "com.google.Chrome")
+        }
+        for title in ["Meeting notes - Gmail", "Q1 Planning Meeting - Google Docs", "Meeting notes - GitHub",
+                      "Weekly webinar", "Call with Jane", "Daily meeting notes - Gmail", "Teams - Google Search",
+                      "Microsoft Teams daily digest - Gmail", "Meeting notes - Part of group Team recording",
+                      "Weekly | Microsoft Teams - Part of group Work - Gmail", "Zoom Meeting - Google Search",
+                      "Google Meet - Google Docs", "Daily - Gmail", "Fix Zoom Meeting - GitHub"] {
+            XCTAssertNil(pick(title + " - Google Chrome"), title)
+        }
+        for title in ["(1) Calls", "Chat | Jane Doe", "(24) Chat | Jane Doe", "Calendar", "Activity", "Teams", "Files"] {
+            XCTAssertNil(pick(title + " | Microsoft Teams"), title)
+            XCTAssertNil(pick(title + " | Microsoft Teams - Pinned - Camera recording - Google Chrome"), title)
+        }
+        for title in ["Google Meet", "Meet - abc", "Meet – abc", "meet.google.com", "Zoom Meeting", "Zoom Webinar",
+                      "Teams Meeting", "Whereby", "Jitsi", "Daily", "Riverside", "Gather", "Huddle"] {
+            XCTAssertEqual(pick(title + " - Google Chrome"), title)
+        }
+    }
+
+    func testMeaningfulTitleBeatsGenericInEitherOrder() {
+        for titles in [["Weekly Sync", "Zoom Meeting"], ["Zoom Meeting", "Weekly Sync"]] {
+            XCTAssertEqual(MeetingWindowTitlePicker.pickTitle(from: titles, appName: "Zoom", bundleIdentifier: "us.zoom.xos"),
+                           "Weekly Sync")
+        }
+        XCTAssertEqual(MeetingWindowTitlePicker.pickTitle(from: ["Zoom Meeting - Camera recording", "Weekly Sync | Microsoft Teams"],
+                                                          appName: "Google Chrome", bundleIdentifier: "com.google.Chrome"), "Weekly Sync")
+    }
+
+    func testRecordingTabTitleSurvivesWeakerBrowserWindowsAndEvidenceOnlyChanges() {
+        func detect(_ raw: String) -> DetectedMeeting {
+            let selection = MeetingWindowTitlePicker.pick(from: [raw], appName: "Google Chrome", bundleIdentifier: "com.google.Chrome")
+            return DetectedMeeting(appName: "Google Chrome", bundleIdentifier: "com.google.Chrome", pid: 1,
+                                   signal: "mic", title: selection?.title, detectedAt: Date(), titleEvidence: selection?.evidence)
+        }
+        var context = RecordingMeetingContext()
+        let weak = detect("Weekly | Microsoft Teams")
+        let strong = detect("Weekly | Microsoft Teams - Camera recording - Pinned")
+        XCTAssertFalse(MeetingMonitor.meaningfullyEqual(weak, strong))
+        context.detect(weak)
+        context.detect(strong)
+        for next in ["Meet - abc", "Meeting notes - Gmail", "Q1 Planning Meeting - Google Docs", "Zoom Meeting"] {
+            context.detect(detect(next))
+            XCTAssertEqual(context.title, "Weekly")
+        }
+        context.detect(detect("Next call - Microphone recording"))
+        XCTAssertEqual(context.title, "Next call")
+        context.readZoomRoom("Zoom room 12")
+        context.detect(strong)
+        XCTAssertEqual(context.title, "Zoom room 12")
+    }
+
+    func testStandaloneProbeMatchesOnlyTeamsChromeWindows() throws {
+        let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("scripts/teams-ax-probe.swift")
+        let cases = [
+            ("Microsoft Teams", true),
+            ("Weekly | Microsoft Teams - Camera recording — High memory usage - 1.2 GB – Pinned - Google Chrome - Work", true),
+            ("Weekly | Microsoft Teams - Part of group Work - Split tab - Memory Saver", true),
+            ("Chat | Jane Doe | Microsoft Teams - Part of group Product - Growth - Camera recording - Google Chrome", false),
+            ("Weekly Sync | Microsoft Teams - Part of group Product - Growth - Camera recording - Google Chrome", true),
+            ("Weekly Sync | Microsoft Teams – Part of group Product — Growth - Google Chrome", true),
+            ("Microsoft Teams - Google Search", false),
+            ("Microsoft Teams daily digest - Gmail", false),
+            ("Microsoft Teams - Google Search - Microphone recording - Google Chrome", false),
+            ("Weekly | Microsoft Teams - Gmail - Google Chrome - Work", false),
+            ("Weekly | Microsoft Teams - Part of group Work - Gmail - Google Chrome", false),
+        ]
+        let output = Pipe()
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/swift")
+        process.arguments = ["-DTEST_TEAMS_WINDOW_MATCHER", script.path] + cases.map(\.0)
+        process.standardOutput = output
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0)
+        XCTAssertEqual(String(decoding: data, as: UTF8.self).split(separator: "\n").map(String.init),
+                       cases.map { String($0.1) })
+    }
+
+    func testBrowserAndProfileSuffixes() {
+        for (app, bundle) in [("Google Chrome", "com.google.Chrome.canary"), ("Brave Browser", "com.brave.Browser"),
+                              ("Brave", "com.brave.Browser"), ("Microsoft Edge", "com.microsoft.edgemac"),
+                              ("Arc", "company.thebrowser.Browser"), ("Chromium", "org.chromium.Chromium"),
+                              ("Safari", "com.apple.Safari")] {
+            for separator in [" - ", " – ", " — "] {
+                let title = "Review | Microsoft Teams" + separator + "Camera recording" + separator + app + separator + "Work"
+                XCTAssertEqual(MeetingWindowTitlePicker.pickTitle(from: [title], appName: app, bundleIdentifier: bundle), "Review")
+            }
+        }
+    }
+
 
     // MARK: - MeetingSignalMatcher: Mic Input
 
